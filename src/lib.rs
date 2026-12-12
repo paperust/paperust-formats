@@ -4,7 +4,9 @@
 //! alike. A book is a file, or a file inside a zip archive ([`BookSource`]); [`open`] picks the
 //! parser by the name.
 
+pub mod epub;
 mod fb2;
+pub mod html;
 mod markdown;
 mod source;
 mod zip;
@@ -12,6 +14,7 @@ mod zip;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use paperust_hyphen::Hyphenator;
 use paperust_layout::{ContentParser, PlainTextParser, RenderConfig};
 
 pub use fb2::Fb2Parser;
@@ -25,6 +28,8 @@ pub enum Format {
     Text,
     Markdown,
     Fb2,
+    Html,
+    Epub,
 }
 
 impl Format {
@@ -35,6 +40,8 @@ impl Format {
             "txt" => Some(Format::Text),
             "md" | "markdown" => Some(Format::Markdown),
             "fb2" => Some(Format::Fb2),
+            "html" | "htm" | "xhtml" => Some(Format::Html),
+            "epub" => Some(Format::Epub),
             _ => None,
         }
     }
@@ -131,10 +138,17 @@ fn extract(source: &BookSource, entry_name: &str, target: &Path) -> io::Result<(
     }
 }
 
+/// An HTML file as a book: its headings are its chapters. Like the C++ firmware, it has no
+/// hyphenation language and no style sheet.
+fn html_book(source: &BookSource, config: RenderConfig) -> html::HtmlChapterParser {
+    html::HtmlChapterParser::new(&source.path, source.entry.clone(), config, Hyphenator::new()).with_header_sections()
+}
+
 /// Creates the parser for a book.
 ///
-/// FB2 is read straight from an archive. Text and Markdown parsers need to seek, so their
-/// archive entries are first unpacked into `work_dir`, the book's working folder on the card.
+/// FB2 and HTML are read straight from an archive; an EPUB book is an archive. Text and Markdown parsers need to seek, so
+/// their archive entries are first unpacked into `work_dir`, the book's working folder on the
+/// card.
 pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::Result<Box<dyn ContentParser>> {
     let format =
         source.format().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported book format"))?;
@@ -143,10 +157,19 @@ pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::R
             Format::Text => Box::new(PlainTextParser::new(&source.path, config)),
             Format::Markdown => Box::new(MarkdownParser::new(&source.path, config)),
             Format::Fb2 => Box::new(Fb2Parser::new(&source.path, config)),
+            Format::Html => Box::new(html_book(source, config)),
+            Format::Epub => Box::new(epub::EpubParser::new(&source.path, config)),
         });
     };
     Ok(match format {
         Format::Fb2 => Box::new(Fb2Parser::new_zip_entry(&source.path, entry.clone(), config)),
+        Format::Html => Box::new(html_book(source, config)),
+        Format::Epub => {
+            // An EPUB book is an archive itself; one inside another archive is unpacked first.
+            let unpacked = work_dir.join("content.epub");
+            extract(source, entry, &unpacked)?;
+            Box::new(epub::EpubParser::new(unpacked, config))
+        }
         Format::Text => {
             let unpacked = work_dir.join("content.txt");
             extract(source, entry, &unpacked)?;
@@ -170,6 +193,10 @@ mod tests {
         assert_eq!(Format::of_name("notes.txt"), Some(Format::Text));
         assert_eq!(Format::of_name("README.md"), Some(Format::Markdown));
         assert_eq!(Format::of_name("doc.Markdown"), Some(Format::Markdown));
+        assert_eq!(Format::of_name("page.HTML"), Some(Format::Html));
+        assert_eq!(Format::of_name("page.htm"), Some(Format::Html));
+        assert_eq!(Format::of_name("chapter.xhtml"), Some(Format::Html));
+        assert_eq!(Format::of_name("Роман.EPUB"), Some(Format::Epub));
         assert_eq!(Format::of_name("cover.jpg"), None);
         assert_eq!(Format::of_name("noextension"), None);
     }
@@ -181,6 +208,7 @@ mod tests {
         assert_eq!(FileKind::of_name("notes.MD.ZIP"), Some(FileKind::ZippedBook(Format::Markdown)));
         assert_eq!(FileKind::of_name("story.txt.zip"), Some(FileKind::ZippedBook(Format::Text)));
         assert_eq!(FileKind::of_name("book.fbz"), Some(FileKind::ZippedBook(Format::Fb2)));
+        assert_eq!(FileKind::of_name("site.html.zip"), Some(FileKind::ZippedBook(Format::Html)));
         assert_eq!(FileKind::of_name("library.zip"), Some(FileKind::Archive));
         assert_eq!(FileKind::of_name("cover.jpg"), None);
     }

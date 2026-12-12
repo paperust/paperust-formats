@@ -1,16 +1,46 @@
 //! A file read as UTF-8 whatever its encoding.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 use paperust_layout::{Encoding, detect_encoding};
 
+use crate::zip::ZipArchive;
+
 const PEEK_SIZE: usize = 4096;
 const CHUNK_SIZE: usize = 2048;
 
-/// The encoding named in an XML declaration at the start of `head`, if any.
+/// The encoding named in an XML declaration at the start of `head`, or else in the `charset`
+/// of an HTML `<meta>` tag in it.
 fn declared_encoding(head: &[u8]) -> Option<Encoding> {
+    xml_declared_encoding(head).or_else(|| meta_charset(head))
+}
+
+/// The `charset` of the first `<meta>` tag that has one: `<meta charset="koi8-r">` or
+/// `<meta http-equiv="Content-Type" content="text/html; charset=koi8-r">`.
+fn meta_charset(head: &[u8]) -> Option<Encoding> {
+    let lower = head.to_ascii_lowercase();
+    let mut rest = lower.as_slice();
+    while let Some(start) = rest.windows(5).position(|window| window == b"<meta") {
+        let tag = &rest[start..];
+        let tag = &tag[..tag.iter().position(|byte| *byte == b'>').unwrap_or(tag.len())];
+        if let Some(at) = tag.windows(8).position(|window| window == b"charset=") {
+            let value = &tag[at + 8..];
+            let value = value.strip_prefix(b"\"").or_else(|| value.strip_prefix(b"'")).unwrap_or(value);
+            let end = value
+                .iter()
+                .position(|byte| matches!(byte, b'"' | b'\'' | b';' | b' ' | b'/' | b'>'))
+                .unwrap_or(value.len());
+            return Encoding::from_label(std::str::from_utf8(&value[..end]).ok()?);
+        }
+        rest = &rest[start + 5..];
+    }
+    None
+}
+
+/// The encoding named in an XML declaration at the start of `head`, if any.
+fn xml_declared_encoding(head: &[u8]) -> Option<Encoding> {
     let declaration_end = head.iter().position(|byte| *byte == b'>')?;
     let declaration = &head[..declaration_end];
     if !declaration.starts_with(b"<?xml") {
@@ -117,6 +147,93 @@ impl Read for Utf8Source {
     }
 }
 
+/// Opens a book file, or the file `entry` of the zip archive at `path`, as UTF-8 text.
+pub(crate) fn open_book_source(path: &Path, entry: Option<&str>) -> io::Result<Utf8Source> {
+    let Some(name) = entry else {
+        return Utf8Source::open(path);
+    };
+    let archive = ZipArchive::open(path)?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name == name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
+    Utf8Source::new(Box::new(archive.read(entry)?), entry.uncompressed_size)
+}
+
+/// Input that fails once a single XML event has taken more than its byte budget, so a damaged or
+/// hostile file cannot make the XML reader collect an unbounded event in memory. The parser
+/// refills the budget before every event.
+pub(crate) struct EventLimit<R> {
+    input: R,
+    budget: usize,
+}
+
+impl<R> EventLimit<R> {
+    pub(crate) fn new(input: R, budget: usize) -> Self {
+        Self { input, budget }
+    }
+
+    /// Gives the next event its full budget.
+    pub(crate) fn refill(&mut self, budget: usize) {
+        self.budget = budget;
+    }
+
+    pub(crate) fn inner(&self) -> &R {
+        &self.input
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut R {
+        &mut self.input
+    }
+}
+
+impl<R: BufRead> std::io::Read for EventLimit<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let count = available.len().min(out.len());
+        out[..count].copy_from_slice(&available[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl<R: BufRead> BufRead for EventLimit<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.budget == 0 {
+            return Err(std::io::Error::other("XML event is too large"));
+        }
+        let available = self.input.fill_buf()?;
+        let count = available.len().min(self.budget);
+        Ok(&available[..count])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.budget = self.budget.saturating_sub(amount);
+        self.input.consume(amount);
+    }
+}
+
+/// Discards input up to the next `<`, without buffering it.
+pub(crate) fn skip_text(input: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        match available.iter().position(|byte| *byte == b'<') {
+            Some(position) => {
+                input.consume(position);
+                return Ok(());
+            }
+            None => {
+                let length = available.len();
+                input.consume(length);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +273,23 @@ mod tests {
         let (encoding, text) = read_all("ascii-head", &bytes);
         assert_eq!(encoding, Encoding::Windows1251);
         assert!(text.ends_with("xПривет</a>"), "{}", &text[text.len() - 30..]);
+    }
+
+    #[test]
+    fn html_meta_charset_is_a_declaration() {
+        for meta in [
+            "<meta charset=\"koi8-r\">",
+            "<META http-equiv=\"Content-Type\" content=\"text/html; charset=KOI8-R\" />",
+            "<meta name=\"x\"><meta charset=koi8-r>",
+        ] {
+            let mut bytes = format!("<html><head>{meta}</head><body>").into_bytes();
+            bytes.extend(b"\xF0\xF2\xE9\xF7\xE5\xF4</body></html>");
+            let (encoding, text) = read_all("meta", &bytes);
+            assert_eq!(encoding, Encoding::Koi8R, "{meta}");
+            assert!(text.contains("ПРИВЕТ"), "{text}");
+        }
+        // The word outside a meta tag is just text.
+        assert_eq!(meta_charset(b"<p>charset=koi8-r</p>"), None);
     }
 
     #[test]

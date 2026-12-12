@@ -25,6 +25,31 @@ const INPUT_CHUNK: usize = 4096;
 const METHOD_STORED: u16 = 0;
 const METHOD_DEFLATED: u16 = 8;
 
+/// CRC-32 (IEEE, reflected polynomial 0xEDB88320) lookup table, built at compile time.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+};
+
+/// Continues a CRC-32 over `data`; `crc` is the running value before the final inversion.
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for byte in data {
+        crc = CRC_TABLE[((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -44,6 +69,8 @@ pub struct ZipEntry {
     pub name: String,
     pub compressed_size: u64,
     pub uncompressed_size: u64,
+    /// CRC-32 of the uncompressed content, from the central directory.
+    pub crc32: u32,
     method: u16,
     header_offset: u64,
 }
@@ -109,6 +136,7 @@ impl ZipArchive {
                 name,
                 compressed_size: u64::from(u32_at(header, 20)),
                 uncompressed_size: u64::from(u32_at(header, 24)),
+                crc32: u32_at(header, 16),
                 method,
                 header_offset: u64::from(u32_at(header, 42)),
             });
@@ -146,11 +174,17 @@ impl ZipArchive {
             input: vec![0; INPUT_CHUNK],
             input_pos: 0,
             input_len: 0,
+            crc: 0xFFFF_FFFF,
+            expected_crc: entry.crc32,
+            verified: false,
         })
     }
 }
 
 /// Sequential reader of one archive entry.
+///
+/// The CRC-32 of the content is checked when the last byte has been produced; a reader dropped
+/// before that is not checked.
 pub struct ZipEntryReader {
     file: File,
     compressed_left: u64,
@@ -159,9 +193,27 @@ pub struct ZipEntryReader {
     input: Vec<u8>,
     input_pos: usize,
     input_len: usize,
+    /// Running CRC-32 of the output so far, before the final inversion.
+    crc: u32,
+    expected_crc: u32,
+    verified: bool,
 }
 
 impl ZipEntryReader {
+    /// Adds `count` produced bytes to the checksum and, once the entry is complete, compares it.
+    /// A mismatch fails this call and every later one, so the damage cannot be read past.
+    fn finish_read(&mut self, out: &[u8], count: usize) -> io::Result<usize> {
+        self.crc = crc32_update(self.crc, &out[..count]);
+        if self.uncompressed_left > 0 || self.verified {
+            return Ok(count);
+        }
+        if !self.crc != self.expected_crc {
+            return Err(invalid("the zip entry checksum does not match"));
+        }
+        self.verified = true;
+        Ok(count)
+    }
+
     fn fill_input(&mut self) -> io::Result<()> {
         let want = (self.input.len() as u64).min(self.compressed_left) as usize;
         let count = self.file.read(&mut self.input[..want])?;
@@ -181,7 +233,8 @@ impl Read for ZipEntryReader {
         let limit = (out.len() as u64).min(self.uncompressed_left) as usize;
         let out = &mut out[..limit];
         if out.is_empty() {
-            return Ok(0);
+            // At the end this still checks the sum: an empty entry produces no byte at all.
+            return if self.uncompressed_left == 0 { self.finish_read(out, 0) } else { Ok(0) };
         }
         loop {
             if self.input_pos == self.input_len && self.compressed_left > 0 {
@@ -191,10 +244,14 @@ impl Read for ZipEntryReader {
             let Some(state) = self.inflate_state.as_mut() else {
                 // Stored entry: copy.
                 let count = input.len().min(out.len());
+                if count == 0 {
+                    // The stored data ended before the stated size: the directory is damaged.
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the zip entry is truncated"));
+                }
                 out[..count].copy_from_slice(&input[..count]);
                 self.input_pos += count;
                 self.uncompressed_left -= count as u64;
-                return Ok(count);
+                return self.finish_read(out, count);
             };
             let result = inflate(state, input, out, MZFlush::None);
             self.input_pos += result.bytes_consumed;
@@ -202,9 +259,9 @@ impl Read for ZipEntryReader {
             match result.status {
                 Ok(MZStatus::StreamEnd) => {
                     self.uncompressed_left = 0;
-                    return Ok(result.bytes_written);
+                    return self.finish_read(out, result.bytes_written);
                 }
-                Ok(_) if result.bytes_written > 0 => return Ok(result.bytes_written),
+                Ok(_) if result.bytes_written > 0 => return self.finish_read(out, result.bytes_written),
                 // No output yet: more input is needed, if there is any.
                 Ok(_) if self.input_pos == self.input_len && self.compressed_left > 0 => continue,
                 Ok(_) if result.bytes_consumed > 0 => continue,
@@ -226,12 +283,13 @@ pub(crate) mod tests {
             let data = if *deflate { miniz_oxide::deflate::compress_to_vec(content, 6) } else { content.to_vec() };
             let method: u16 = if *deflate { METHOD_DEFLATED } else { METHOD_STORED };
             let offset = out.len() as u32;
+            let crc = !crc32_update(0xFFFF_FFFF, content);
             let common = |out: &mut Vec<u8>| {
                 out.extend(20u16.to_le_bytes()); // version needed
                 out.extend(0x0800u16.to_le_bytes()); // flags: UTF-8 names
                 out.extend(method.to_le_bytes());
                 out.extend([0; 4]); // time and date
-                out.extend(0u32.to_le_bytes()); // crc, not checked by the reader
+                out.extend(crc.to_le_bytes());
                 out.extend((data.len() as u32).to_le_bytes());
                 out.extend((content.len() as u32).to_le_bytes());
                 out.extend((name.len() as u16).to_le_bytes());
@@ -335,6 +393,121 @@ pub(crate) mod tests {
         let result = archive.read(&archive.entries()[0]).unwrap().read_to_end(&mut content);
         assert!(result.is_err() || content != text.as_bytes(), "damaged data must not pass as the original");
         assert!(content.len() <= text.len(), "never more output than the directory states");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn crc32_matches_the_standard_check_value() {
+        assert_eq!(!crc32_update(0xFFFF_FFFF, b"123456789"), 0xCBF4_3926);
+        assert_eq!(!crc32_update(0xFFFF_FFFF, b""), 0);
+    }
+
+    /// Reads entry 0 in pieces of `piece` bytes; returns the content and the result of the
+    /// first read call that failed.
+    fn read_entry(zip: &[u8], name: &str, piece: usize) -> (Vec<u8>, io::Result<()>) {
+        let path = temp_zip(name, zip);
+        let archive = ZipArchive::open(&path).unwrap();
+        let mut reader = archive.read(&archive.entries()[0]).unwrap();
+        let mut content = Vec::new();
+        let mut buffer = vec![0u8; piece];
+        let result = loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break Ok(()),
+                Ok(count) => content.extend_from_slice(&buffer[..count]),
+                Err(error) => break Err(error),
+            }
+        };
+        std::fs::remove_file(&path).unwrap();
+        (content, result)
+    }
+
+    /// Offset of the central directory CRC field of the first entry.
+    fn directory_crc_field(zip: &[u8]) -> usize {
+        zip.windows(4).position(|window| window == CENTRAL_FILE_HEADER.to_le_bytes()).unwrap() + 16
+    }
+
+    #[test]
+    fn intact_entries_pass_the_checksum() {
+        let text = "строка текста\n".repeat(3000);
+        for deflate in [false, true] {
+            for piece in [1, 7, 4096, 1 << 20] {
+                let zip = build_zip(&[("t.txt", text.as_bytes(), deflate)]);
+                let (content, result) = read_entry(&zip, &format!("intact-{deflate}-{piece}"), piece);
+                assert!(result.is_ok(), "deflate {deflate}, piece {piece}: {result:?}");
+                assert!(content == text.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn changed_data_fails_the_checksum() {
+        let text = "строка текста\n".repeat(3000);
+        for deflate in [false, true] {
+            let mut zip = build_zip(&[("t.txt", text.as_bytes(), deflate)]);
+            // Stored data starts after the 30-byte local header, the name and 4 extra bytes.
+            let data = 30 + "t.txt".len() + 4;
+            if deflate {
+                // Flip one bit of a literal-heavy region; the stream may still decode.
+                zip[data + 40] ^= 0x01;
+            } else {
+                zip[data + 100] ^= 0x01;
+            }
+            let (_, result) = read_entry(&zip, &format!("changed-{deflate}"), 4096);
+            let error = result.expect_err("damaged data must not read as intact");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "deflate {deflate}");
+        }
+    }
+
+    #[test]
+    fn changed_crc_field_fails_the_checksum() {
+        for (deflate, content) in [(false, b"hello".as_slice()), (true, b"hello hello hello".as_slice()), (false, b"")]
+        {
+            let mut zip = build_zip(&[("t.txt", content, deflate)]);
+            let field = directory_crc_field(&zip);
+            zip[field] ^= 0x80;
+            let (_, result) = read_entry(&zip, &format!("field-{deflate}-{}", content.len()), 3);
+            let error = result.expect_err("a wrong directory sum must be reported");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn a_stored_entry_shorter_than_stated_fails() {
+        let text = "строка текста\n".repeat(300);
+        let mut zip = build_zip(&[("t.txt", text.as_bytes(), false)]);
+        // The directory's compressed size says 100 bytes; the content size stays as it is.
+        let field = directory_crc_field(&zip) + 4;
+        zip[field..field + 4].copy_from_slice(&100u32.to_le_bytes());
+        let (content, result) = read_entry(&zip, "short-stored", 4096);
+        assert!(result.is_err(), "a cut stored entry must not end like a whole one");
+        assert!(content.len() <= 100);
+    }
+
+    #[test]
+    fn a_failed_checksum_keeps_failing() {
+        let mut zip = build_zip(&[("t.txt", b"hello", false)]);
+        let field = directory_crc_field(&zip);
+        zip[field] ^= 1;
+        let path = temp_zip("keeps-failing", &zip);
+        let archive = ZipArchive::open(&path).unwrap();
+        let mut reader = archive.read(&archive.entries()[0]).unwrap();
+        let mut buffer = [0u8; 16];
+        assert!(reader.read(&mut buffer).is_err());
+        assert!(reader.read(&mut buffer).is_err(), "the next call must not report a clean end");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_reader_stopped_early_is_not_checked() {
+        let text = "строка текста\n".repeat(500);
+        let mut zip = build_zip(&[("t.txt", text.as_bytes(), true)]);
+        let field = directory_crc_field(&zip);
+        zip[field] ^= 1;
+        let path = temp_zip("early", &zip);
+        let archive = ZipArchive::open(&path).unwrap();
+        let mut buffer = [0u8; 100];
+        let count = archive.read(&archive.entries()[0]).unwrap().read(&mut buffer).unwrap();
+        assert_eq!(&buffer[..count], &text.as_bytes()[..count]);
         std::fs::remove_file(&path).unwrap();
     }
 }

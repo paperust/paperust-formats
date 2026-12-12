@@ -10,7 +10,7 @@
 //! pages are numbered through the book.
 
 use std::cell::Cell;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::PathBuf;
 
 use paperust_fonts::Style;
@@ -23,8 +23,7 @@ use paperust_text::{Codepoints, normalize_nfc};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::source::Utf8Source;
-use crate::zip::ZipArchive;
+use crate::source::{EventLimit, Utf8Source, open_book_source, skip_text};
 
 /// A run of this many bytes without whitespace is cut into separate words.
 const MAX_WORD_BYTES: usize = 200;
@@ -53,60 +52,6 @@ fn is_arabic_word(word: &[u8]) -> bool {
     Codepoints::new(word)
         .find(|cp| *cp >= 0x80)
         .is_some_and(|cp| matches!(cp, 0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE))
-}
-
-/// Input that fails once a single XML event has taken more than its byte budget, so a damaged or
-/// hostile file cannot make the XML reader collect an unbounded event in memory. The parser
-/// refills the budget before every event.
-struct EventLimit<R> {
-    input: R,
-    budget: usize,
-}
-
-impl<R: BufRead> std::io::Read for EventLimit<R> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let available = self.fill_buf()?;
-        let count = available.len().min(out.len());
-        out[..count].copy_from_slice(&available[..count]);
-        self.consume(count);
-        Ok(count)
-    }
-}
-
-impl<R: BufRead> BufRead for EventLimit<R> {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        if self.budget == 0 {
-            return Err(std::io::Error::other("XML event is too large"));
-        }
-        let available = self.input.fill_buf()?;
-        let count = available.len().min(self.budget);
-        Ok(&available[..count])
-    }
-
-    fn consume(&mut self, amount: usize) {
-        self.budget = self.budget.saturating_sub(amount);
-        self.input.consume(amount);
-    }
-}
-
-/// Discards input up to the next `<`, without buffering it.
-fn skip_text(input: &mut impl BufRead) -> std::io::Result<()> {
-    loop {
-        let available = input.fill_buf()?;
-        if available.is_empty() {
-            return Ok(());
-        }
-        match available.iter().position(|byte| *byte == b'<') {
-            Some(position) => {
-                input.consume(position);
-                return Ok(());
-            }
-            None => {
-                let length = available.len();
-                input.consume(length);
-            }
-        }
-    }
 }
 
 /// What one `parse_pages` call works with.
@@ -565,22 +510,13 @@ impl Fb2Parser {
     }
 
     fn open_source(&self) -> std::io::Result<Utf8Source> {
-        let Some(name) = &self.entry else {
-            return Utf8Source::open(&self.path);
-        };
-        let archive = ZipArchive::open(&self.path)?;
-        let entry = archive
-            .entries()
-            .iter()
-            .find(|entry| &entry.name == name)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file in the archive"))?;
-        Utf8Source::new(Box::new(archive.read(entry)?), entry.uncompressed_size)
+        open_book_source(&self.path, self.entry.as_deref())
     }
 
     fn open(&mut self) -> bool {
         let Ok(source) = self.open_source() else { return false };
         self.file_size = source.progress().1;
-        let mut reader = Reader::from_reader(EventLimit { input: BufReader::new(source), budget: MAX_EVENT_BYTES });
+        let mut reader = Reader::from_reader(EventLimit::new(BufReader::new(source), MAX_EVENT_BYTES));
         let config = reader.config_mut();
         // An empty element is reported as a start and an end, as a SAX parser does.
         config.expand_empty_elements = true;
@@ -595,7 +531,7 @@ impl Fb2Parser {
 
     fn update_progress(&mut self) {
         if let Some(reader) = &self.reader {
-            self.consumed = reader.get_ref().input.get_ref().progress().0;
+            self.consumed = reader.get_ref().inner().get_ref().progress().0;
         }
     }
 }
@@ -645,11 +581,11 @@ impl ContentParser for Fb2Parser {
             let Some(reader) = self.reader.as_mut() else { return false };
             // The content of skipped elements, typically a base64 image of hundreds of
             // kilobytes, is discarded straight from the input instead of being collected.
-            if self.skip_until_depth < self.depth && skip_text(&mut reader.get_mut().input).is_err() {
+            if self.skip_until_depth < self.depth && skip_text(reader.get_mut().inner_mut()).is_err() {
                 self.reader = None;
                 return false;
             }
-            reader.get_mut().budget = MAX_EVENT_BYTES;
+            reader.get_mut().refill(MAX_EVENT_BYTES);
             let event = match reader.read_event_into(&mut buffer) {
                 Ok(event) => event,
                 Err(_) => {

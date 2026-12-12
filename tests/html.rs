@@ -1,0 +1,372 @@
+//! Compares HTML pagination with the C++ firmware (`testdata/golden/pages/reference.html.txt`)
+//! and checks the element handling ported from `ChapterHtmlSlimParser.cpp`.
+
+mod common;
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use paperust_fonts::{FontFamily, Style, builtin};
+use paperust_formats::html::HtmlChapterParser;
+use paperust_hyphen::Hyphenator;
+use paperust_layout::{
+    BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig, TextMeasure, WidthMode,
+};
+use paperust_text::Codepoints;
+
+fn testdata(path: &str) -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata")).join(path)
+}
+
+fn reader_family() -> &'static FontFamily<'static> {
+    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
+}
+
+/// The configuration of the C++ `reader-test` tool.
+fn config() -> RenderConfig {
+    RenderConfig {
+        font_id: builtin::READER_SMALL,
+        line_compression: 1.0,
+        indent_level: 0,
+        spacing_level: 1,
+        paragraph_alignment: BlockStyle::Justified,
+        hyphenation: true,
+        show_images: false,
+        viewport_width: 464,
+        viewport_height: 765,
+    }
+}
+
+fn parser(path: &Path) -> HtmlChapterParser {
+    HtmlChapterParser::new(path, None, config(), Hyphenator::new()).with_header_sections()
+}
+
+fn paginate_with(mut parser: HtmlChapterParser, first_batch: u32) -> (Vec<Page>, HtmlChapterParser) {
+    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let mut pages = Vec::new();
+    let mut batch = first_batch;
+    while parser.has_more_content() {
+        let before = pages.len();
+        assert!(parser.parse_pages(&measure, &mut |page| pages.push(page), batch, &mut || false), "parse failed");
+        assert!(pages.len() > before || !parser.has_more_content(), "no progress after {} pages", pages.len());
+        if batch != 0 {
+            batch = if pages.len() >= 30 { 50 } else { 5 };
+        }
+    }
+    (pages, parser)
+}
+
+fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, HtmlChapterParser) {
+    paginate_with(parser(path), first_batch)
+}
+
+/// One line per text line, every word followed by a space, pages separated by a marker.
+fn dump(pages: &[Page]) -> String {
+    let family = reader_family();
+    let mut out = String::new();
+    for page in pages {
+        out.push_str("--- page ---\n");
+        for PageElement::Line { line, .. } in &page.elements {
+            for word in &line.words {
+                for cp in Codepoints::new(&word.text) {
+                    let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
+                    out.push(shown.unwrap_or('?'));
+                }
+                out.push(' ');
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn golden(name: &str) -> String {
+    let text = std::fs::read_to_string(testdata(&format!("golden/pages/{name}"))).expect("golden dump exists");
+    let mut out = String::new();
+    for line in text.lines().filter(|line| !line.starts_with("HTML:")) {
+        if line.starts_with("    --- Page ") {
+            out.push_str("--- page ---\n");
+        } else {
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+    out
+}
+
+fn assert_same(actual: &str, expected: &str) {
+    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
+    if let Some((line, (ours, theirs))) = mismatch {
+        panic!("line {} differs\n  rust: {ours:?}\n  c++:  {theirs:?}", line + 1);
+    }
+    assert_eq!(actual.lines().count(), expected.lines().count(), "number of lines");
+}
+
+/// Lays out an HTML text and returns its lines as words joined by spaces, with the style of
+/// each word marked: `*bold*`, `_italic_`.
+fn lines_of(html: &str) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("paperust-html-{}-{}", std::process::id(), html.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("doc.html");
+    std::fs::write(&path, html).unwrap();
+    let (pages, _) = paginate(&path, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut lines = Vec::new();
+    for page in &pages {
+        for PageElement::Line { line, .. } in &page.elements {
+            let words: Vec<String> = line
+                .words
+                .iter()
+                .map(|word| {
+                    let text = String::from_utf8_lossy(&word.text).into_owned();
+                    match word.style {
+                        Style::Bold => format!("*{text}*"),
+                        Style::Italic => format!("_{text}_"),
+                        Style::BoldItalic => format!("*_{text}_*"),
+                        Style::Regular => text,
+                    }
+                })
+                .collect();
+            lines.push(words.join(" "));
+        }
+    }
+    lines
+}
+
+#[test]
+fn html_pages_match_cpp() {
+    let (pages, parser) = paginate(&testdata("books/reference.html"), 5);
+    assert_same(&dump(&pages), &golden("reference.html.txt"));
+    let titles: Vec<&str> = parser.sections().iter().map(|section| section.title.as_str()).collect();
+    assert_eq!(titles, ["Chapter One", "Глава вторая", "Chapter Three"]);
+    let pages_of: Vec<u32> = parser.sections().iter().map(|section| section.page).collect();
+    assert_eq!(pages_of[0], 0);
+    assert!(pages_of.windows(2).all(|pair| pair[0] < pair[1]), "{pages_of:?}");
+    assert_eq!(parser.progress().0, parser.progress().1, "the whole file was read");
+}
+
+#[test]
+fn batch_size_does_not_change_pages() {
+    let path = testdata("books/reference.html");
+    let (unlimited, whole) = paginate(&path, 0);
+    for batch in [1, 2, 5] {
+        let (batched, parser) = paginate(&path, batch);
+        assert!(batched == unlimited, "batch size {batch} gives different pages");
+        assert_eq!(parser.sections(), whole.sections(), "batch size {batch}");
+    }
+}
+
+#[test]
+fn blocks_emphasis_and_lists() {
+    let lines = lines_of(
+        "<html><head><title>Not shown</title></head><body>\
+         <h2>Head <em>line</em></h2>\
+         <p>One <b>bold</b> and <i>italic</i> and <code>code</code>.</p>\
+         <ul><li>first</li><li>second</li></ul>\
+         <ol><li>one</li><li>two</li></ol>\
+         <p>line<br/>break</p>\
+         </body></html>",
+    );
+    assert_eq!(
+        lines,
+        [
+            "*Head* *_line_*",
+            // The style changes inside "code.": two words, as in the C++ firmware.
+            "One *bold* and _italic_ and _code_ .",
+            "\u{2022} first",
+            "\u{2022} second",
+            "1. one",
+            "2. two",
+            "line",
+            "break",
+        ]
+    );
+}
+
+#[test]
+fn skipped_and_replaced_elements() {
+    let lines = lines_of(
+        "<body><p>before</p>\
+         <p hidden=\"\">hidden text</p>\
+         <div role=\"doc-pagebreak\">12</div>\
+         <a href=\"#x\" aria-hidden=\"true\">anchor</a>\
+         <table><tr><td>cell</td></tr></table>\
+         <img src=\"a.gif\"/>\
+         <img src=\"pic.jpg\" alt=\"A &amp; B\"/>\
+         <img src=\"pic.png\"/>\
+         <p>after</p></body>",
+    );
+    assert_eq!(lines, ["before", "_[Table omitted]_", "_[Image: A & B]_", "_[Image]_", "after"]);
+}
+
+#[test]
+fn entities_and_whitespace() {
+    let lines = lines_of("<body><p>a&nbsp;b &mdash; &#1046;&#x416; &unknown; \u{FEFF}c   \n d</p></body>");
+    assert_eq!(lines, ["a\u{A0}b \u{2014} ЖЖ c d"]);
+}
+
+#[test]
+fn preformatted_text_keeps_lines_and_spaces() {
+    let lines = lines_of("<body><pre>first  line\n\tindented\n</pre><p>after</p></body>");
+    assert_eq!(lines, ["first \u{A0}line", "\u{A0}\u{A0}\u{A0}\u{A0}indented", "after"]);
+}
+
+#[test]
+fn text_after_a_closed_paragraph_joins_it() {
+    // As in the C++ firmware: a block is laid out when the next one starts.
+    assert_eq!(lines_of("<body><p>one</p>two<p>three</p></body>"), ["one two", "three"]);
+}
+
+#[test]
+fn hostile_documents_are_bounded() {
+    // Deep nesting; a word of 20 000 letters, cut into parts of 200 bytes; a paragraph of 30 000
+    // words, longer than the largest XML event the reader accepts, so it must arrive in pieces.
+    let deep = format!("<body>{}text{}</body>", "<div>".repeat(5000), "</div>".repeat(5000));
+    assert_eq!(lines_of(&deep), ["text"]);
+    let long_word = format!("<body><p>{}</p></body>", "x".repeat(20_000));
+    assert!(lines_of(&long_word).iter().all(|line| line.len() <= 200));
+    let long_paragraph = format!("<body><p>{}</p></body>", "word ".repeat(30_000));
+    let lines = lines_of(&long_paragraph);
+    assert_eq!(lines.iter().map(|line| line.split(' ').count()).sum::<usize>(), 30_000);
+    // A million spaces in `pre` make at most one line of no-break spaces before the word.
+    let spaces = format!("<body><pre>{}x</pre></body>", " ".repeat(1_000_000));
+    let lines = lines_of(&spaces);
+    assert_eq!(lines.last().map(|line| line.ends_with('x')), Some(true));
+    assert!(lines.iter().map(String::len).sum::<usize>() < 1000, "{} lines", lines.len());
+    // Mismatched closing tags do not keep blocks open: alignment comes back to the document's.
+    let mismatched = format!("<body>{}<p>text</p></body>", "<h1></span>".repeat(10_000));
+    assert_eq!(lines_of(&mismatched), ["text"]);
+    // Closing tags before anything opens do not lift the nesting limit.
+    let underflow =
+        format!("<body>{}{}x{}<p>text</p></body>", "</b>".repeat(5000), "<div>".repeat(5000), "</div>".repeat(5000));
+    assert_eq!(lines_of(&underflow), ["x", "text"]);
+    // Broken markup ends the document with what was read; nothing panics.
+    for broken in ["<body><p>a & b</p></body>", "<body><p>unclosed", "<<<>>>", "", "<p attr=\"x</p>"] {
+        let _ = lines_of(broken);
+    }
+}
+
+#[test]
+fn html_books_open_from_files_and_archives() {
+    use paperust_formats::{BookSource, open};
+    let dir = std::env::temp_dir().join(format!("paperust-html-open-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let html = std::fs::read(testdata("books/reference.html")).unwrap();
+    std::fs::write(dir.join("book.htm"), &html).unwrap();
+    let zip = common::zip_stored(&[("book.html", &html)]);
+    std::fs::write(dir.join("book.html.zip"), zip).unwrap();
+
+    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let mut results = Vec::new();
+    for source in
+        [BookSource::file(dir.join("book.htm")), BookSource::zip_entry(dir.join("book.html.zip"), "book.html")]
+    {
+        let mut parser = open(&source, config(), &dir.join("work")).unwrap();
+        let mut pages = Vec::new();
+        while parser.has_more_content() {
+            assert!(parser.parse_pages(&measure, &mut |page| pages.push(page), 5, &mut || false));
+        }
+        assert_eq!(parser.sections().len(), 3);
+        results.push(pages);
+    }
+    assert!(results[0] == results[1], "the archive must not change the pages");
+    assert_same(&dump(&results[0]), &golden("reference.html.txt"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn anchors_take_the_page_of_their_first_content() {
+    let dir = std::env::temp_dir().join(format!("paperust-html-anchors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paragraph = "<p>Text of the paragraph, long enough to fill a few lines of the page when repeated.</p>";
+    let html = format!(
+        "<body><h1 id=\"top\">Top</h1>{}<div id=\"middle\"></div>{}<h2 id=\"end\">End</h2><span id=\"last\"></span></body>",
+        paragraph.repeat(40),
+        paragraph.repeat(40)
+    );
+    std::fs::write(dir.join("doc.html"), html).unwrap();
+    let ids = ["top", "middle", "end", "last", "absent"].map(String::from).to_vec();
+    let parser = HtmlChapterParser::new(dir.join("doc.html"), None, config(), Hyphenator::new()).with_anchors(ids);
+    let (pages, parser) = paginate_with(parser, 2);
+    let page_of = |text: &str| {
+        pages.iter().position(|page| {
+            page.elements.iter().any(|PageElement::Line { line, .. }| {
+                line.words.iter().any(|word| String::from_utf8_lossy(&word.text) == text)
+            })
+        })
+    };
+    assert_eq!(parser.anchor_page(0), Some(0));
+    let middle = parser.anchor_page(1).unwrap();
+    assert!(middle > 0 && middle < pages.len() as u32 - 1, "{middle} of {}", pages.len());
+    assert_eq!(parser.anchor_page(2).map(|page| page as usize), page_of("End"));
+    assert_eq!(parser.anchor_page(3), Some(pages.len() as u32 - 1), "an id with nothing after it");
+    assert_eq!(parser.anchor_page(4), None, "an id that is not in the document");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Lays out an HTML text and returns, for every line, its horizontal offset, its alignment and
+/// its text.
+fn placed_lines(html: &str) -> Vec<(i16, BlockStyle, String)> {
+    let dir = std::env::temp_dir().join(format!("paperust-html-placed-{}-{}", std::process::id(), html.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("doc.html"), html).unwrap();
+    let (pages, _) = paginate(&dir.join("doc.html"), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut lines = Vec::new();
+    for page in &pages {
+        for PageElement::Line { line, x, .. } in &page.elements {
+            let words: Vec<String> =
+                line.words.iter().map(|word| String::from_utf8_lossy(&word.text).into_owned()).collect();
+            lines.push((*x, line.style, words.join(" ")));
+        }
+    }
+    lines
+}
+
+#[test]
+fn style_attributes_indent_align_and_hide() {
+    let lines = placed_lines(
+        "<body><p style=\"margin-left: 20px; text-align: center\">indented</p>\
+         <div style=\"padding-left: 10px\"><p style=\"margin-left: 5px\">nested</p></div>\
+         <p style=\"margin-left: 100em\">capped</p>\
+         <p style=\"display: none\">hidden</p>\
+         <p style=\"font-weight: bold\">heavy <b style=\"font-weight: normal\">light</b></p>\
+         <h2 style=\"text-align: left\">Heading</h2>\
+         <p>plain</p></body>",
+    );
+    let summary: Vec<(i16, BlockStyle, &str)> =
+        lines.iter().map(|(x, style, text)| (*x, *style, text.as_str())).collect();
+    // A horizontal inset is at most two line heights.
+    let cap = summary[2].0;
+    let line_height = FontMeasure::new(reader_family(), WidthMode::AdvanceSum).line_height();
+    assert_eq!(i32::from(cap), 2 * line_height);
+    assert_eq!(
+        summary,
+        [
+            (20, BlockStyle::Center, "indented"),
+            (15, BlockStyle::Justified, "nested"),
+            (cap, BlockStyle::Justified, "capped"),
+            (0, BlockStyle::Justified, "heavy light"),
+            (0, BlockStyle::Left, "Heading"),
+            (0, BlockStyle::Justified, "plain"),
+        ]
+    );
+    let styled =
+        lines_of("<body><p style=\"font-weight: bold\">heavy <b style=\"font-weight: normal\">light</b></p></body>");
+    assert_eq!(styled, ["*heavy* light"]);
+}
+
+#[test]
+fn vertical_margins_move_the_next_lines_down() {
+    let y_of = |html: &str| {
+        let dir = std::env::temp_dir().join(format!("paperust-html-y-{}-{}", std::process::id(), html.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("doc.html"), html).unwrap();
+        let (pages, _) = paginate(&dir.join("doc.html"), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        pages[0].elements.iter().map(|PageElement::Line { y, .. }| *y).collect::<Vec<_>>()
+    };
+    let plain = y_of("<body><p>one</p><p>two</p></body>");
+    let spaced = y_of("<body><p style=\"margin-bottom: 30px\">one</p><p style=\"margin-top: 10px\">two</p></body>");
+    assert_eq!(spaced[0], plain[0]);
+    assert_eq!(spaced[1], plain[1] + 40, "the bottom of one and the top of the next add up");
+}
