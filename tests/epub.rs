@@ -30,6 +30,7 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
+        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,

@@ -23,7 +23,7 @@ use paperust_text::{Codepoints, normalize_nfc};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::source::{EventLimit, Utf8Source, open_book_source, skip_text};
+use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
 
 /// A run of this many bytes without whitespace is cut into separate words.
 const MAX_WORD_BYTES: usize = 200;
@@ -72,6 +72,7 @@ pub struct Fb2Parser {
     entry: Option<String>,
     config: RenderConfig,
     reader: Option<Reader<EventLimit<BufReader<Utf8Source>>>>,
+    open_elements: OpenElements,
     file_size: u64,
     consumed: u64,
     has_more: bool,
@@ -122,6 +123,7 @@ impl Fb2Parser {
             entry: None,
             config,
             reader: None,
+            open_elements: OpenElements::default(),
             file_size: 0,
             consumed: 0,
             has_more: true,
@@ -516,17 +518,17 @@ impl Fb2Parser {
     fn open(&mut self) -> bool {
         let Ok(source) = self.open_source() else { return false };
         self.file_size = source.progress().1;
-        let mut reader = Reader::from_reader(EventLimit::new(BufReader::new(source), MAX_EVENT_BYTES));
-        let config = reader.config_mut();
-        // An empty element is reported as a start and an end, as a SAX parser does.
-        config.expand_empty_elements = true;
-        // Real books have mismatched tags; keep reading instead of failing.
-        config.check_end_names = false;
-        config.allow_unmatched_ends = true;
-        self.reader = Some(reader);
+        self.reader = Some(document_reader(EventLimit::new(BufReader::new(source), MAX_EVENT_BYTES)));
+        self.open_elements = OpenElements::default();
         self.page = Page::default();
         self.next_y = 0;
         true
+    }
+
+    /// Frees the reader's stack of open names; see [`restart`].
+    fn restart_reader(&mut self) {
+        self.reader = self.reader.take().map(restart);
+        self.open_elements = OpenElements::default();
     }
 
     fn update_progress(&mut self) {
@@ -594,6 +596,9 @@ impl ContentParser for Fb2Parser {
                     return false;
                 }
             };
+            if !self.open_elements.track(&event) {
+                self.restart_reader();
+            }
             match event {
                 Event::Eof => break,
                 Event::Start(element) => self.on_start(element.name().as_ref().as_bytes(), &mut batch),

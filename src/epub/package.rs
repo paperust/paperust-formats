@@ -12,6 +12,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::html::{attribute_text, reference_text};
+use crate::source::OpenElements;
 use crate::zip::{ZipArchive, ZipEntry};
 
 /// Largest container, package or table of contents file read.
@@ -158,8 +159,13 @@ fn package_path(archive: &ZipArchive) -> io::Result<String> {
     let container = read_entry(archive, "META-INF/container.xml", MAX_CONTAINER_BYTES)?;
     let mut reader = xml_reader(&container);
     let mut buffer = Vec::new();
+    let mut open_elements = OpenElements::default();
     loop {
-        match reader.read_event_into(&mut buffer) {
+        let event = reader.read_event_into(&mut buffer);
+        if event.as_ref().is_ok_and(|event| !open_elements.track(event)) {
+            return Err(invalid("container.xml names no package file"));
+        }
+        match event {
             Ok(Event::Start(element)) if local_name(element.name().as_ref().as_bytes()) == b"rootfile" => {
                 if let Some(path) = attribute(&element, b"full-path", MAX_HREF_BYTES).filter(|path| !path.is_empty()) {
                     return Ok(resolve("", &path));
@@ -198,10 +204,12 @@ fn parse_package(data: &[u8], base: &str) -> EpubPackage {
 
     let mut reader = xml_reader(data);
     let mut buffer = Vec::new();
+    let mut open_elements = OpenElements::default();
     loop {
         let event = match reader.read_event_into(&mut buffer) {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(event) => event,
+            Ok(event) if open_elements.track(&event) => event,
+            Ok(_) => break,
         };
         match event {
             Event::Start(element) => {

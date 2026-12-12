@@ -12,6 +12,7 @@ use super::package::{
     read_entry, resolve, xml_reader,
 };
 use crate::html::reference_text;
+use crate::source::OpenElements;
 use crate::zip::ZipArchive;
 
 /// Longest label read, as in the C++ parsers.
@@ -58,11 +59,12 @@ fn parse_ncx(data: &[u8], base: &str) -> Option<Vec<TocEntry>> {
     let mut reader = xml_reader(data);
     let mut buffer = Vec::new();
     let mut seen_ncx = false;
+    let mut open_elements = OpenElements::default();
     loop {
         let event = match reader.read_event_into(&mut buffer) {
             Ok(Event::Eof) => break,
-            Err(_) => return (!entries.is_empty()).then_some(entries),
-            Ok(event) => event,
+            Ok(event) if open_elements.track(&event) => event,
+            Ok(_) | Err(_) => return (!entries.is_empty()).then_some(entries),
         };
         match &event {
             Event::Start(element) => match local_name(element.name().as_ref().as_bytes()) {
@@ -121,11 +123,12 @@ fn parse_nav(data: &[u8], base: &str) -> Option<Vec<TocEntry>> {
     let mut found_toc = false;
     let mut reader = xml_reader(data);
     let mut buffer = Vec::new();
+    let mut open_elements = OpenElements::default();
     loop {
         let event = match reader.read_event_into(&mut buffer) {
             Ok(Event::Eof) => break,
-            Err(_) => break,
-            Ok(event) => event,
+            Ok(event) if open_elements.track(&event) => event,
+            Ok(_) | Err(_) => break,
         };
         match &event {
             Event::Start(element) => match local_name(element.name().as_ref().as_bytes()) {

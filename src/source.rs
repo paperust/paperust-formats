@@ -5,6 +5,8 @@ use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 use paperust_layout::{Encoding, detect_encoding};
+use quick_xml::Reader;
+use quick_xml::events::Event;
 
 use crate::zip::ZipArchive;
 
@@ -161,6 +163,67 @@ pub(crate) fn open_book_source(path: &Path, entry: Option<&str>) -> io::Result<U
     Utf8Source::new(Box::new(archive.read(entry)?), entry.uncompressed_size)
 }
 
+/// Elements open at once that a parser follows. quick-xml keeps the name of every open element
+/// (even without end-name checks), so a document that opens a million elements and never closes
+/// them would hold tens of megabytes. Real books nest a few dozen levels, but HTML may leave
+/// `<p>`, `<dd>` or `<li>` unclosed, so a whole book can pile up on the stack.
+const MAX_OPEN_ELEMENTS: usize = 10_000;
+/// Bytes of the names of the elements open at once, for the same reason: one name may be as
+/// long as an event.
+const MAX_OPEN_NAME_BYTES: usize = 64 * 1024;
+
+/// Follows the stack of open element names that the XML reader keeps, to act before it grows past
+/// [`MAX_OPEN_ELEMENTS`] or [`MAX_OPEN_NAME_BYTES`]. The reader stores a name for every start
+/// event (an expanded empty element included) and drops the last one at every end event, matched
+/// or not, as `check_end_names` is off; an [`Event::Empty`] leaves the stack alone.
+#[derive(Debug, Default)]
+pub(crate) struct OpenElements {
+    name_lengths: Vec<usize>,
+    name_bytes: usize,
+}
+
+impl OpenElements {
+    /// Follows one event; false once the open elements pass a limit, and the document must be
+    /// treated as damaged.
+    pub(crate) fn track(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Start(element) => {
+                let length = element.name().as_ref().len();
+                self.name_lengths.push(length);
+                self.name_bytes += length;
+                self.name_lengths.len() <= MAX_OPEN_ELEMENTS && self.name_bytes <= MAX_OPEN_NAME_BYTES
+            }
+            Event::End(_) => {
+                if let Some(length) = self.name_lengths.pop() {
+                    self.name_bytes -= length;
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+/// A reader of a book document that tolerates the errors real books have. Empty elements are
+/// reported as [`Event::Empty`], so that after any start or end event the reader is between
+/// markup and [`restart`] can take over.
+pub(crate) fn document_reader<R: BufRead>(input: R) -> Reader<R> {
+    let mut reader = Reader::from_reader(input);
+    let config = reader.config_mut();
+    config.expand_empty_elements = false;
+    // Real books have mismatched tags; keep reading instead of failing.
+    config.check_end_names = false;
+    config.allow_unmatched_ends = true;
+    reader
+}
+
+/// Continues a [`document_reader`] with an empty stack of open names. The parsers keep their own
+/// nesting and never look at that stack, so this only frees it. Call it right after a start or
+/// end event, when the reader stands after the `>` of a tag: a new reader starts reading text.
+pub(crate) fn restart<R: BufRead>(reader: Reader<R>) -> Reader<R> {
+    document_reader(reader.into_inner())
+}
+
 /// Input that fails once a single XML event has taken more than its byte budget, so a damaged or
 /// hostile file cannot make the XML reader collect an unbounded event in memory. The parser
 /// refills the budget before every event.
@@ -303,5 +366,70 @@ mod tests {
         let bytes: Vec<u8> = b"\xEF\xF0\xE8\xE2\xE5\xF2 ".iter().copied().cycle().take(7 * 3000).collect();
         let (_, text) = read_all("long", &bytes);
         assert_eq!(text, "привет ".repeat(3000));
+    }
+
+    /// Feeds a document to an XML reader configured as the parsers configure it; returns the
+    /// number of events read before the end or before `OpenElements` stopped it, and whether it
+    /// stopped.
+    fn follow(document: &str) -> (usize, bool) {
+        let mut reader = quick_xml::Reader::from_str(document);
+        let config = reader.config_mut();
+        config.expand_empty_elements = true;
+        config.check_end_names = false;
+        config.allow_unmatched_ends = true;
+        let mut open = OpenElements::default();
+        let mut events = 0;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) | Err(_) => return (events, false),
+                Ok(event) if !open.track(&event) => return (events, true),
+                Ok(_) => events += 1,
+            }
+        }
+    }
+
+    #[test]
+    fn open_elements_stop_deep_nesting_only() {
+        let balanced = "<a><b/>text</a>".repeat(10_000);
+        assert!(!follow(&format!("<r>{balanced}</r>")).1, "many closed elements are fine");
+        let unmatched = format!("<r>{}</r>", "</x>".repeat(10_000));
+        assert!(!follow(&unmatched).1, "unmatched ends do not underflow");
+        let mismatched = "<p></q>".repeat(10_000);
+        assert!(!follow(&mismatched).1, "a mismatched end still closes the last element");
+
+        let deep = "<div>".repeat(MAX_OPEN_ELEMENTS + 1);
+        assert_eq!(follow(&deep), (MAX_OPEN_ELEMENTS, true));
+        let within = "<div>".repeat(MAX_OPEN_ELEMENTS);
+        assert!(!follow(&within).1);
+
+        let name = "n".repeat(1000);
+        let long_names = format!("<{name}>").repeat(MAX_OPEN_NAME_BYTES / 1000 + 1);
+        assert_eq!(follow(&long_names), (MAX_OPEN_NAME_BYTES / 1000, true));
+    }
+
+    #[test]
+    fn a_restarted_reader_reads_on_from_the_same_place() {
+        let document = "<a x='1'>one<b/>two &amp; <c>three</c></a><d>four</d>";
+        let events = |restart_every: Option<usize>| {
+            let mut reader = document_reader(document.as_bytes());
+            let mut out = Vec::new();
+            let mut buffer = Vec::new();
+            loop {
+                let event = reader.read_event_into(&mut buffer).unwrap().into_owned();
+                if event == Event::Eof {
+                    return out;
+                }
+                let between_tags = matches!(event, Event::Start(_) | Event::End(_) | Event::Empty(_));
+                out.push(event);
+                if between_tags && restart_every.is_some_and(|every| out.len().is_multiple_of(every)) {
+                    reader = restart(reader);
+                }
+            }
+        };
+        let plain = events(None);
+        assert_eq!(plain.len(), 13);
+        for every in 1..4 {
+            assert_eq!(events(Some(every)), plain, "restarted every {every} events");
+        }
     }
 }

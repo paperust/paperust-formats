@@ -24,9 +24,9 @@ use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_layout::{
     BlockStyle, ContentParser, Encoding, LayoutContext, MAX_SECTIONS, MAX_WORDS_PER_BLOCK, Page, PageElement,
-    ParsedText, RenderConfig, Section, TextLine, TextMeasure, detect_encoding,
+    ParsedText, RenderConfig, Section, TextLine, TextMeasure, detect_encoding, text_hyphenator,
 };
-use paperust_text::{Codepoints, normalize_nfc};
+use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, normalize_nfc};
 
 use tokenizer::{Token, tokenize_line};
 
@@ -48,6 +48,18 @@ fn is_arabic_word(word: &[u8]) -> bool {
     Codepoints::new(word)
         .find(|cp| *cp >= 0x80)
         .is_some_and(|cp| matches!(cp, 0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE))
+}
+
+/// Reads until `buffer` is full or the file ends.
+fn read_up_to(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read(&mut buffer[filled..])? {
+            0 => break,
+            count => filled += count,
+        }
+    }
+    Ok(filled)
 }
 
 /// State of one `parse_pages` call.
@@ -79,6 +91,8 @@ pub struct MarkdownParser {
     has_more: bool,
     rtl: bool,
     encoding: Encoding,
+    /// Chosen when the file is first read; the same for every batch.
+    hyphenator: Hyphenator,
     // State carried from one batch to the next.
     /// Blocks read but not laid out yet. Only the last block can belong to a paragraph that is
     /// still open.
@@ -117,6 +131,7 @@ impl MarkdownParser {
             has_more: true,
             rtl: false,
             encoding: Encoding::Utf8,
+            hyphenator: Hyphenator::new(),
             pending_blocks: VecDeque::new(),
             pending_page: None,
             pages_total: 0,
@@ -210,10 +225,11 @@ impl MarkdownParser {
         let line_height = self.line_height(batch);
         let spacing = self.config.paragraph_spacing(line_height);
         let viewport_height = i32::from(self.config.viewport_height);
+        // A copy: the context lives while `self` changes.
+        let hyphenator = self.hyphenator;
         let context = LayoutContext {
             measure: batch.measure,
-            // Markdown carries no language, so only explicit hyphens and oversized words break.
-            hyphenator: &Hyphenator::new(),
+            hyphenator: &hyphenator,
             viewport_width: self.config.viewport_width,
         };
         let stopped = Cell::new(false);
@@ -407,6 +423,10 @@ impl ContentParser for MarkdownParser {
             let (encoding, bom_bytes) = detect_encoding(&head[..peeked]);
             self.encoding = encoding;
             self.offset = bom_bytes as u64;
+            let mut sample = vec![0; LANGUAGE_SAMPLE_BYTES];
+            let sampled =
+                file.seek(SeekFrom::Start(self.offset)).and_then(|_| read_up_to(&mut file, &mut sample)).unwrap_or(0);
+            self.hyphenator = text_hyphenator(&self.config, encoding, &sample[..sampled]);
         }
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return false;

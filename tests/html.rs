@@ -31,6 +31,7 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
+        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -369,4 +370,15 @@ fn vertical_margins_move_the_next_lines_down() {
     let spaced = y_of("<body><p style=\"margin-bottom: 30px\">one</p><p style=\"margin-top: 10px\">two</p></body>");
     assert_eq!(spaced[0], plain[0]);
     assert_eq!(spaced[1], plain[1] + 40, "the bottom of one and the top of the next add up");
+}
+
+#[test]
+fn unclosed_paragraphs_do_not_end_a_long_book() {
+    // Old HTML leaves `<p>` and `<dd>` unclosed, so every paragraph stays open in the XML
+    // reader: more of them than the reader may keep open must still be read to the end.
+    let body: String = (0..12_000).map(|i| format!("<dd>p{i}\n")).collect();
+    let lines = lines_of(&format!("<html><body>{body}<p>LAST</body></html>"));
+    let words: Vec<&str> = lines.iter().flat_map(|line| line.split(' ')).collect();
+    assert_eq!(words.len(), 12_001, "every paragraph is read");
+    assert_eq!((words[0], words[11_999], words[12_000]), ("p0", "p11999", "LAST"));
 }

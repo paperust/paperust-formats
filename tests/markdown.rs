@@ -24,6 +24,7 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
+        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -35,8 +36,12 @@ fn paginate(path: &Path, first_batch: u32) -> Vec<Page> {
 }
 
 fn paginate_with_sections(path: &Path, first_batch: u32) -> (Vec<Page>, Vec<Section>) {
+    paginate_with_config(path, first_batch, config())
+}
+
+fn paginate_with_config(path: &Path, first_batch: u32, config: RenderConfig) -> (Vec<Page>, Vec<Section>) {
     let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
-    let mut parser = MarkdownParser::new(path, config());
+    let mut parser = MarkdownParser::new(path, config);
     let mut pages = Vec::new();
     let mut batch = first_batch;
     let mut rounds = 0;
@@ -198,4 +203,17 @@ fn windows_1251_and_empty_files() {
     let path = write_book("empty", b"");
     assert!(paginate(&path, 5).is_empty());
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn detected_language_hyphenates_without_adding_pages() {
+    let hyphenated = RenderConfig { plain_text_hyphenation: true, ..config() };
+    let book = testdata("books/reference.md");
+    let plain = paginate(&book, 0);
+    let (with_patterns, _) = paginate_with_config(&book, 0, hyphenated.clone());
+    assert!(with_patterns.len() <= plain.len(), "{} pages with patterns, {} without", with_patterns.len(), plain.len());
+    assert_ne!(dump(&with_patterns), dump(&plain), "English patterns must change some line breaks");
+    for batch in [1, 5] {
+        assert!(paginate_with_config(&book, batch, hyphenated.clone()).0 == with_patterns, "batch size {batch}");
+    }
 }

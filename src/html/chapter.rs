@@ -44,7 +44,7 @@ use quick_xml::events::{BytesStart, Event};
 
 use super::css::{CssStyle, Emphasis, StyleSheet, TextAlign};
 use super::{Html5Normalizer, lookup_entity};
-use crate::source::{EventLimit, Utf8Source, open_book_source, skip_text};
+use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
 
 /// A run of this many bytes without whitespace is cut into separate words.
 const MAX_WORD_BYTES: usize = 200;
@@ -343,6 +343,7 @@ pub struct HtmlChapterParser {
     /// Headings become the sections of the document.
     header_sections: bool,
     reader: Option<HtmlReader>,
+    open_elements: OpenElements,
     file_size: u64,
     consumed: u64,
     has_more: bool,
@@ -416,6 +417,7 @@ impl HtmlChapterParser {
             hyphenator,
             header_sections: false,
             reader: None,
+            open_elements: OpenElements::default(),
             file_size: 0,
             consumed: 0,
             has_more: true,
@@ -1107,17 +1109,17 @@ impl HtmlChapterParser {
         let Ok(source) = open_book_source(&self.path, self.entry.as_deref()) else { return false };
         self.file_size = source.progress().1;
         let input = BufReader::new(Html5Normalizer::new(source));
-        let mut reader = Reader::from_reader(EventLimit::new(input, MAX_EVENT_BYTES));
-        let config = reader.config_mut();
-        // An empty element is reported as a start and an end, as a SAX parser does.
-        config.expand_empty_elements = true;
-        // Real books have mismatched tags; keep reading instead of failing.
-        config.check_end_names = false;
-        config.allow_unmatched_ends = true;
-        self.reader = Some(reader);
+        self.reader = Some(document_reader(EventLimit::new(input, MAX_EVENT_BYTES)));
+        self.open_elements = OpenElements::default();
         // The document starts in a block of its own.
         self.block = Some(self.new_block(self.config.paragraph_alignment));
         true
+    }
+
+    /// Frees the reader's stack of open names; see [`restart`].
+    fn restart_reader(&mut self) {
+        self.reader = self.reader.take().map(restart);
+        self.open_elements = OpenElements::default();
     }
 
     fn update_progress(&mut self) {
@@ -1209,6 +1211,9 @@ impl ContentParser for HtmlChapterParser {
                 // A markup error ends the document with what was read.
                 Err(_) => break,
             };
+            if !self.open_elements.track(&event) {
+                self.restart_reader();
+            }
             match event {
                 Event::Eof => break,
                 Event::Start(element) => self.on_start(&element, &mut batch),

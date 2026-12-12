@@ -28,6 +28,7 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
+        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -240,4 +241,15 @@ fn oversized_markup_is_rejected() {
     let mut parser = Fb2Parser::new(&path, config());
     assert!(!parser.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn unclosed_elements_do_not_end_a_long_book() {
+    // `<empty-line>` without its slash never closes. More of them than the XML reader may keep
+    // open must not make the book fail (`paginate` asserts that every batch parses); the text
+    // after them is deeper than 100 levels and skipped, as in C++.
+    let body = format!("<section><p>first</p>{}<p>deep</p></section>", "<empty-line>".repeat(12_000));
+    let path = write_book("unclosed", &body, "");
+    let (pages, _) = paginate(&path, 5);
+    assert_eq!(words(&pages), ["first"]);
 }
