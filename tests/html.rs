@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 use paperust_fonts::{FontFamily, Style, builtin};
 use paperust_formats::html::HtmlChapterParser;
 use paperust_hyphen::Hyphenator;
-use paperust_layout::{
-    BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig, TextMeasure, WidthMode,
-};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, TextMeasure, WidthMode};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
@@ -67,7 +65,7 @@ fn dump(pages: &[Page]) -> String {
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");
-        for PageElement::Line { line, .. } in &page.elements {
+        for (line, ..) in page.lines() {
             for word in &line.words {
                 for cp in Codepoints::new(&word.text) {
                     let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
@@ -113,7 +111,7 @@ fn lines_of(html: &str) -> Vec<String> {
     std::fs::remove_dir_all(&dir).unwrap();
     let mut lines = Vec::new();
     for page in &pages {
-        for PageElement::Line { line, .. } in &page.elements {
+        for (line, ..) in page.lines() {
             let words: Vec<String> = line
                 .words
                 .iter()
@@ -290,9 +288,7 @@ fn anchors_take_the_page_of_their_first_content() {
     let (pages, parser) = paginate_with(parser, 2);
     let page_of = |text: &str| {
         pages.iter().position(|page| {
-            page.elements.iter().any(|PageElement::Line { line, .. }| {
-                line.words.iter().any(|word| String::from_utf8_lossy(&word.text) == text)
-            })
+            page.lines().any(|(line, ..)| line.words.iter().any(|word| String::from_utf8_lossy(&word.text) == text))
         })
     };
     assert_eq!(parser.anchor_page(0), Some(0));
@@ -314,10 +310,10 @@ fn placed_lines(html: &str) -> Vec<(i16, BlockStyle, String)> {
     std::fs::remove_dir_all(&dir).unwrap();
     let mut lines = Vec::new();
     for page in &pages {
-        for PageElement::Line { line, x, .. } in &page.elements {
+        for (line, x, _) in page.lines() {
             let words: Vec<String> =
                 line.words.iter().map(|word| String::from_utf8_lossy(&word.text).into_owned()).collect();
-            lines.push((*x, line.style, words.join(" ")));
+            lines.push((x, line.style, words.join(" ")));
         }
     }
     lines
@@ -364,7 +360,7 @@ fn vertical_margins_move_the_next_lines_down() {
         std::fs::write(dir.join("doc.html"), html).unwrap();
         let (pages, _) = paginate(&dir.join("doc.html"), 0);
         std::fs::remove_dir_all(&dir).unwrap();
-        pages[0].elements.iter().map(|PageElement::Line { y, .. }| *y).collect::<Vec<_>>()
+        pages[0].lines().map(|(.., y)| y).collect::<Vec<_>>()
     };
     let plain = y_of("<body><p>one</p><p>two</p></body>");
     let spaced = y_of("<body><p style=\"margin-bottom: 30px\">one</p><p style=\"margin-top: 10px\">two</p></body>");

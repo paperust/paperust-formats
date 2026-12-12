@@ -1,0 +1,172 @@
+FB2: "Картинки" by  (2 sections, 2 TOC entries)
+    --- Page 0 ---
+Картинки 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (1.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (1.2) 
+Short line. (1.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (1.4) 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (2.1) 
+Hyphenation divides extraordinarily 
+    --- Page 1 ---
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (2.2) 
+Short line. (2.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (2.4) 
+Before the palette after the palette. 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (3.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (3.2) 
+Short line. (3.3) 
+    --- Page 2 ---
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (3.4) 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (4.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (4.2) 
+Short line. (4.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (4.4) 
+    --- Page 3 ---
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (5.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (5.2) 
+Short line. (5.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (5.4) 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (6.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+    --- Page 4 ---
+that justification does not stretch 
+the spaces uncomfortably. (6.2) 
+Short line. (6.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (6.4) 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (7.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (7.2) 
+Short line. (7.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+    --- Page 5 ---
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (7.4) 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (8.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (8.2) 
+    --- Page 0 ---
+More 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (1.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (1.2) 
+Short line. (1.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (1.4) 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (2.1) 
+Hyphenation divides extraordinarily 
+    --- Page 1 ---
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (2.2) 
+Short line. (2.3) 
+Numbers like 3.14159 and 
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (2.4) 
+The reader opens a book and 
+counts the words that fit on one line 
+of the panel. (3.1) 
+Hyphenation divides extraordinarily 
+long words, such as international- 
+ization or counterrevolutionary, so 
+that justification does not stretch 
+the spaces uncomfortably. (3.2) 
+Short line. (3.3) 
+Numbers like 3.14159 and 
+    --- Page 2 ---
+2026-12-11, URLs like 
+https://example.org/a/very/long/p- 
+ath, and punctuation — dashes, 
+“quotes”, ellipses… — must stay 
+attached to their words. (3.4) 
+FB2: 9 pages across 2 sections

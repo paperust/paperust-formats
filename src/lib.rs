@@ -4,8 +4,11 @@
 //! alike. A book is a file, or a file inside a zip archive ([`BookSource`]); [`open`] picks the
 //! parser by the name.
 
+mod base64;
+pub mod cover;
 pub mod epub;
 mod fb2;
+mod fb2_binary;
 pub mod html;
 mod markdown;
 mod source;
@@ -144,11 +147,27 @@ fn html_book(source: &BookSource, config: RenderConfig) -> html::HtmlChapterPars
     html::HtmlChapterParser::new(&source.path, source.entry.clone(), config, Hyphenator::new()).with_header_sections()
 }
 
+fn fb2_book(source: &BookSource, config: RenderConfig, work_dir: &Path) -> Fb2Parser {
+    let show_images = config.show_images;
+    let parser = match &source.entry {
+        Some(entry) => Fb2Parser::new_zip_entry(&source.path, entry.clone(), config),
+        None => Fb2Parser::new(&source.path, config),
+    };
+    if show_images { parser.with_images(work_dir.join("images")) } else { parser }
+}
+
+fn epub_book(path: PathBuf, config: RenderConfig, work_dir: &Path) -> epub::EpubParser {
+    let show_images = config.show_images;
+    let parser = epub::EpubParser::new(path, config);
+    if show_images { parser.with_images(work_dir.join("images")) } else { parser }
+}
+
 /// Creates the parser for a book.
 ///
 /// FB2 and HTML are read straight from an archive; an EPUB book is an archive. Text and Markdown parsers need to seek, so
 /// their archive entries are first unpacked into `work_dir`, the book's working folder on the
-/// card.
+/// card. With `show_images` in the configuration, the pictures of an EPUB or FB2 book are
+/// converted into its `images` folder.
 pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::Result<Box<dyn ContentParser>> {
     let format =
         source.format().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported book format"))?;
@@ -156,19 +175,19 @@ pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::R
         return Ok(match format {
             Format::Text => Box::new(PlainTextParser::new(&source.path, config)),
             Format::Markdown => Box::new(MarkdownParser::new(&source.path, config)),
-            Format::Fb2 => Box::new(Fb2Parser::new(&source.path, config)),
+            Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
             Format::Html => Box::new(html_book(source, config)),
-            Format::Epub => Box::new(epub::EpubParser::new(&source.path, config)),
+            Format::Epub => Box::new(epub_book(source.path.clone(), config, work_dir)),
         });
     };
     Ok(match format {
-        Format::Fb2 => Box::new(Fb2Parser::new_zip_entry(&source.path, entry.clone(), config)),
+        Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
         Format::Html => Box::new(html_book(source, config)),
         Format::Epub => {
             // An EPUB book is an archive itself; one inside another archive is unpacked first.
             let unpacked = work_dir.join("content.epub");
             extract(source, entry, &unpacked)?;
-            Box::new(epub::EpubParser::new(unpacked, config))
+            Box::new(epub_book(unpacked, config, work_dir))
         }
         Format::Text => {
             let unpacked = work_dir.join("content.txt");

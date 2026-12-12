@@ -1,4 +1,5 @@
-//! Compares EPUB pagination with the C++ firmware (`testdata/golden/pages/reference.epub.txt`).
+//! Compares EPUB pagination with the C++ firmware (`testdata/golden/pages/reference.epub.txt`,
+//! and `images.epub.txt` for pictures on pages).
 //!
 //! The C++ tool numbers the pages of every spine document from zero; this parser numbers pages
 //! through the book. The test compares the page contents in order.
@@ -38,7 +39,10 @@ fn config() -> RenderConfig {
 }
 
 fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, EpubParser) {
-    let mut parser = EpubParser::new(path, config());
+    paginate_parser(EpubParser::new(path, config()), first_batch)
+}
+
+fn paginate_parser(mut parser: EpubParser, first_batch: u32) -> (Vec<Page>, EpubParser) {
     let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
     let mut pages = Vec::new();
     let mut batch = first_batch;
@@ -58,7 +62,14 @@ fn dump(pages: &[Page]) -> String {
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");
-        for PageElement::Line { line, .. } in &page.elements {
+        for element in &page.elements {
+            let line = match element {
+                PageElement::Line { line, .. } => line,
+                PageElement::Image { x, y, width, height, .. } => {
+                    writeln!(out, "[image {width}x{height} at {x},{y}]").unwrap();
+                    continue;
+                }
+            };
             for word in &line.words {
                 for cp in Codepoints::new(&word.text) {
                     let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
@@ -72,8 +83,8 @@ fn dump(pages: &[Page]) -> String {
     out
 }
 
-fn golden() -> String {
-    let text = std::fs::read_to_string(testdata("golden/pages/reference.epub.txt")).expect("golden dump exists");
+fn golden(name: &str) -> String {
+    let text = std::fs::read_to_string(testdata(&format!("golden/pages/{name}.txt"))).expect("golden dump exists");
     let mut out = String::new();
     let summary = |line: &str| line.starts_with("EPUB:") || line.starts_with("  Spine ") || line.starts_with("Total:");
     for line in text.lines().filter(|line| !summary(line)) {
@@ -97,7 +108,7 @@ fn assert_same(actual: &str, expected: &str) {
 #[test]
 fn epub_pages_match_cpp() {
     let (pages, parser) = paginate(&testdata("books/reference.epub"), 5);
-    assert_same(&dump(&pages), &golden());
+    assert_same(&dump(&pages), &golden("reference.epub"));
     let package = parser.package().unwrap();
     assert_eq!((package.title.as_str(), package.author.as_str()), ("PapyriX Reference Book", "Papyrix Tests"));
     assert_eq!(package.spine.len(), 3);
@@ -118,6 +129,91 @@ fn batch_size_does_not_change_pages() {
     }
 }
 
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("paperust-epub-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn files_named(dir: &Path, extension: &str) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries.flatten().filter(|entry| entry.path().extension().is_some_and(|found| found == extension)).count()
+        })
+        .unwrap_or(0)
+}
+
+#[test]
+fn pictures_are_placed_as_in_cpp() {
+    let book = testdata("books/images.epub");
+    let images = temp_dir("pictures");
+    let (pages, parser) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), 5);
+    assert_same(&dump(&pages), &golden("images.epub"));
+    // The palette picture is the target of a table of contents entry; the thin rule is left out
+    // and its id goes to the next word.
+    let sections: Vec<(u32, &str)> = parser.sections().iter().map(|s| (s.page, s.title.as_str())).collect();
+    assert_eq!(sections, [(0, "Pictures"), (8, "Palette"), (0, "Rule"), (10, "More")]);
+    let shown = pages
+        .iter()
+        .flat_map(|page| &page.elements)
+        .filter_map(|element| match element {
+            PageElement::Image { path, .. } => Some(path),
+            PageElement::Line { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(shown.iter().all(|path| Path::new(path).starts_with(&images) && Path::new(path).exists()));
+    // Five different pictures are kept; the missing and the broken one are marked as failed, the
+    // thin rule is converted but not shown, and no temporary file is left.
+    assert_eq!(files_named(&images, "bmp"), 6);
+    assert_eq!(files_named(&images, "failed"), 2);
+    assert_eq!(std::fs::read_dir(&images).unwrap().count(), 8);
+
+    // A second layout takes the pictures from the folder and gives the same pages.
+    let (again, _) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), 0);
+    assert!(again == pages, "pages from the image cache differ");
+    std::fs::remove_dir_all(&images).unwrap();
+}
+
+#[test]
+fn batch_size_does_not_change_pictures() {
+    let book = testdata("books/images.epub");
+    let images = temp_dir("picture-batches");
+    let (unlimited, whole) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), 0);
+    for batch in [1, 2, 3, 5] {
+        let (batched, parser) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), batch);
+        assert!(batched == unlimited, "batch size {batch} gives different pages");
+        assert_eq!(parser.sections(), whole.sections(), "batch size {batch}");
+    }
+    std::fs::remove_dir_all(&images).unwrap();
+}
+
+#[test]
+fn pictures_without_a_folder_are_placeholders() {
+    let (pages, _) = paginate(&testdata("books/images.epub"), 0);
+    let text = dump(&pages);
+    assert!(!text.contains("[image "));
+    assert!(text.contains("[Image: A photo]"));
+    assert!(text.contains("[Image: Lost & found]"));
+}
+
+#[test]
+fn a_request_to_stop_ends_the_batch_at_a_picture() {
+    let book = testdata("books/images.epub");
+    let images = temp_dir("picture-abort");
+    let mut parser = EpubParser::new(&book, config()).with_images(images.clone());
+    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    // The first picture comes on the first page: stop as soon as it is being converted.
+    let mut calls = 0;
+    let mut pages = Vec::new();
+    let finished = parser.parse_pages(&measure, &mut |page| pages.push(page), 0, &mut || {
+        calls += 1;
+        calls > 1
+    });
+    assert!(!finished, "the stop is reported");
+    assert!(pages.is_empty(), "no page without its picture is given out");
+    std::fs::remove_dir_all(&images).ok();
+}
+
 /// Writes an EPUB book of the files to a temporary folder; the container points at `content.opf`.
 fn write_epub(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("paperust-epub-{}-{name}", std::process::id()));
@@ -135,9 +231,7 @@ fn page_with(pages: &[Page], text: &str) -> Option<u32> {
     pages
         .iter()
         .position(|page| {
-            page.elements.iter().any(|PageElement::Line { line, .. }| {
-                line.words.iter().any(|word| String::from_utf8_lossy(&word.text) == text)
-            })
+            page.lines().any(|(line, ..)| line.words.iter().any(|word| String::from_utf8_lossy(&word.text) == text))
         })
         .map(|page| page as u32)
 }

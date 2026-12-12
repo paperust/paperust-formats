@@ -6,7 +6,7 @@
 //! with a fragment on the page of the element with that id. The language of the book selects
 //! the hyphenation patterns. The style sheets of the manifest style every document; as in the
 //! C++ firmware, a book with a style sheet that is missing or larger than 64 KiB is read without
-//! any. Images are not shown yet.
+//! any. With an image folder ([`EpubParser::with_images`]) pictures are shown on the pages.
 
 mod package;
 mod toc;
@@ -18,6 +18,7 @@ use paperust_hyphen::Hyphenator;
 use paperust_layout::{ContentParser, MAX_SECTIONS, Page, RenderConfig, Section, TextMeasure};
 
 pub use package::{EpubPackage, read_package};
+pub(crate) use package::{append_bounded, attribute, find_entry, folder_of, local_name, read_entry, resolve};
 pub use toc::{TocEntry, read_toc};
 
 use crate::html::HtmlChapterParser;
@@ -52,6 +53,8 @@ fn load_style_sheets(archive: &ZipArchive, package: &EpubPackage) -> Option<Arc<
 pub struct EpubParser {
     path: PathBuf,
     config: RenderConfig,
+    /// Folder of the converted pictures; without one, pictures are placeholders.
+    image_dir: Option<PathBuf>,
     book: Option<Book>,
     /// Index in the spine of the document being laid out, and its parser.
     chapter_index: usize,
@@ -76,6 +79,7 @@ impl EpubParser {
         Self {
             path: path.into(),
             config,
+            image_dir: None,
             book: None,
             chapter_index: 0,
             chapter: None,
@@ -88,6 +92,12 @@ impl EpubParser {
             consumed_before: 0,
             has_more: true,
         }
+    }
+
+    /// Shows the pictures of the book, converted into the folder `dir`.
+    pub fn with_images(mut self, dir: PathBuf) -> Self {
+        self.image_dir = Some(dir);
+        self
     }
 
     /// The package of the book, once the first batch has read it.
@@ -133,11 +143,13 @@ impl EpubParser {
                 .collect();
             let ids =
                 self.chapter_anchor_entries.iter().filter_map(|&entry| book.toc[entry].fragment.clone()).collect();
-            self.chapter = Some(
-                HtmlChapterParser::new(&self.path, Some(entry), self.config.clone(), book.hyphenator)
-                    .with_style_sheet(book.style_sheet.clone())
-                    .with_anchors(ids),
-            );
+            let mut chapter = HtmlChapterParser::new(&self.path, Some(entry), self.config.clone(), book.hyphenator)
+                .with_style_sheet(book.style_sheet.clone())
+                .with_anchors(ids);
+            if let Some(dir) = &self.image_dir {
+                chapter = chapter.with_images(dir.clone());
+            }
+            self.chapter = Some(chapter);
             return true;
         }
         false
@@ -212,6 +224,7 @@ impl ContentParser for EpubParser {
             let budget = if max_pages == 0 { 0 } else { max_pages - produced };
             let Some(chapter) = self.chapter.as_mut() else { return false };
             let pages_total = &mut self.pages_total;
+            let mut stopped = false;
             let ok = chapter.parse_pages(
                 measure,
                 &mut |page| {
@@ -220,9 +233,17 @@ impl ContentParser for EpubParser {
                     on_page(page);
                 },
                 budget,
-                should_abort,
+                &mut || {
+                    let stop = should_abort();
+                    stopped |= stop;
+                    stop
+                },
             );
-            if (!ok && should_abort()) || !chapter.has_more_content() || !ok {
+            if !ok && stopped {
+                // Stopped from outside. The parser cannot continue the book; the caller starts over.
+                return false;
+            }
+            if !chapter.has_more_content() || !ok {
                 // A document that cannot be read ends where it stopped.
                 self.close_chapter();
                 self.update_sections();

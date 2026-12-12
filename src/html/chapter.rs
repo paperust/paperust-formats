@@ -1,8 +1,7 @@
 //! One HTML or XHTML document laid out into pages: a chapter of an EPUB book, or a whole
 //! `.html` file.
 //!
-//! Port of `ChapterHtmlSlimParser` of the C++ firmware, without images, which come later. What
-//! it keeps from the C++ parser:
+//! Port of `ChapterHtmlSlimParser` of the C++ firmware. What it keeps from the C++ parser:
 //!
 //! - `p`, `div`, `li`, `blockquote`, `pre`, `br` and a few more start a new block; the block is
 //!   laid out when the next one starts, so text after `</p>` joins the paragraph before it;
@@ -10,7 +9,12 @@
 //!   `samp` are italic;
 //! - list items get `•` or `1.` in front;
 //! - `head`, tables, hidden elements, page-break markers and hidden anchors are left out; a
-//!   table becomes `[Table omitted]`, an image `[Image]` or `[Image: alt text]`;
+//!   table becomes `[Table omitted]`;
+//! - images of an EPUB document, when [`HtmlChapterParser::with_images`] gives them a folder,
+//!   are converted for the panel ([`super::images`]) and placed between the blocks, centred; one
+//!   taller than half the page gets a page of its own, centred vertically. Images smaller than
+//!   20 pixels and of unknown types are left out; one that cannot be read shows as `[Image]` or
+//!   `[Image: alt text]`, as do all images without a folder (a single HTML file);
 //! - `pre` keeps line breaks and spaces;
 //! - the five XML entities, numeric references and the HTML entities of `htmlEntities.cpp`;
 //! - CSS from the book's style sheets and `style` attributes ([`super::css`]): alignment, bold
@@ -43,6 +47,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use super::css::{CssStyle, Emphasis, StyleSheet, TextAlign};
+use super::images::{CachedImage, ImageCache, Outcome, is_supported_image};
 use super::{Html5Normalizer, lookup_entity};
 use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
 
@@ -81,13 +86,6 @@ const ITALIC_TAGS: [&[u8]; 6] = [b"i", b"em", b"code", b"tt", b"kbd", b"samp"];
 
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\r' | b'\n' | b'\t')
-}
-
-/// Image types the reader can convert, by the extension of the file name.
-fn is_supported_image(src: &[u8]) -> bool {
-    let Some(dot) = src.iter().rposition(|byte| *byte == b'.') else { return false };
-    let extension = &src[dot + 1..];
-    [b"jpg" as &[u8], b"jpeg", b"png", b"bmp"].iter().any(|known| known.eq_ignore_ascii_case(extension))
 }
 
 /// The text of an entity or character reference (`amp`, `#1040`, `nbsp`), if it is known.
@@ -133,15 +131,31 @@ pub(crate) fn attribute_text(raw: &[u8], limit: usize) -> Vec<u8> {
         out.push(byte);
         rest = &rest[1..];
     }
-    out.truncate(limit);
-    // Do not leave half a character at the cut.
-    while out.last().is_some_and(|byte| byte & 0xC0 == 0x80) {
-        out.pop();
+    // Cut at the start of a character that the limit would split.
+    let mut cut = out.len().min(limit);
+    let continues = |cut: usize, out: &[u8]| {
+        out.get(cut).or(if cut == out.len() { rest.first() } else { None }).is_some_and(|byte| byte & 0xC0 == 0x80)
+    };
+    while cut > 0 && continues(cut, &out) {
+        cut -= 1;
     }
-    if out.last().is_some_and(|byte| *byte >= 0xC0) {
-        out.pop();
-    }
+    out.truncate(cut);
     out
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::attribute_text;
+
+    #[test]
+    fn attribute_text_keeps_whole_characters() {
+        assert_eq!(attribute_text("Палитра".as_bytes(), 100), "Палитра".as_bytes());
+        assert_eq!(attribute_text("abт&amp;".as_bytes(), 100), "abт&".as_bytes());
+        assert_eq!(attribute_text("abcтz".as_bytes(), 4), b"abc");
+        assert_eq!(attribute_text("abтz".as_bytes(), 4), "abт".as_bytes());
+        assert_eq!(attribute_text("aт&amp;".as_bytes(), 3), "aт".as_bytes());
+        assert_eq!(attribute_text("ab&#1090;".as_bytes(), 3), b"ab");
+    }
 }
 
 /// The attributes the parser looks at.
@@ -329,6 +343,8 @@ struct Batch<'a> {
     pages_created: u32,
     /// The page limit of the batch is reached; the parser stops after the current XML event.
     stop_requested: bool,
+    /// `should_abort` stopped an image conversion; the batch ends as if stopped from outside.
+    aborted: bool,
 }
 
 type HtmlReader = Reader<EventLimit<BufReader<Html5Normalizer<Utf8Source>>>>;
@@ -402,6 +418,10 @@ pub struct HtmlChapterParser {
     wanted_anchors: Vec<String>,
     anchor_pages: Vec<Option<u32>>,
     pending_anchors: Vec<PendingAnchor>,
+    /// Where the pictures of the document are converted; none shows placeholders.
+    images: Option<ImageCache>,
+    /// A picture that the page limit kept from its page.
+    pending_image: Option<CachedImage>,
 }
 
 impl HtmlChapterParser {
@@ -456,7 +476,15 @@ impl HtmlChapterParser {
             wanted_anchors: Vec::new(),
             anchor_pages: Vec::new(),
             pending_anchors: Vec::new(),
+            images: None,
+            pending_image: None,
         }
+    }
+
+    /// Shows the pictures of a document in an archive, converting them into the folder `dir`.
+    pub fn with_images(mut self, dir: PathBuf) -> Self {
+        self.images = Some(ImageCache::new(dir));
+        self
     }
 
     /// Styles the document with the rules of a style sheet; `style` attributes apply in any case.
@@ -717,6 +745,66 @@ impl HtmlChapterParser {
         within_limit
     }
 
+    /// Emits the page being filled and starts the next one; returns false once the batch has
+    /// its pages, and then requests the stop.
+    fn complete_page(&mut self, batch: &mut Batch) -> bool {
+        (batch.on_page)(std::mem::take(&mut self.page));
+        self.pages_total += 1;
+        batch.pages_created += 1;
+        self.next_y = 0;
+        let within_limit = batch.max_pages == 0 || batch.pages_created < batch.max_pages;
+        if !within_limit {
+            batch.stop_requested = true;
+        }
+        within_limit
+    }
+
+    /// Places a picture: `addImageToPage` of the C++ parser. A picture taller than half the page
+    /// takes a page of its own; one that does not fit below the text goes to the next page.
+    fn add_image(&mut self, image: CachedImage, batch: &mut Batch) {
+        if batch.stop_requested {
+            // The text before the picture filled the batch; the picture waits for the next one.
+            self.pending_image = Some(image);
+            return;
+        }
+        let height = i32::from(image.height);
+        let line_height = self.line_height(batch);
+        let viewport_height = i32::from(self.config.viewport_height);
+        let tall = height > viewport_height / 2;
+        // Converted pictures are never taller than the page, so one new page is always enough.
+        if ((tall && self.next_y > 0) || self.next_y + height > viewport_height) && !self.complete_page(batch) {
+            self.pending_image = Some(image);
+            return;
+        }
+        // Centred; a picture wider than the page (it never is after conversion) starts at the edge.
+        let x = ((i32::from(self.config.viewport_width) - i32::from(image.width)) / 2).max(0);
+        let mut y = self.next_y;
+        if tall && self.next_y == 0 && height < viewport_height {
+            y = (viewport_height - height) / 2;
+        }
+        self.page.elements.push(PageElement::Image {
+            path: image.path,
+            x: x as i16,
+            y: y as i16,
+            width: image.width,
+            height: image.height,
+        });
+        self.next_y = y + height + line_height;
+        // Ids waiting for content without a word take the picture's page.
+        let page = self.pages_total;
+        let anchor_pages = &mut self.anchor_pages;
+        self.pending_anchors.retain(|pending| {
+            if pending.source.is_none() {
+                anchor_pages[pending.wanted] = Some(page);
+            }
+            pending.source.is_some()
+        });
+        if tall {
+            // The text goes on below a tall picture on the next page.
+            self.complete_page(batch);
+        }
+    }
+
     /// Lays out the current block. `ends_paragraph` lays out all of it and adds the paragraph
     /// spacing; otherwise only complete lines, and the words of the last line wait for more.
     /// When the page limit stops the layout, the block keeps the words not on a page yet.
@@ -804,7 +892,46 @@ impl HtmlChapterParser {
             || (name == b"a" && attributes.aria_hidden)
             || (name == b"img" && !attributes.src.is_empty() && !is_supported_image(&attributes.src));
         if name == b"img" && !skip {
-            // Without images on pages, a picture shows as its placeholder in a block of its own.
+            if !attributes.src.is_empty()
+                && let (Some(images), Some(entry)) = (self.images.as_mut(), self.entry.as_deref())
+            {
+                // Conversion can take seconds: a request to stop is honoured before and after.
+                if (batch.should_abort)() {
+                    batch.aborted = true;
+                    self.defer_anchor(&attributes.id);
+                    self.depth += 1;
+                    return;
+                }
+                let size = (self.config.viewport_width, self.config.viewport_height);
+                let outcome = images.image(&self.path, entry, &attributes.src, size, batch.should_abort);
+                if (batch.should_abort)() {
+                    batch.aborted = true;
+                    self.defer_anchor(&attributes.id);
+                    self.depth += 1;
+                    return;
+                }
+                match outcome {
+                    Outcome::Shown(image) => {
+                        // The text before the picture is laid out first; the id names the picture.
+                        self.flush_word();
+                        self.defer_anchor(&attributes.id);
+                        if self.block.as_ref().is_some_and(|block| !block.is_empty()) {
+                            self.layout_block(batch, true);
+                        }
+                        self.add_image(image, batch);
+                        self.depth += 1;
+                        return;
+                    }
+                    Outcome::Tiny => {
+                        // A picture left out gives its id to the next visible word.
+                        self.defer_anchor(&attributes.id);
+                        self.depth += 1;
+                        return;
+                    }
+                    Outcome::Missing => {}
+                }
+            }
+            // A picture that cannot be shown is a placeholder in a block of its own.
             self.start_new_block(BlockStyle::Center, batch);
             self.defer_anchor(&attributes.id);
             let mut placeholder = b"[Image".to_vec();
@@ -1166,7 +1293,15 @@ impl ContentParser for HtmlChapterParser {
         max_pages: u32,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
-        let mut batch = Batch { measure, on_page, should_abort, max_pages, pages_created: 0, stop_requested: false };
+        let mut batch = Batch {
+            measure,
+            on_page,
+            should_abort,
+            max_pages,
+            pages_created: 0,
+            stop_requested: false,
+            aborted: false,
+        };
 
         if self.reader.is_some() {
             // Continue a batch that the page limit stopped: finish the interrupted block first.
@@ -1175,6 +1310,12 @@ impl ContentParser for HtmlChapterParser {
             self.layout_block(&mut batch, ends_paragraph);
             if batch.stop_requested {
                 return true;
+            }
+            if let Some(image) = self.pending_image.take() {
+                self.add_image(image, &mut batch);
+                if batch.stop_requested {
+                    return true;
+                }
             }
             self.start_pending_block();
             let text = std::mem::take(&mut self.pending_text);
@@ -1193,7 +1334,7 @@ impl ContentParser for HtmlChapterParser {
         let mut events = 0u32;
         loop {
             events += 1;
-            if events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && (batch.should_abort)() {
+            if batch.aborted || (events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && (batch.should_abort)()) {
                 // Stopped from outside: the document is read again from the start next time.
                 self.update_progress();
                 self.reader = None;

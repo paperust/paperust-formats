@@ -2,8 +2,12 @@
 //!
 //! The file is read once, front to back. Every `<section>` starts a new page; titles and
 //! subtitles are centred and bold; `<emphasis>` is italic, `<strong>` bold; verses and text
-//! authors are left-aligned; binaries (images) are skipped. The book's `<lang>` selects the
-//! hyphenation patterns.
+//! authors are left-aligned. The book's `<lang>` selects the hyphenation patterns.
+//!
+//! Pictures (`<image l:href="#id">`) are skipped, as in C++, unless [`Fb2Parser::with_images`]
+//! gives them a folder: then their `<binary>` is decoded ([`crate::fb2_binary`]), converted for
+//! the panel and placed as in EPUB chapters; one that cannot be shown is a `[Image]` placeholder.
+//! C++ has no pictures in FB2 books, so this part has no reference.
 //!
 //! The element handling is a port of `Fb2Parser` of the C++ firmware. Unlike the C++ firmware,
 //! which cuts a book into one file per section first, this parser walks the whole book, so
@@ -13,6 +17,8 @@ use std::cell::Cell;
 use std::io::BufReader;
 use std::path::PathBuf;
 
+use paperust_layout::Encoding;
+
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_layout::{
@@ -21,8 +27,10 @@ use paperust_layout::{
 };
 use paperust_text::{Codepoints, normalize_nfc};
 use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 
+use crate::fb2_binary::{BinaryIndex, BinaryReader};
+use crate::html::{CachedImage, Failure, ImageCache, Outcome};
 use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
 
 /// A run of this many bytes without whitespace is cut into separate words.
@@ -37,6 +45,8 @@ const MAX_LANGUAGE_BYTES: usize = 32;
 /// Largest XML event (a tag or a run of text between tags) the parser accepts. Embedded images
 /// are skipped before they reach this check; anything else of this size is not a book.
 const MAX_EVENT_BYTES: usize = 128 * 1024;
+/// Longest `alt` text of a picture shown in its placeholder.
+const MAX_ALT_BYTES: usize = 200;
 
 /// Elements that hold one left-aligned line or paragraph.
 const PARAGRAPH_TAGS: [&[u8]; 2] = [b"v", b"text-author"];
@@ -63,6 +73,14 @@ struct Batch<'a> {
     pages_created: u32,
     /// The page limit of the batch is reached; the parser stops after the current XML event.
     stop_requested: bool,
+    /// `should_abort` stopped a picture; the batch ends as if stopped from outside.
+    aborted: bool,
+}
+
+/// A picture, or its placeholder, waiting for the next batch.
+enum PendingPicture {
+    Shown(CachedImage),
+    Placeholder(Vec<u8>),
 }
 
 /// Resumable parser of one FB2 file.
@@ -109,6 +127,16 @@ pub struct Fb2Parser {
     sections: Vec<Section>,
     /// The title being read belongs to the last section.
     in_section_title: bool,
+
+    /// Pictures: their folder, the binaries of the book once a picture needed them, the
+    /// picture that the page limit held back, and the style of the paragraph it interrupted.
+    images: Option<ImageCache>,
+    binaries: Option<BinaryIndex>,
+    /// The index could not be made (the card failed); it is not tried again by this parser.
+    binaries_failed: bool,
+    binary_reader: BinaryReader,
+    pending_picture: Option<PendingPicture>,
+    resume_style: Option<BlockStyle>,
 }
 
 impl Fb2Parser {
@@ -150,7 +178,19 @@ impl Fb2Parser {
             pages_total: 0,
             sections: Vec::new(),
             in_section_title: false,
+            images: None,
+            binaries: None,
+            binaries_failed: false,
+            binary_reader: BinaryReader::default(),
+            pending_picture: None,
+            resume_style: None,
         }
+    }
+
+    /// Shows the pictures of the book, converted into `dir`.
+    pub fn with_images(mut self, dir: PathBuf) -> Self {
+        self.images = Some(ImageCache::new(dir));
+        self
     }
 
     /// The hyphenation language taken from the book, once its description has been read.
@@ -316,8 +356,9 @@ impl Fb2Parser {
         self.next_y += self.line_height(batch) * lines;
     }
 
-    fn on_start(&mut self, name: &[u8], batch: &mut Batch) {
-        let name = local_name(name);
+    fn on_start(&mut self, element: &BytesStart, batch: &mut Batch) {
+        let name = element.name();
+        let name = local_name(name.as_ref().as_bytes());
         if self.depth >= MAX_DEPTH || self.skip_until_depth < self.depth {
             self.depth += 1;
             return;
@@ -354,6 +395,9 @@ impl Fb2Parser {
                     self.next_y = 0;
                 }
                 self.first_section = false;
+                if let Some(images) = self.images.as_mut() {
+                    images.start_part();
+                }
                 // A section that starts where its parent started (a parent with nothing but
                 // sub-sections) is the same chapter.
                 let new_page = self.sections.last().is_none_or(|section| section.page != self.pages_total);
@@ -394,6 +438,7 @@ impl Fb2Parser {
                 self.flush_word_bounded(batch);
                 self.bold_until_depth = self.bold_until_depth.min(self.depth);
             }
+            b"image" => self.on_image(element, batch),
             b"empty-line" => {
                 self.finish_block(batch);
                 self.add_vertical_spacing(1, batch);
@@ -490,24 +535,163 @@ impl Fb2Parser {
 
     /// Text of an entity reference such as `&amp;` or `&#1040;`.
     fn on_reference(&mut self, name: &[u8], batch: &mut Batch) {
-        let ch = match name {
-            b"lt" => Some('<'),
-            b"gt" => Some('>'),
-            b"amp" => Some('&'),
-            b"apos" => Some('\''),
-            b"quot" => Some('"'),
-            b"nbsp" => Some('\u{A0}'),
-            _ => name.strip_prefix(b"#").and_then(|number| {
-                let number = std::str::from_utf8(number).ok()?;
-                let code = match number.strip_prefix(['x', 'X']) {
-                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                    None => number.parse().ok()?,
-                };
-                char::from_u32(code)
-            }),
-        };
-        if let Some(ch) = ch {
+        if let Some(ch) = reference_char(name) {
             self.on_text(ch.encode_utf8(&mut [0; 4]).as_bytes(), batch);
+        }
+    }
+
+    /// A picture in the body: shown, or a placeholder, between the blocks. The paragraph it
+    /// interrupts goes on in a new block after it.
+    fn on_image(&mut self, element: &BytesStart, batch: &mut Batch) {
+        let Some(images) = self.images.as_mut() else { return };
+        let mut href = None;
+        let mut alt = Vec::new();
+        for attribute in element.attributes().with_checks(false).flatten() {
+            let key = attribute.key.as_ref();
+            match local_name(key.as_bytes()) {
+                b"href" => href = Some(crate::html::attribute_text(attribute.value.as_bytes(), MAX_ALT_BYTES + 1)),
+                b"alt" => alt = crate::html::attribute_text(attribute.value.as_bytes(), MAX_ALT_BYTES),
+                _ => {}
+            }
+        }
+        // Conversion can take seconds: a request to stop is honoured before and after.
+        if (batch.should_abort)() {
+            batch.aborted = true;
+            return;
+        }
+        let outcome = match href.as_deref().and_then(|href| href.strip_prefix(b"#")) {
+            Some(id) if !id.is_empty() && id.len() <= MAX_ALT_BYTES => {
+                let id = String::from_utf8_lossy(id).into_owned();
+                let (path, entry) = (&self.path, self.entry.as_deref());
+                let encoding =
+                    self.reader.as_ref().map_or(Encoding::Utf8, |reader| reader.get_ref().inner().get_ref().encoding());
+                let (binaries, binaries_failed, reader) =
+                    (&mut self.binaries, &mut self.binaries_failed, &mut self.binary_reader);
+                let size = (self.config.viewport_width, self.config.viewport_height);
+                let key = format!("#{id}");
+                images.image_with(key.as_bytes(), size, batch.should_abort, &mut |target, should_abort| {
+                    if binaries.is_none() {
+                        if *binaries_failed {
+                            return Err(Failure::Transient);
+                        }
+                        match BinaryIndex::build(path, entry, encoding, should_abort) {
+                            Ok(index) => *binaries = Some(index),
+                            Err(error) => {
+                                // A stop is not a failure: the next layout builds the index.
+                                *binaries_failed = error.kind() != std::io::ErrorKind::Interrupted;
+                                return Err(Failure::Transient);
+                            }
+                        }
+                    }
+                    let offset = binaries.as_ref().and_then(|index| index.offset(&id)).ok_or(Failure::Permanent)?;
+                    reader.extract(path, entry, offset, target, should_abort)
+                })
+            }
+            // Only pictures of the book itself are shown.
+            _ => Outcome::Missing,
+        };
+        if (batch.should_abort)() {
+            batch.aborted = true;
+            return;
+        }
+        let picture = match outcome {
+            Outcome::Shown(image) => PendingPicture::Shown(image),
+            Outcome::Tiny => return,
+            Outcome::Missing => {
+                let mut placeholder = b"[Image".to_vec();
+                if !alt.is_empty() {
+                    placeholder.extend_from_slice(b": ");
+                    placeholder.extend_from_slice(&alt);
+                }
+                placeholder.push(b']');
+                PendingPicture::Placeholder(placeholder)
+            }
+        };
+        // The text before the picture is laid out first.
+        self.flush_word();
+        self.resume_style = self.block.as_ref().map(ParsedText::style);
+        if self.block.as_ref().is_some_and(|block| !block.is_empty()) {
+            self.layout_block(batch, true);
+        } else {
+            self.block = None;
+        }
+        self.pending_picture = Some(picture);
+        if !batch.stop_requested {
+            self.place_pending_picture(batch);
+        }
+    }
+
+    /// Places the picture waiting for its turn and starts the block of the paragraph it
+    /// interrupted; false when the page limit stops this again.
+    fn place_pending_picture(&mut self, batch: &mut Batch) -> bool {
+        match self.pending_picture.take() {
+            Some(PendingPicture::Shown(image)) => self.add_image(image, batch),
+            Some(PendingPicture::Placeholder(text)) => {
+                let mut block =
+                    ParsedText::new(BlockStyle::Center, self.config.indent_level, self.config.hyphenation, self.rtl);
+                block.add_word(text, Style::Italic);
+                self.block = Some(block);
+                self.layout_block(batch, true);
+            }
+            None => {}
+        }
+        if batch.stop_requested || self.pending_picture.is_some() {
+            return false;
+        }
+        if let Some(style) = self.resume_style.take() {
+            self.block = Some(ParsedText::new(style, self.config.indent_level, self.config.hyphenation, self.rtl));
+            self.long_paragraph_mark = MAX_WORDS_PER_BLOCK;
+        }
+        true
+    }
+
+    /// Emits the page being filled and starts the next one; returns false once the batch has
+    /// its pages, and then requests the stop.
+    fn complete_page(&mut self, batch: &mut Batch) -> bool {
+        (batch.on_page)(std::mem::take(&mut self.page));
+        self.pages_total += 1;
+        batch.pages_created += 1;
+        self.next_y = 0;
+        let within_limit = batch.max_pages == 0 || batch.pages_created < batch.max_pages;
+        if !within_limit {
+            batch.stop_requested = true;
+        }
+        within_limit
+    }
+
+    /// Places a picture as the EPUB chapters do (`addImageToPage` of the C++ HTML parser): a
+    /// picture taller than half the page takes a page of its own; one that does not fit below
+    /// the text goes to the next page.
+    fn add_image(&mut self, image: CachedImage, batch: &mut Batch) {
+        if batch.stop_requested {
+            self.pending_picture = Some(PendingPicture::Shown(image));
+            return;
+        }
+        let height = i32::from(image.height);
+        let line_height = self.line_height(batch);
+        let viewport_height = i32::from(self.config.viewport_height);
+        let tall = height > viewport_height / 2;
+        // Converted pictures are never taller than the page, so one new page is always enough.
+        if ((tall && self.next_y > 0) || self.next_y + height > viewport_height) && !self.complete_page(batch) {
+            self.pending_picture = Some(PendingPicture::Shown(image));
+            return;
+        }
+        let x = ((i32::from(self.config.viewport_width) - i32::from(image.width)) / 2).max(0);
+        let mut y = self.next_y;
+        if tall && self.next_y == 0 && height < viewport_height {
+            y = (viewport_height - height) / 2;
+        }
+        self.page.elements.push(PageElement::Image {
+            path: image.path,
+            x: x as i16,
+            y: y as i16,
+            width: image.width,
+            height: image.height,
+        });
+        self.next_y = y + height + line_height;
+        if tall {
+            // The text goes on below a tall picture on the next page.
+            self.complete_page(batch);
         }
     }
 
@@ -546,7 +730,15 @@ impl ContentParser for Fb2Parser {
         max_pages: u32,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> bool {
-        let mut batch = Batch { measure, on_page, should_abort, max_pages, pages_created: 0, stop_requested: false };
+        let mut batch = Batch {
+            measure,
+            on_page,
+            should_abort,
+            max_pages,
+            pages_created: 0,
+            stop_requested: false,
+            aborted: false,
+        };
 
         if self.reader.is_some() {
             // Continue a batch that the page limit stopped: finish the interrupted block first.
@@ -559,6 +751,9 @@ impl ContentParser for Fb2Parser {
                 if batch.stop_requested {
                     return true;
                 }
+            }
+            if !self.place_pending_picture(&mut batch) {
+                return true;
             }
             let text = std::mem::take(&mut self.pending_text);
             self.on_text(&text, &mut batch);
@@ -601,16 +796,22 @@ impl ContentParser for Fb2Parser {
             }
             match event {
                 Event::Eof => break,
-                Event::Start(element) => self.on_start(element.name().as_ref().as_bytes(), &mut batch),
+                Event::Start(element) => self.on_start(&element, &mut batch),
                 Event::End(element) => self.on_end(element.name().as_ref().as_bytes(), &mut batch),
                 Event::Empty(element) => {
-                    self.on_start(element.name().as_ref().as_bytes(), &mut batch);
+                    self.on_start(&element, &mut batch);
                     self.on_end(element.name().as_ref().as_bytes(), &mut batch);
                 }
                 Event::Text(text) => self.on_text(text.as_bytes(), &mut batch),
                 Event::CData(text) => self.on_text(text.as_bytes(), &mut batch),
                 Event::GeneralRef(reference) => self.on_reference(reference.as_bytes(), &mut batch),
                 _ => {}
+            }
+            if batch.aborted {
+                self.update_progress();
+                self.reader = None;
+                self.has_more = true;
+                return false;
             }
             if batch.stop_requested {
                 self.update_progress();
@@ -642,5 +843,26 @@ impl ContentParser for Fb2Parser {
 
     fn sections(&self) -> &[Section] {
         &self.sections
+    }
+}
+
+/// The character of an entity or character reference (`amp`, `#160`, `#xA0`): the predefined
+/// XML entities and `nbsp`.
+pub(crate) fn reference_char(name: &[u8]) -> Option<char> {
+    match name {
+        b"lt" => Some('<'),
+        b"gt" => Some('>'),
+        b"amp" => Some('&'),
+        b"apos" => Some('\''),
+        b"quot" => Some('"'),
+        b"nbsp" => Some('\u{A0}'),
+        _ => name.strip_prefix(b"#").and_then(|number| {
+            let number = std::str::from_utf8(number).ok()?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code)
+        }),
     }
 }

@@ -3,6 +3,8 @@
 //! The C++ tool paginates every section separately and numbers its pages from zero; this parser
 //! numbers pages through the book. The test compares the page contents in order.
 
+mod common;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -60,7 +62,7 @@ fn dump(pages: &[Page]) -> String {
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");
-        for PageElement::Line { line, .. } in &page.elements {
+        for (line, ..) in page.lines() {
             for word in &line.words {
                 for cp in Codepoints::new(&word.text) {
                     let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
@@ -174,8 +176,8 @@ fn write_book(name: &str, body: &str, tail: &str) -> PathBuf {
 fn words(pages: &[Page]) -> Vec<String> {
     pages
         .iter()
-        .flat_map(|page| &page.elements)
-        .flat_map(|PageElement::Line { line, .. }| &line.words)
+        .flat_map(|page| page.lines())
+        .flat_map(|(line, ..)| &line.words)
         .map(|word| String::from_utf8_lossy(&word.text).into_owned())
         .collect()
 }
@@ -252,4 +254,166 @@ fn unclosed_elements_do_not_end_a_long_book() {
     let path = write_book("unclosed", &body, "");
     let (pages, _) = paginate(&path, 5);
     assert_eq!(words(&pages), ["first"]);
+}
+
+fn images_golden() -> String {
+    let text = std::fs::read_to_string(testdata("golden/pages/images.fb2.txt")).expect("golden dump exists");
+    let mut out = String::new();
+    for line in text.lines().filter(|line| !line.starts_with("FB2:")) {
+        if line.starts_with("    --- Page ") {
+            out.push_str("--- page ---\n");
+        } else {
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+    out
+}
+
+/// Like [`dump`], with the pictures.
+fn dump_with_pictures(pages: &[Page]) -> String {
+    let mut out = String::new();
+    for page in pages {
+        out.push_str("--- page ---\n");
+        for element in &page.elements {
+            match element {
+                PageElement::Image { x, y, width, height, .. } => {
+                    writeln!(out, "[image {width}x{height} at {x},{y}]").unwrap();
+                }
+                PageElement::Line { line, .. } => {
+                    for word in &line.words {
+                        out.push_str(&String::from_utf8_lossy(&word.text));
+                        out.push(' ');
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+fn picture_parser(path: &Path, entry: Option<&str>, dir: &Path) -> Fb2Parser {
+    let config = RenderConfig { show_images: true, ..config() };
+    let parser = match entry {
+        Some(entry) => Fb2Parser::new_zip_entry(path, entry, config),
+        None => Fb2Parser::new(path, config),
+    };
+    parser.with_images(dir.to_path_buf())
+}
+
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("paperust-fb2-pictures-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn pictures_are_skipped_like_cpp_without_a_folder() {
+    // C++ skips FB2 pictures: without pictures the pages are the same.
+    let (pages, parser) = paginate(&testdata("books/images.fb2"), 5);
+    assert_same(&dump(&pages), &images_golden());
+    assert_eq!(parser.sections().len(), 2);
+}
+
+#[test]
+fn pictures_are_placed_and_text_before_them_matches_cpp() {
+    let dir = fresh_dir("placed");
+    let (pages, parser) = paginate_with(picture_parser(&testdata("books/images.fb2"), None, &dir), 5);
+    let text = dump_with_pictures(&pages);
+    // Up to the first picture the pages are those of C++.
+    let first = text.find("[image").unwrap();
+    let before = &text[..text[..first].rfind("--- page ---").unwrap()];
+    assert!(before.lines().count() > 10);
+    assert!(images_golden().starts_with(before), "pages before the first picture differ from C++");
+
+    let pictures: Vec<&str> = text.lines().filter(|line| line.starts_with("[image")).collect();
+    assert_eq!(
+        pictures,
+        [
+            "[image 200x150 at 132,",
+            "[image 180x120 at 142,",
+            "[image 459x765 at 2,0]",
+            "[image 300x500 at 82,132]",
+            "[image 200x150 at 132,",
+            "[image 464x116 at 0,",
+        ]
+        .iter()
+        .zip(&pictures)
+        .map(|(prefix, line)| {
+            assert!(line.starts_with(prefix), "{line} should start with {prefix}");
+            *line
+        })
+        .collect::<Vec<_>>()
+    );
+    let placeholders: Vec<&str> = text.lines().filter(|line| line.contains("[Image")).collect();
+    assert_eq!(placeholders, ["[Image: Lost & found] ", "[Image] ", "[Image] ", "[Image] "]);
+    // The inline picture splits its paragraph; the words after it go on.
+    assert!(text.contains("Before the palette \n") && text.contains("after the palette. \n"), "{text}");
+    let sections: Vec<&str> = parser.sections().iter().map(|section| section.title.as_str()).collect();
+    assert_eq!(sections, ["Картинки", "More"]);
+
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(files.iter().filter(|name| name.ends_with(".bmp")).count(), 6, "{files:?}");
+    assert_eq!(files.iter().filter(|name| name.ends_with(".failed")).count(), 3, "{files:?}");
+    assert_eq!(files.len(), 9, "no temporary files are left: {files:?}");
+
+    // A second layout finds the pictures and gives the same pages, and so does a first layout
+    // in any batch size, the stops falling before, on and after every picture.
+    for batch in [0, 1, 2, 7] {
+        let (again, _) = paginate_with(picture_parser(&testdata("books/images.fb2"), None, &dir), batch);
+        assert!(again == pages, "batch size {batch} gives different pages from the cache");
+    }
+    for batch in 1..=pages.len() as u32 {
+        let cold = fresh_dir(&format!("cold-{batch}"));
+        let (again, _) = paginate_fixed(picture_parser(&testdata("books/images.fb2"), None, &cold), batch);
+        assert!(file_names(again) == file_names(pages.clone()), "batch size {batch} gives different pages");
+        std::fs::remove_dir_all(&cold).unwrap();
+    }
+    // The book in a (deflated) archive is the same book.
+    let zipped = fresh_dir("zipped");
+    let (from_zip, _) =
+        paginate_with(picture_parser(&testdata("books/images.fb2.zip"), Some("images.fb2"), &zipped), 3);
+    assert!(file_names(from_zip) == file_names(pages), "the archive gives different pages");
+}
+
+/// The pages with only the file names of their pictures, which are in different folders.
+fn file_names(mut pages: Vec<Page>) -> Vec<Page> {
+    for element in pages.iter_mut().flat_map(|page| page.elements.iter_mut()) {
+        if let PageElement::Image { path, .. } = element {
+            *path = Path::new(path.as_str()).file_name().unwrap().to_string_lossy().into_owned();
+        }
+    }
+    pages
+}
+
+/// Like [`paginate_with`], every batch of the same size.
+fn paginate_fixed(mut parser: Fb2Parser, batch: u32) -> (Vec<Page>, Fb2Parser) {
+    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let mut pages = Vec::new();
+    while parser.has_more_content() {
+        assert!(parser.parse_pages(&measure, &mut |page| pages.push(page), batch, &mut || false), "parse failed");
+    }
+    (pages, parser)
+}
+
+#[test]
+fn a_request_to_stop_ends_the_batch_at_a_picture() {
+    let dir = fresh_dir("abort");
+    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let mut parser = picture_parser(&testdata("books/images.fb2"), None, &dir);
+    let mut calls = 0;
+    let mut pages = 0;
+    let finished = parser.parse_pages(&measure, &mut |_| pages += 1, 0, &mut || {
+        calls += 1;
+        calls > 3
+    });
+    assert!(!finished);
+    assert!(pages < 3, "stopped at the first picture, after {pages} pages");
+    let left: Vec<_> =
+        std::fs::read_dir(&dir).map(|dir| dir.flatten().map(|entry| entry.file_name()).collect()).unwrap_or_default();
+    assert!(left.iter().all(|name| !name.to_string_lossy().starts_with(".tmp")), "{left:?}");
 }

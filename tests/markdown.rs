@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use paperust_fonts::{FontFamily, Style, builtin};
 use paperust_formats::MarkdownParser;
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig, Section, WidthMode};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, Section, WidthMode};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
@@ -62,7 +62,7 @@ fn dump(pages: &[Page]) -> String {
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");
-        for PageElement::Line { line, .. } in &page.elements {
+        for (line, ..) in page.lines() {
             for word in &line.words {
                 for cp in Codepoints::new(&word.text) {
                     let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
@@ -119,7 +119,7 @@ fn page_of(pages: &[Page], text: &str) -> u32 {
     pages
         .iter()
         .position(|page| {
-            page.elements.iter().any(|PageElement::Line { line, .. }| {
+            page.lines().any(|(line, ..)| {
                 let words: Vec<_> = line.words.iter().map(|word| String::from_utf8_lossy(&word.text)).collect();
                 words.join(" ").starts_with(text)
             })
@@ -164,8 +164,8 @@ fn write_book(name: &str, text: &[u8]) -> PathBuf {
 fn words(pages: &[Page]) -> Vec<String> {
     pages
         .iter()
-        .flat_map(|page| &page.elements)
-        .flat_map(|PageElement::Line { line, .. }| &line.words)
+        .flat_map(|page| page.lines())
+        .flat_map(|(line, ..)| &line.words)
         .map(|word| String::from_utf8_lossy(&word.text).into_owned())
         .collect()
 }
@@ -176,7 +176,7 @@ fn a_line_break_separates_words() {
     let pages = paginate(&path, 5);
     assert_eq!(words(&pages), ["первая", "строка", "вторая", "строка", "новый", "абзац"]);
     // The two lines are one paragraph: both on the first text line.
-    let PageElement::Line { line, .. } = &pages[0].elements[0];
+    let (line, ..) = pages[0].lines().next().unwrap();
     assert_eq!(line.words.len(), 4);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

@@ -5,6 +5,8 @@ mod chapter;
 pub mod css;
 mod entities;
 mod entity_table;
+mod images;
+pub(crate) use images::{CachedImage, Failure, ImageCache, MAX_IMAGE_FILE_BYTES, Outcome};
 mod normalizer;
 
 pub use chapter::HtmlChapterParser;

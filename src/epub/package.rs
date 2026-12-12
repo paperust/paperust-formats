@@ -38,8 +38,16 @@ pub struct EpubPackage {
     pub toc_ncx: Option<String>,
     /// Path of the EPUB 3 navigation document.
     pub toc_nav: Option<String>,
-    /// Path of the cover image.
+    /// The references to the cover, in the terms of the C++ firmware's `ContentOpfParser`, as
+    /// paths in the archive: the item with the `cover-image` property (`coverImageHref`), the
+    /// item named by `<meta name="cover">` or else the `cover-image` one (`coverItemHref`), the
+    /// first item with the id `cover`, `cover-image` or `cover_image` (`coverIdHref`) and the
+    /// cover page of the guide (`guideCoverPageHref`). Any of them may be an image or a page
+    /// that shows one.
     pub cover_image: Option<String>,
+    pub cover_item: Option<String>,
+    pub cover_id_item: Option<String>,
+    pub guide_cover: Option<String>,
     /// Paths of the style sheets.
     pub style_sheets: Vec<String>,
 }
@@ -199,7 +207,7 @@ fn parse_package(data: &[u8], base: &str) -> EpubPackage {
     let mut manifest: Vec<(String, String)> = Vec::new();
     let mut spine_ids: Vec<String> = Vec::new();
     let (mut cover_id, mut cover_by_id, mut cover_by_meta) = (None::<String>, None::<String>, None::<String>);
-    let (mut in_metadata, mut field) = (false, Field::None);
+    let (mut in_metadata, mut in_guide, mut field) = (false, false, Field::None);
     let (mut title_done, mut author_done, mut language_done) = (false, false, false);
 
     let mut reader = xml_reader(data);
@@ -217,6 +225,15 @@ fn parse_package(data: &[u8], base: &str) -> EpubPackage {
                 let name = local_name(name.as_ref().as_bytes());
                 match name {
                     b"metadata" => in_metadata = true,
+                    b"guide" => in_guide = true,
+                    b"reference" if in_guide && package.guide_cover.is_none() => {
+                        let kind = attribute(&element, b"type", 64).unwrap_or_default();
+                        if (kind == "cover" || kind == "cover-page")
+                            && let Some(href) = attribute(&element, b"href", MAX_HREF_BYTES)
+                        {
+                            package.guide_cover = Some(resolve(base, &href));
+                        }
+                    }
                     b"title" if in_metadata && !title_done => field = Field::Title,
                     b"creator" if in_metadata && !author_done => field = Field::Author,
                     b"language" if in_metadata && !language_done => field = Field::Language,
@@ -264,6 +281,7 @@ fn parse_package(data: &[u8], base: &str) -> EpubPackage {
                 let name = element.name();
                 match local_name(name.as_ref().as_bytes()) {
                     b"metadata" => in_metadata = false,
+                    b"guide" => in_guide = false,
                     b"title" if field == Field::Title => {
                         title_done = true;
                         field = Field::None;
@@ -310,9 +328,8 @@ fn parse_package(data: &[u8], base: &str) -> EpubPackage {
     package.title = clean_text(&package.title);
     package.author = clean_text(&package.author);
     package.language = package.language.trim().to_string();
-    if package.cover_image.is_none() {
-        package.cover_image = cover_by_meta.or(cover_by_id);
-    }
+    package.cover_item = cover_by_meta.or_else(|| package.cover_image.clone());
+    package.cover_id_item = cover_by_id;
     package
 }
 
@@ -341,6 +358,7 @@ mod tests {
     <item id="c1" href="text/./part%201.xhtml" media-type="application/xhtml+xml"/>
     <item id="c2" href="text/part2.xhtml#start" media-type="application/xhtml+xml"/>
   </manifest>
+  <guide><reference type="text" href="text/part2.xhtml"/><reference type="cover" href="text/cover.xhtml#c"/></guide>
 </package>"#;
 
     #[test]
@@ -353,7 +371,10 @@ mod tests {
         assert_eq!(package.spine, ["OEBPS/text/part%201.xhtml", "OEBPS/text/part2.xhtml"]);
         assert_eq!(package.toc_ncx.as_deref(), Some("OEBPS/toc.ncx"));
         assert_eq!(package.toc_nav.as_deref(), Some("OEBPS/nav.xhtml"));
-        assert_eq!(package.cover_image.as_deref(), Some("OEBPS/images/cover%20art.jpg"));
+        assert_eq!(package.cover_image, None);
+        assert_eq!(package.cover_item.as_deref(), Some("OEBPS/images/cover%20art.jpg"));
+        assert_eq!(package.cover_id_item, None);
+        assert_eq!(package.guide_cover.as_deref(), Some("OEBPS/text/cover.xhtml"));
         assert_eq!(package.style_sheets, ["styles/main.css"]);
     }
 
