@@ -1,0 +1,209 @@
+//! Book formats: parsers that turn files into pages.
+//!
+//! Every parser implements [`paperust_layout::ContentParser`], so the reader treats all formats
+//! alike. A book is a file, or a file inside a zip archive ([`BookSource`]); [`open`] picks the
+//! parser by the name.
+
+mod fb2;
+mod markdown;
+mod source;
+mod zip;
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use paperust_layout::{ContentParser, PlainTextParser, RenderConfig};
+
+pub use fb2::Fb2Parser;
+pub use markdown::MarkdownParser;
+pub use source::Utf8Source;
+pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};
+
+/// Formats the reader can open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    Markdown,
+    Fb2,
+}
+
+impl Format {
+    /// The format of a file by the extension of its name, ignoring case.
+    pub fn of_name(name: &str) -> Option<Self> {
+        let (_, extension) = name.rsplit_once('.')?;
+        match extension.to_lowercase().as_str() {
+            "txt" => Some(Format::Text),
+            "md" | "markdown" => Some(Format::Markdown),
+            "fb2" => Some(Format::Fb2),
+            _ => None,
+        }
+    }
+}
+
+/// What a file on the card is to the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// A book.
+    Book(Format),
+    /// An archive named after a book format, such as `novel.fb2.zip`: a book if it holds
+    /// exactly one file of that format, see [`single_book`].
+    ZippedBook(Format),
+    /// Any other zip archive; browsed like a folder.
+    Archive,
+}
+
+impl FileKind {
+    /// Classifies a file by its name; `None` for files the reader has no use for.
+    pub fn of_name(name: &str) -> Option<Self> {
+        let (stem, extension) = name.rsplit_once('.')?;
+        match extension.to_lowercase().as_str() {
+            "fbz" => Some(FileKind::ZippedBook(Format::Fb2)),
+            "zip" => Some(Format::of_name(stem).map_or(FileKind::Archive, FileKind::ZippedBook)),
+            _ => Format::of_name(name).map(FileKind::Book),
+        }
+    }
+}
+
+/// The only entry of `format` in an archive, or `None` if there is none or more than one.
+pub fn single_book(archive: &ZipArchive, format: Format) -> Option<&ZipEntry> {
+    let mut books = archive.entries().iter().filter(|entry| Format::of_name(&entry.name) == Some(format));
+    let first = books.next()?;
+    books.next().is_none().then_some(first)
+}
+
+/// Where a book is: a file, or an entry of a zip archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookSource {
+    pub path: PathBuf,
+    /// Name of the entry when `path` is a zip archive.
+    pub entry: Option<String>,
+}
+
+impl BookSource {
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), entry: None }
+    }
+
+    pub fn zip_entry(path: impl Into<PathBuf>, entry: impl Into<String>) -> Self {
+        Self { path: path.into(), entry: Some(entry.into()) }
+    }
+
+    /// Name of the book file, without folders.
+    pub fn name(&self) -> String {
+        match &self.entry {
+            Some(entry) => entry.rsplit('/').next().unwrap_or(entry).to_string(),
+            None => self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+        }
+    }
+
+    fn format(&self) -> Option<Format> {
+        Format::of_name(&self.name())
+    }
+}
+
+/// Largest text or Markdown book unpacked from an archive. A text of this size is hundreds of
+/// thousands of pages; anything larger is a damaged or hostile archive.
+const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Copies an archive entry to a file, so that a parser that seeks can read it.
+fn extract(source: &BookSource, entry_name: &str, target: &Path) -> io::Result<()> {
+    let archive = ZipArchive::open(&source.path)?;
+    let entry = archive
+        .entries()
+        .iter()
+        .find(|entry| entry.name == entry_name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
+    if entry.uncompressed_size > MAX_UNPACKED_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the file in the archive is too large"));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // The reader never yields more than the size stated in the directory, checked above.
+    let copied = std::fs::File::create(target).and_then(|mut file| io::copy(&mut archive.read(entry)?, &mut file));
+    match copied {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // Do not leave a partial book behind.
+            let _ = std::fs::remove_file(target);
+            Err(error)
+        }
+    }
+}
+
+/// Creates the parser for a book.
+///
+/// FB2 is read straight from an archive. Text and Markdown parsers need to seek, so their
+/// archive entries are first unpacked into `work_dir`, the book's working folder on the card.
+pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::Result<Box<dyn ContentParser>> {
+    let format =
+        source.format().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported book format"))?;
+    let Some(entry) = &source.entry else {
+        return Ok(match format {
+            Format::Text => Box::new(PlainTextParser::new(&source.path, config)),
+            Format::Markdown => Box::new(MarkdownParser::new(&source.path, config)),
+            Format::Fb2 => Box::new(Fb2Parser::new(&source.path, config)),
+        });
+    };
+    Ok(match format {
+        Format::Fb2 => Box::new(Fb2Parser::new_zip_entry(&source.path, entry.clone(), config)),
+        Format::Text => {
+            let unpacked = work_dir.join("content.txt");
+            extract(source, entry, &unpacked)?;
+            Box::new(PlainTextParser::new(unpacked, config))
+        }
+        Format::Markdown => {
+            let unpacked = work_dir.join("content.md");
+            extract(source, entry, &unpacked)?;
+            Box::new(MarkdownParser::new(unpacked, config))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_by_extension() {
+        assert_eq!(Format::of_name("Книга.FB2"), Some(Format::Fb2));
+        assert_eq!(Format::of_name("notes.txt"), Some(Format::Text));
+        assert_eq!(Format::of_name("README.md"), Some(Format::Markdown));
+        assert_eq!(Format::of_name("doc.Markdown"), Some(Format::Markdown));
+        assert_eq!(Format::of_name("cover.jpg"), None);
+        assert_eq!(Format::of_name("noextension"), None);
+    }
+
+    #[test]
+    fn file_kinds() {
+        assert_eq!(FileKind::of_name("a.txt"), Some(FileKind::Book(Format::Text)));
+        assert_eq!(FileKind::of_name("Роман.fb2.zip"), Some(FileKind::ZippedBook(Format::Fb2)));
+        assert_eq!(FileKind::of_name("notes.MD.ZIP"), Some(FileKind::ZippedBook(Format::Markdown)));
+        assert_eq!(FileKind::of_name("story.txt.zip"), Some(FileKind::ZippedBook(Format::Text)));
+        assert_eq!(FileKind::of_name("book.fbz"), Some(FileKind::ZippedBook(Format::Fb2)));
+        assert_eq!(FileKind::of_name("library.zip"), Some(FileKind::Archive));
+        assert_eq!(FileKind::of_name("cover.jpg"), None);
+    }
+
+    #[test]
+    fn oversized_archive_entries_are_not_unpacked() {
+        // The directory claims 3 GiB for a tiny entry: refused before anything is written.
+        let mut zip = zip::tests::build_zip(&[("big.txt", b"tiny", false)]);
+        let size_field = zip.windows(4).rposition(|window| window == [0x50, 0x4b, 0x01, 0x02]).unwrap() + 24;
+        zip[size_field..size_field + 4].copy_from_slice(&(3u32 << 30).to_le_bytes());
+        let dir = std::env::temp_dir().join(format!("paperust-extract-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bomb.txt.zip"), zip).unwrap();
+        let source = BookSource::zip_entry(dir.join("bomb.txt.zip"), "big.txt");
+        let target = dir.join("work/content.txt");
+        assert!(extract(&source, "big.txt", &target).is_err());
+        assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn book_source_names() {
+        assert_eq!(BookSource::file("/sd/Книги/роман.fb2").name(), "роман.fb2");
+        assert_eq!(BookSource::zip_entry("/sd/a.zip", "папка/глава.md").name(), "глава.md");
+    }
+}

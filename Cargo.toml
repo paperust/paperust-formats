@@ -1,0 +1,18 @@
+[package]
+name = "paperust-formats"
+description = "Book formats: parsers that turn files into pages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+miniz_oxide = "0.9"
+paperust-fonts.workspace = true
+paperust-hyphen.workspace = true
+paperust-layout.workspace = true
+paperust-text.workspace = true
+quick-xml = "0.42"
+
+[lints]
+workspace = true
