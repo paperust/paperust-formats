@@ -194,6 +194,34 @@ def write_fb2(path):
     )
 
 
+TH = [
+    "ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ เครื่องอ่านจึงต้องตัดบรรทัดตามกลุ่มอักษร",
+    "เกี่ยวกับหนังสือเล่มนี้ ปิ่นโตใส่กุ้งและน้ำพริก ๑๒๓ หน้า",
+    "สั้น",
+]
+AR = [
+    "يفتح القارئ الكتاب ويعد الكلمات التي تتسع في سطر واحد من الشاشة.",
+    "كتب لويس كارول (Lewis Carroll) قصة «أليس في بلاد العجائب» عام ١٨٦٥.",
+    "سطر قصير.",
+]
+
+
+def write_scripts_fb2(path):
+    """An FB2 book in Thai and Arabic: text without spaces between words, and right-to-left text."""
+    sections = "".join(
+        f"<section><title><p>{esc(title)}</p></title>"
+        + "".join(f"<p>{esc(text)}</p>" for _ in range(4) for text in texts)
+        + "</section>\n"
+        for title, texts in [("ภาษาไทย", TH), ("العربية", AR)]
+    )
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+        "<description><title-info><book-title>Scripts</book-title><lang>th</lang></title-info></description>\n"
+        f"<body>{sections}</body></FictionBook>\n",
+        encoding="utf-8",
+    )
+
+
 def write_images_fb2(path):
     """An FB2 book in windows-1251 with pictures of every kind the parser places, skips or replaces.
 
@@ -562,6 +590,7 @@ def main():
     write_images_epub(out / "images.epub")
     write_fb2(out / "reference.fb2")
     write_images_fb2(out / "images.fb2")
+    write_scripts_fb2(out / "scripts.fb2")
     write_html(out / "reference.html")
     write_markdown(out / "reference.md")
     write_markdown_features(out / "features.md")

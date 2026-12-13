@@ -266,3 +266,68 @@ fn a_request_to_stop_leaves_nothing_behind() {
     }
     assert!(matches!(book_thumbnail(&BookSource::file(&book), &work, SCREEN, &mut || false), CoverOutcome::Ready(_)));
 }
+
+#[test]
+fn metadata_names_the_book_for_the_home_screen() {
+    use paperust_formats::cover::{BookMetadata, book_metadata};
+    let dir = std::env::temp_dir().join(format!("paperust-metadata-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fb2 = dir.join("Файл книги.fb2");
+    std::fs::write(
+        &fb2,
+        "<?xml version=\"1.0\"?><FictionBook><description><title-info>\
+         <author><first-name>Лев</first-name><middle-name>Н.</middle-name><last-name>Толстой</last-name></author>\
+         <author><last-name>Tom &amp; Co</last-name></author><author><nickname>x</nickname></author>\
+         <book-title>\n  Война\nи мир </book-title></title-info>\
+         <document-info><author><first-name>Not</first-name></author></document-info></description><body/></FictionBook>",
+    )
+    .unwrap();
+    assert_eq!(
+        book_metadata(&BookSource::file(&fb2)),
+        BookMetadata { title: "Война и мир".into(), author: "Лев Толстой, Tom & Co".into() }
+    );
+    // Without a title the file names the book; other formats are named by the file.
+    std::fs::write(&fb2, "<FictionBook><description><title-info/></description></FictionBook>").unwrap();
+    assert_eq!(book_metadata(&BookSource::file(&fb2)).title, "Файл книги");
+    let txt = dir.join("notes.txt");
+    std::fs::write(&txt, "Text").unwrap();
+    assert_eq!(book_metadata(&BookSource::file(&txt)), BookMetadata { title: "notes".into(), author: String::new() });
+    let epub = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/books/reference.epub");
+    let epub_meta = book_metadata(&BookSource::file(&epub));
+    assert!(!epub_meta.title.is_empty() && epub_meta.title != "reference", "{epub_meta:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn metadata_follows_expat_on_empty_elements_and_stops_at_title_info() {
+    use paperust_formats::cover::book_metadata;
+    let dir = std::env::temp_dir().join(format!("paperust-metadata-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let book = dir.join("book.fb2");
+    let meta = |xml: &str| {
+        std::fs::write(&book, xml).unwrap();
+        let found = book_metadata(&BookSource::file(&book));
+        (found.title, found.author)
+    };
+    assert_eq!(
+        meta(
+            "<FictionBook><description><title-info><author><first-name/><middle-name>N</middle-name><last-name><![CDATA[T]]></last-name></author><book-title/><annotation>Long</annotation></title-info></description></FictionBook>"
+        ),
+        (String::new(), "T".to_string())
+    );
+    assert_eq!(
+        meta(
+            "<FictionBook><description><title-info/><document-info><author><first-name>Doc</first-name></author><book-title>X</book-title></document-info></description></FictionBook>"
+        ),
+        ("book".to_string(), String::new())
+    );
+    assert_eq!(
+        meta(
+            "<FictionBook><description><title-info><author><last-name>A</last-name></author><book-title>\u{b}First\u{b}</book-title></title-info><title-info><author><last-name>B</last-name></author><book-title>Second</book-title></title-info></description></FictionBook>"
+        ),
+        ("First".to_string(), "A".to_string())
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

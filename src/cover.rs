@@ -539,6 +539,51 @@ struct Fb2Description {
     title: Option<String>,
     /// The last `<coverpage>` image reference, without its `#`.
     cover_id: Option<String>,
+    /// The authors of `<title-info>`, "first last", joined with ", " (`Fb2::endElement`).
+    author: String,
+}
+
+/// Bytes of the authors of an FB2 book kept.
+const MAX_AUTHOR_BYTES: usize = 256;
+
+/// The title and author of a book, as the home screen shows them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BookMetadata {
+    pub title: String,
+    pub author: String,
+}
+
+/// `loadMetadataOnly` of `Epub` and `Fb2`; the other formats, and an EPUB book inside an
+/// archive, are named by their file, as `Txt` names a book. Reads only the description.
+pub fn book_metadata(source: &BookSource) -> BookMetadata {
+    let name = source.name();
+    let stem = file_stem(&name).to_string();
+    let by_name = BookMetadata { title: stem.clone(), author: String::new() };
+    match source.format() {
+        Some(Format::Epub) if source.entry.is_none() => {
+            match ZipArchive::open(&source.path).ok().and_then(|archive| read_package(&archive).ok()) {
+                Some(package) => BookMetadata { title: package.title, author: package.author },
+                None => by_name,
+            }
+        }
+        Some(Format::Fb2) => {
+            let mut never = || false;
+            let mut search = Search {
+                work_dir: Path::new(""),
+                request: CoverRequest { max_width: 0, max_height: 0 },
+                should_abort: &mut never,
+            };
+            let (description, _) = read_fb2(source, None, None, true, &mut search);
+            // C++ names the book by its file until a `<book-title>` says otherwise, then trims
+            // it (`isspace`, with the vertical tab) and turns line breaks into spaces. Unknown
+            // entities are dropped where expat would fail the whole description.
+            let title = description.title.map_or(stem, |title| {
+                title.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}').replace(['\n', '\r'], " ")
+            });
+            BookMetadata { title, author: description.author }
+        }
+        _ => by_name,
+    }
 }
 
 /// The value of the attribute with this local name (any prefix), references expanded.
@@ -554,11 +599,13 @@ fn attribute_by_local_name(element: &BytesStart, local: &[u8], limit: usize) -> 
 /// to the first `<body>`, gives the title and the cover reference. With `binary_target`, the
 /// whole document is read and every `<binary>` with the cover's id is decoded into the target
 /// file, the last one staying, as C++ keeps the last offset; other binaries are skipped without
-/// being buffered.
+/// being buffered. With `metadata_only` the reading stops at the end of `<title-info>`, as
+/// `loadMetadataOnly` stops the parser there.
 fn read_fb2(
     source: &BookSource,
     cover_id: Option<&str>,
     binary_target: Option<&Path>,
+    metadata_only: bool,
     search: &mut Search,
 ) -> (Fb2Description, Step) {
     let mut found = Fb2Description::default();
@@ -567,6 +614,9 @@ fn read_fb2(
     let mut open = OpenElements::default();
     let mut buffer = Vec::new();
     let (mut in_title_info, mut in_title, mut in_coverpage, mut skip_text_next) = (false, false, false, false);
+    // `<author>` of `<title-info>`, and the name part being read in it.
+    let mut author: Option<(String, String)> = None;
+    let mut name_part: Option<bool> = None;
     let mut decoded = Step::NotFound;
     let mut events = 0u32;
     const EVENTS_PER_ABORT_CHECK: u32 = 256;
@@ -593,6 +643,8 @@ fn read_fb2(
         if !open.track(&event) {
             break;
         }
+        // An empty element is its own end: it opens nothing that text could fall into.
+        let empty = matches!(event, Event::Empty(_));
         match event {
             Event::Start(element) | Event::Empty(element) => {
                 let name = element.name();
@@ -612,12 +664,17 @@ fn read_fb2(
                             None => skip_text_next = true,
                         }
                     }
-                    b"title-info" => in_title_info = true,
+                    b"title-info" if empty && metadata_only => break,
+                    b"title-info" => in_title_info = !empty,
                     b"book-title" if in_title_info => {
-                        in_title = true;
+                        in_title = !empty;
                         found.title = Some(String::new());
                     }
-                    b"coverpage" => in_coverpage = true,
+                    // An empty `<author/>` names no one.
+                    b"author" if in_title_info && !empty => author = Some(Default::default()),
+                    b"first-name" if author.is_some() && !empty => name_part = Some(true),
+                    b"last-name" if author.is_some() && !empty => name_part = Some(false),
+                    b"coverpage" => in_coverpage = !empty,
                     b"image" if in_coverpage => {
                         if let Some(href) = attribute_by_local_name(&element, b"href", MAX_COVER_LINK_BYTES) {
                             found.cover_id = Some(href.strip_prefix('#').unwrap_or(&href).to_string());
@@ -627,11 +684,49 @@ fn read_fb2(
                 }
             }
             Event::End(element) => match crate::epub::local_name(element.name().as_ref().as_bytes()) {
+                b"title-info" if metadata_only => break,
                 b"title-info" => in_title_info = false,
                 b"book-title" => in_title = false,
+                b"first-name" | b"last-name" => name_part = None,
+                b"author" => {
+                    if let Some((first, last)) = author.take() {
+                        let mut full = first;
+                        if !full.is_empty() && !last.is_empty() {
+                            full.push(' ');
+                        }
+                        full.push_str(&last);
+                        if !full.is_empty() {
+                            if !found.author.is_empty() {
+                                crate::epub::append_bounded(&mut found.author, ", ", MAX_AUTHOR_BYTES);
+                            }
+                            crate::epub::append_bounded(&mut found.author, &full, MAX_AUTHOR_BYTES);
+                        }
+                    }
+                    name_part = None;
+                }
                 b"coverpage" => in_coverpage = false,
                 _ => {}
             },
+            Event::Text(text) if name_part.is_some() && author.is_some() => {
+                if let (Some(first), Some((first_name, last_name))) = (name_part, author.as_mut()) {
+                    let part = if first { first_name } else { last_name };
+                    crate::epub::append_bounded(part, &String::from_utf8_lossy(text.as_bytes()), MAX_AUTHOR_BYTES);
+                }
+            }
+            Event::CData(text) if name_part.is_some() && author.is_some() => {
+                if let (Some(first), Some((first_name, last_name))) = (name_part, author.as_mut()) {
+                    let part = if first { first_name } else { last_name };
+                    crate::epub::append_bounded(part, &String::from_utf8_lossy(text.as_bytes()), MAX_AUTHOR_BYTES);
+                }
+            }
+            Event::GeneralRef(reference) if name_part.is_some() && author.is_some() => {
+                if let (Some(first), Some((first_name, last_name)), Some(ch)) =
+                    (name_part, author.as_mut(), crate::fb2::reference_char(reference.as_bytes()))
+                {
+                    let part = if first { first_name } else { last_name };
+                    crate::epub::append_bounded(part, ch.encode_utf8(&mut [0; 4]), MAX_AUTHOR_BYTES);
+                }
+            }
             Event::Text(text) if in_title => {
                 crate::epub::append_bounded(
                     found.title.get_or_insert_default(),
@@ -808,7 +903,7 @@ fn marked_book_cover(source: &BookSource, format: Format, search: &mut Search) -
     if format == Format::Fb2 {
         // The title names the image next to the book; as in C++, the file name stands in for
         // a book without a `<book-title>`, while an empty one stays empty.
-        let (description, _) = read_fb2(source, None, None, search);
+        let (description, _) = read_fb2(source, None, None, false, search);
         if let Some(title) = description.title {
             stem = title;
         }
@@ -823,7 +918,7 @@ fn marked_book_cover(source: &BookSource, format: Format, search: &mut Search) -
         let target = search.source_path();
         let _ = fs::remove_file(&target);
         temporary = Some(target.clone());
-        match read_fb2(source, Some(&id), Some(&target), search) {
+        match read_fb2(source, Some(&id), Some(&target), false, search) {
             (_, Step::Done) if is_image_file(&target) => search.convert(&target),
             (_, Step::Cancelled) => Step::Cancelled,
             _ => Step::NotFound,

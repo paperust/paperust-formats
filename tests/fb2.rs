@@ -77,7 +77,11 @@ fn dump(pages: &[Page]) -> String {
 }
 
 fn golden() -> String {
-    let text = std::fs::read_to_string(testdata("golden/pages/reference.fb2.txt")).expect("golden dump exists");
+    golden_of("reference.fb2")
+}
+
+fn golden_of(book: &str) -> String {
+    let text = std::fs::read_to_string(testdata(&format!("golden/pages/{book}.txt"))).expect("golden dump exists");
     let mut out = String::new();
     for line in text.lines().filter(|line| !line.starts_with("FB2:")) {
         if line.starts_with("    --- Page ") {
@@ -105,6 +109,16 @@ fn fb2_pages_match_cpp() {
     // Every section starts on its own page; the C++ dump has 9, 11 and 19 pages per section.
     let sections: Vec<(u32, &str)> = parser.sections().iter().map(|s| (s.page, s.title.as_str())).collect();
     assert_eq!(sections, [(0, "Chapter One"), (9, "Глава вторая"), (20, "Chapter Three")]);
+}
+
+/// Thai text has no spaces between words, Arabic text runs right to left. The C++ tool measures
+/// unshaped advances, as `WidthMode::AdvanceSum` does.
+#[test]
+fn thai_and_arabic_pages_match_cpp() {
+    let (pages, parser) = paginate(&testdata("books/scripts.fb2"), 5);
+    assert_same(&dump(&pages), &golden_of("scripts.fb2"));
+    let sections: Vec<&str> = parser.sections().iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(sections, ["ภาษาไทย", "العربية"]);
 }
 
 #[test]
