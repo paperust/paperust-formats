@@ -15,29 +15,38 @@ import warnings
 import zipfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # no __pycache__ next to the generators
+import lorem  # noqa: E402
+
+# Lorem ipsum in the place of prose (tools/lorem.py): the sentences keep what the layout tests
+# need, long words for hyphenation, numbers, links and punctuation that must stay with their words.
 EN = [
-    "The reader opens a book and counts the words that fit on one line of the panel.",
-    "Hyphenation divides extraordinarily long words, such as internationalization or "
-    "counterrevolutionary, so that justification does not stretch the spaces uncomfortably.",
-    "Short line.",
-    "Numbers like 3.14159 and 2026-12-11, URLs like https://example.org/a/very/long/path, and "
-    "punctuation — dashes, “quotes”, ellipses… — must stay attached to their words.",
+    lorem.sentence("la", "en.1", 15),
+    lorem.fill("la", "en.2", "{W} {w} {w} {L}, {w} {w} {L} {w} {L}, {w} {w} {w} {w} {L} {w}."),
+    "Lorem ipsum.",
+    lorem.fill(
+        "la",
+        "en.4",
+        "{W} {w} 3.14159 {w} 2026-12-11, {w} {w} https://example.org/a/very/long/path, {w} "
+        "{w} — {w}, “{w}”, {w}… — {w} {w} {w} {w}.",
+    ),
 ]
+# The long Cyrillic word that hostile/truncated.fb2 is cut in.
+RU_LONG = lorem.long_words("ru", 2, "ru.2")
 RU = [
-    "Читатель открывает книгу и считает слова, которые помещаются в одну строку экрана.",
-    "Переносы разделяют чрезвычайно длинные слова, например "
-    "достопримечательность или человеконенавистничество, чтобы выключка не растягивала пробелы.",
-    "Короткая строка.",
-    "«Кавычки», тире — и многоточие… должны оставаться рядом со своими словами; то же касается "
-    "чисел вроде 3,14159 и дат вроде 11.12.2026.",
+    lorem.sentence("ru", "ru.1", 13),
+    lorem.fill("ru", "ru.2", "{W} {w} {L} {w}, {w} ") + f"{RU_LONG[0]} {lorem.words('ru', 1, 'ru.2.or')[0]} {RU_LONG[1]}, "
+    + lorem.fill("ru", "ru.2.end", "{w} {w} {w} {w} {w}."),
+    "Лорем ипсум.",
+    lorem.fill("ru", "ru.4", "«{W}», {w} — {w} {w}… {w} {w} {w} {w}; {w} {w} {w} {w} 3,14159 {w} {w} {w} 11.12.2026."),
 ]
 CHAPTERS = [
-    ("Chapter One", EN, "en"),
-    ("Глава вторая", RU, "ru"),
-    ("Chapter Three", EN[::-1] + RU, "en"),
+    ("Lorem Ipsum", EN, "en"),
+    ("Лорем ипсум долор", RU, "ru"),
+    ("Dolor Sit Amet", EN[::-1] + RU, "en"),
 ]
 REPEAT = 12  # enough text for several pages per chapter
-TITLE, AUTHOR = "PapyriX Reference Book", "Papyrix Tests"
+TITLE, AUTHOR = "Lorem Reference Book", "Lorem Ipsum"
 
 
 def esc(text):
@@ -54,7 +63,7 @@ def paragraphs(chapter):
 def xhtml(chapter):
     title, _, lang = chapter
     body = "".join(f"<p>{esc(p)}</p>\n" for p in paragraphs(chapter))
-    emphasis = "<p>Styled: <b>bold</b>, <i>italic</i>, <b><i>both</i></b>.</p>\n"
+    emphasis = "<p>Lorem: <b>ipsum</b>, <i>dolor</i>, <b><i>sit amet</i></b>.</p>\n"
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         f'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{lang}" lang="{lang}"><head><title>{esc(title)}</title>'
@@ -188,38 +197,54 @@ def write_fb2(path):
     )
     path.write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
-        f"<description><title-info><author><first-name>Papyrix</first-name><last-name>Tests</last-name></author>"
+        f"<description><title-info><author><first-name>Lorem</first-name><last-name>Ipsum</last-name></author>"
         f"<book-title>{TITLE}</book-title><lang>en</lang></title-info></description>\n<body>{sections}</body></FictionBook>\n",
         encoding="utf-8",
     )
 
 
 TH = [
-    "ภาษาไทยเป็นภาษาที่ไม่มีการเว้นวรรคระหว่างคำ เครื่องอ่านจึงต้องตัดบรรทัดตามกลุ่มอักษร",
-    "เกี่ยวกับหนังสือเล่มนี้ ปิ่นโตใส่กุ้งและน้ำพริก ๑๒๓ หน้า",
-    "สั้น",
+    lorem.sentence("th", "th.1", 12) + " " + lorem.sentence("th", "th.1b", 8),
+    lorem.sentence("th", "th.2", 5) + " " + lorem.sentence("th", "th.2b", 3) + " ๑๒๓ " + lorem.words("th", 1, "th.2c")[0],
+    lorem.words("th", 1, "th.3")[0],
 ]
 AR = [
-    "يفتح القارئ الكتاب ويعد الكلمات التي تتسع في سطر واحد من الشاشة.",
-    "كتب لويس كارول (Lewis Carroll) قصة «أليس في بلاد العجائب» عام ١٨٦٥.",
-    "سطر قصير.",
+    lorem.sentence("ar", "ar.1", 12),
+    lorem.fill("ar", "ar.2", "{w} {w} {w} (Lorem Ipsum) «{w} {w}» {w} ١٨٦٥."),
+    lorem.sentence("ar", "ar.3", 2),
 ]
+# Scripts the reader has no glyphs or shaping for: their pages must still come out like those of C++.
+OTHER_SCRIPTS = [
+    (lorem.title("zh", "zh"), [lorem.paragraph("zh", "zh.1", 3), lorem.sentence("zh", "zh.2", 3)]),
+    (lorem.title("ja", "ja"), [lorem.paragraph("ja", "ja.1", 3), lorem.sentence("ja", "ja.2", 3)]),
+    (lorem.title("ko", "ko"), [lorem.paragraph("ko", "ko.1", 3), lorem.sentence("ko", "ko.2", 2)]),
+    (lorem.title("he", "he"), [lorem.paragraph("he", "he.1", 3), lorem.fill("he", "he.2", "{w} {w} (Lorem) {w} 42.")]),
+    (lorem.title("hi", "hi"), [lorem.paragraph("hi", "hi.1", 3), lorem.sentence("hi", "hi.2", 2)]),
+    (lorem.title("pseudo", "pseudo"), [lorem.paragraph("pseudo", "pseudo.1", 3), lorem.sentence("pseudo", "pseudo.2", 2)]),
+    (lorem.title("emoji", "emoji"), [lorem.paragraph("emoji", "emoji.1", 3), lorem.sentence("emoji", "emoji.2", 2)]),
+]
+SCRIPT_SECTIONS = [(lorem.title("th", "th"), TH), (lorem.title("ar", "ar"), AR)] + OTHER_SCRIPTS
 
 
 def write_scripts_fb2(path):
-    """An FB2 book in Thai and Arabic: text without spaces between words, and right-to-left text."""
+    """An FB2 book in many scripts: Thai text without spaces between words, right-to-left Arabic
+    and Hebrew, Chinese, Japanese, Korean, Devanagari, pseudo-localised Latin and emoji."""
     sections = "".join(
         f"<section><title><p>{esc(title)}</p></title>"
         + "".join(f"<p>{esc(text)}</p>" for _ in range(4) for text in texts)
         + "</section>\n"
-        for title, texts in [("ภาษาไทย", TH), ("العربية", AR)]
+        for title, texts in SCRIPT_SECTIONS
     )
     path.write_text(
         '<?xml version="1.0" encoding="utf-8"?>\n<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
-        "<description><title-info><book-title>Scripts</book-title><lang>th</lang></title-info></description>\n"
+        "<description><title-info><book-title>Lorem Scripts</book-title><lang>th</lang></title-info></description>\n"
         f"<body>{sections}</body></FictionBook>\n",
         encoding="utf-8",
     )
+
+
+# The Cyrillic title of the windows-1251 book.
+IMAGES_TITLE = lorem.title("ru", "images")
 
 
 def write_images_fb2(path):
@@ -237,11 +262,11 @@ def write_images_fb2(path):
     text = [p for p in paragraphs(CHAPTERS[0])]
     para = lambda items: "".join(f"<p>{esc(p)}</p>" for p in items)
     body = (
-        "<section><title><p>Картинки</p></title>"
+        f"<section><title><p>{IMAGES_TITLE}</p></title>"
         + para(text[:6])
-        + '<image l:href="#фото.jpg"/>'
+        + '<image l:href="#лорем.jpg"/>'
         + para(text[6:8])
-        + '<p>Before the palette <image l:href="#palette.png" alt="Палитра"/> after the palette.</p>'
+        + '<p>Before the palette <image l:href="#palette.png" alt="Лорем ипсум"/> after the palette.</p>'
         + '<image l:href="#rule.png"/>'
         + para(text[8:10])
         + '<image l:href="#tall.png"/>'
@@ -253,12 +278,12 @@ def write_images_fb2(path):
         + para(text[:6])
         + '<image l:href="#medium.png"/>'
         + para(text[6:9])
-        + '<image l:href="#фото.jpg"/><image l:href="#wide.png"/>'
+        + '<image l:href="#лорем.jpg"/><image l:href="#wide.png"/>'
         + para(text[9:12])
         + "</section>"
     )
     binaries = (
-        binary("фото.jpg", (images / "jpeg444.jpg").read_bytes(), "image/jpeg")
+        binary("лорем.jpg", (images / "jpeg444.jpg").read_bytes(), "image/jpeg")
         + binary("palette.png", (images / "png_palette.png").read_bytes())
         + binary("rule.png", png_gray(300, 4))
         + binary("tall.png", png_gray(600, 1000))
@@ -270,8 +295,8 @@ def write_images_fb2(path):
     document = (
         '<?xml version="1.0" encoding="windows-1251"?>\n'
         '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">'
-        "<description><title-info><book-title>Картинки</book-title><lang>en</lang>"
-        '<coverpage><image l:href="#фото.jpg"/></coverpage></title-info></description>\n'
+        f"<description><title-info><book-title>{IMAGES_TITLE}</book-title><lang>en</lang>"
+        '<coverpage><image l:href="#лорем.jpg"/></coverpage></title-info></description>\n'
         f"<body>{body}</body>\n{binaries}</FictionBook>\n"
     )
     path.write_bytes(document.encode("windows-1251"))
@@ -285,6 +310,10 @@ def write_zip(path, entries):
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             archive.writestr(info, content)
+
+
+# Cyrillic folder names inside library.zip.
+LIBRARY = ("Лорем", "Ипсум")
 
 
 def write_archives(out):
@@ -303,8 +332,8 @@ def write_archives(out):
         out / "library.zip",
         [
             ("reference.fb2", fb2),
-            ("\u041f\u0440\u043e\u0437\u0430/reference.txt", txt),
-            ("\u041f\u0440\u043e\u0437\u0430/\u0421\u0431\u043e\u0440\u043d\u0438\u043a/features.md", md),
+            (f"{LIBRARY[0]}/reference.txt", txt),
+            (f"{LIBRARY[0]}/{LIBRARY[1]}/features.md", md),
             ("cover.jpg", b"jpeg"),
             ("__MACOSX/._reference.fb2", b"junk"),
         ],
@@ -328,32 +357,33 @@ def write_markdown_features(path):
     pieces and joins words across the pieces, which the Rust parser deliberately does not copy.
     """
     filler = " ".join(EN[1:2] * 2)
+    f = lambda seed, template: lorem.fill("la", f"md.{seed}", template)  # noqa: E731
     parts = [
-        "# Markdown Features",
-        "Plain paragraph with **bold words**, *italic words*, __more bold__, _more italic_ and `inline code`. " + filler,
-        "## Lists",
-        "- first item with a long text that wraps over more than one line of the reading panel, to check alignment",
-        "- second *item*",
-        "* third item",
-        "+ fourth item",
-        "1. ordered one",
-        "2. ordered two",
-        "12. ordered twelve",
-        "300. ordered three hundred",
-        "### Quotes and rules",
-        "> A quoted line that is long enough to wrap around the edge of the reading panel at least once.",
-        "> Second quoted line.",
+        "# Lorem Markdown",
+        f(1, "{W} {w} {w} **{w} {w}**, *{w} {w}*, __{w} {w}__, _{w} {w}_ {w} `{w} {w}`. ") + filler,
+        "## " + f(2, "{W}"),
+        "- " + f(3, "{w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w}, {w} {w} {w}"),
+        "- " + f(4, "{w} *{w}*"),
+        "* " + f(5, "{w} {w}"),
+        "+ " + f(6, "{w} {w}"),
+        "1. " + f(7, "{w} {w}"),
+        "2. " + f(8, "{w} {w}"),
+        "12. " + f(9, "{w} {w}"),
+        "300. " + f(10, "{w} {w} {w}"),
+        "### " + f(11, "{W} {w} {w}"),
+        "> " + f(12, "{W} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w} {w}."),
+        "> " + f(13, "{W} {w} {w}."),
         "---",
         "***",
-        "Text after the rules with a [link text](https://example.org/page) and an image ![alt text](cover.png) inside.",
-        "#### Code",
+        f(14, "{W} {w} {w} {w} {w} [{w} {w}](https://example.org/page) {w} {w} {w} ![{w} {w}](cover.png) {w}."),
+        "#### " + f(15, "{W}"),
         "```rust",
-        "fn main() { println!(\"hello\"); }",
+        "fn main() { println!(\"lorem\"); }",
         "```",
-        "Escapes: \\*not italic\\* \\_not italic\\_ \\# not a header, snake_case_name and 2*3*4, ~~struck~~ text.",
-        "####### seven hashes are not a header",
-        "#no space is not a header",
-        "Смешанный абзац: **жирный текст**, *курсив* и `код`. " + RU[1],
+        f(16, "{W}: \\*{w} {w}\\* \\_{w} {w}\\_ \\# {w} {w} {w}, {w}_{w}_{w} {w} 2*3*4, ~~{w}~~ {w}."),
+        "####### " + f(17, "{w} {w} {w} {w} {w} {w}"),
+        "#" + f(18, "{w} {w} {w} {w} {w}"),
+        lorem.fill("ru", "md.19", "{W} {w}: **{w} {w}**, *{w}* {w} `{w}`. ") + RU[1],
     ]
     path.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
 
@@ -459,7 +489,7 @@ def write_hostile(out):
     # Cut short: in the middle of the archive directory, of a tag, of a UTF-8 sequence.
     files["truncated.epub"] = epub[: len(epub) // 2]
     files["truncated-directory.epub"] = epub[:-30]
-    files["truncated.fb2"] = fb2[: fb2.index("достопримечательность".encode()) + 7]
+    files["truncated.fb2"] = fb2[: fb2.index(RU_LONG[0].encode()) + 7]
     files["truncated.fb2.zip"] = (books / "reference.fb2.zip").read_bytes()[:-40]
     files["empty.epub"] = b""
     files["empty.fb2"] = b""

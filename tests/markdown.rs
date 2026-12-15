@@ -131,7 +131,7 @@ fn page_of(pages: &[Page], text: &str) -> u32 {
 fn headers_are_chapter_starts_whatever_the_batch_size() {
     let path = testdata("books/reference.md");
     let (pages, sections) = paginate_with_sections(&path, 0);
-    let expected: Vec<Section> = ["Chapter One", "Глава вторая", "Chapter Three"]
+    let expected: Vec<Section> = ["Lorem Ipsum", "Лорем ипсум долор", "Dolor Sit Amet"]
         .into_iter()
         .map(|title| Section { page: page_of(&pages, title), title: title.to_string() })
         .collect();
@@ -195,9 +195,9 @@ fn long_lines_and_paragraphs_keep_every_word() {
 
 #[test]
 fn windows_1251_and_empty_files() {
-    // "Привет, мир" in Windows-1251 with a header.
-    let path = write_book("cp1251", b"# \xCF\xF0\xE8\xE2\xE5\xF2\n\n\xEC\xE8\xF0\n");
-    assert_eq!(words(&paginate(&path, 5)), ["Привет", "мир"]);
+    // "Лорем ипсум" in Windows-1251 with a header.
+    let path = write_book("cp1251", b"# \xCB\xEE\xF0\xE5\xEC\n\n\xE8\xEF\xF1\xF3\xEC\n");
+    assert_eq!(words(&paginate(&path, 5)), ["Лорем", "ипсум"]);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 
     let path = write_book("empty", b"");

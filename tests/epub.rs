@@ -110,11 +110,11 @@ fn epub_pages_match_cpp() {
     let (pages, parser) = paginate(&testdata("books/reference.epub"), 5);
     assert_same(&dump(&pages), &golden("reference.epub"));
     let package = parser.package().unwrap();
-    assert_eq!((package.title.as_str(), package.author.as_str()), ("PapyriX Reference Book", "Papyrix Tests"));
+    assert_eq!((package.title.as_str(), package.author.as_str()), ("Lorem Reference Book", "Lorem Ipsum"));
     assert_eq!(package.spine.len(), 3);
     // The C++ dump has 9, 11 and 19 pages per spine document.
     let sections: Vec<(u32, &str)> = parser.sections().iter().map(|s| (s.page, s.title.as_str())).collect();
-    assert_eq!(sections, [(0, "Chapter One"), (9, "Глава вторая"), (20, "Chapter Three")]);
+    assert_eq!(sections, [(0, "Lorem Ipsum"), (10, "Лорем ипсум долор"), (19, "Dolor Sit Amet")]);
     assert_eq!(parser.progress().0, parser.progress().1, "the whole book was read");
 }
 

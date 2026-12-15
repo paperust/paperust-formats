@@ -277,15 +277,15 @@ fn metadata_names_the_book_for_the_home_screen() {
     std::fs::write(
         &fb2,
         "<?xml version=\"1.0\"?><FictionBook><description><title-info>\
-         <author><first-name>Лев</first-name><middle-name>Н.</middle-name><last-name>Толстой</last-name></author>\
+         <author><first-name>Долор</first-name><middle-name>С.</middle-name><last-name>Аметов</last-name></author>\
          <author><last-name>Tom &amp; Co</last-name></author><author><nickname>x</nickname></author>\
-         <book-title>\n  Война\nи мир </book-title></title-info>\
+         <book-title>\n  Лорем\nипсум </book-title></title-info>\
          <document-info><author><first-name>Not</first-name></author></document-info></description><body/></FictionBook>",
     )
     .unwrap();
     assert_eq!(
         book_metadata(&BookSource::file(&fb2)),
-        BookMetadata { title: "Война и мир".into(), author: "Лев Толстой, Tom & Co".into() }
+        BookMetadata { title: "Лорем ипсум".into(), author: "Долор Аметов, Tom & Co".into() }
     );
     // Without a title the file names the book; other formats are named by the file.
     std::fs::write(&fb2, "<FictionBook><description><title-info/></description></FictionBook>").unwrap();

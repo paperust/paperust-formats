@@ -136,7 +136,7 @@ fn html_pages_match_cpp() {
     let (pages, parser) = paginate(&testdata("books/reference.html"), 5);
     assert_same(&dump(&pages), &golden("reference.html.txt"));
     let titles: Vec<&str> = parser.sections().iter().map(|section| section.title.as_str()).collect();
-    assert_eq!(titles, ["Chapter One", "Глава вторая", "Chapter Three"]);
+    assert_eq!(titles, ["Lorem Ipsum", "Лорем ипсум долор", "Dolor Sit Amet"]);
     let pages_of: Vec<u32> = parser.sections().iter().map(|section| section.page).collect();
     assert_eq!(pages_of[0], 0);
     assert!(pages_of.windows(2).all(|pair| pair[0] < pair[1]), "{pages_of:?}");

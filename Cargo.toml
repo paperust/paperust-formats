@@ -1,9 +1,13 @@
 [package]
 name = "paperust-formats"
-description = "Book formats: parsers that turn files into pages"
+description = "Streaming EPUB, FB2, HTML, Markdown and TXT parsers that turn books into pages in bounded memory"
+keywords = ["epub", "fb2", "ebook", "e-reader", "parser"]
+categories = ["parser-implementations", "text-processing"]
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
 rust-version.workspace = true
 
 [dependencies]

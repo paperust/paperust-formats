@@ -1,0 +1,92 @@
+[package]
+name = "paperust-book-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+paperust-fonts = { path = "../crates/paperust-fonts" }
+paperust-formats = { path = "../crates/paperust-formats" }
+paperust-layout = { path = "../crates/paperust-layout" }
+
+# Its own workspace: the fuzz build needs instrumentation flags the crates must not get.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "zip"
+path = "fuzz_targets/zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fb2"
+path = "fuzz_targets/fb2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown"
+path = "fuzz_targets/markdown.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "txt"
+path = "fuzz_targets/txt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_normalizer"
+path = "fuzz_targets/html_normalizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "html_chapter"
+path = "fuzz_targets/html_chapter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "opf"
+path = "fuzz_targets/opf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "toc"
+path = "fuzz_targets/toc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css"
+path = "fuzz_targets/css.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "epub"
+path = "fuzz_targets/epub.rs"
+test = false
+doc = false
+bench = false

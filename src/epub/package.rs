@@ -342,10 +342,10 @@ mod tests {
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:title>
-      Война и&#160;мир
+      Лорем и&#160;ипсум
     </dc:title>
     <dc:title>Second title</dc:title>
-    <dc:creator>Лев &amp; Толстой</dc:creator>
+    <dc:creator>Долор &amp; Сит</dc:creator>
     <dc:language> ru </dc:language>
     <meta name="cover" content="img1"/>
   </metadata>
@@ -364,8 +364,8 @@ mod tests {
     #[test]
     fn the_package_file_is_read() {
         let package = parse_package(OPF.as_bytes(), "OEBPS/");
-        assert_eq!(package.title, "Война и\u{A0}мир");
-        assert_eq!(package.author, "Лев & Толстой");
+        assert_eq!(package.title, "Лорем и\u{A0}ипсум");
+        assert_eq!(package.author, "Долор & Сит");
         assert_eq!(package.language, "ru");
         // The spine before the manifest still resolves; an unknown id is skipped.
         assert_eq!(package.spine, ["OEBPS/text/part%201.xhtml", "OEBPS/text/part2.xhtml"]);

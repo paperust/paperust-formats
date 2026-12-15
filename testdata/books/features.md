@@ -1,49 +1,49 @@
-# Markdown Features
+# Lorem Markdown
 
-Plain paragraph with **bold words**, *italic words*, __more bold__, _more italic_ and `inline code`. Hyphenation divides extraordinarily long words, such as internationalization or counterrevolutionary, so that justification does not stretch the spaces uncomfortably. Hyphenation divides extraordinarily long words, such as internationalization or counterrevolutionary, so that justification does not stretch the spaces uncomfortably.
+Commodo unde proident **modi quis**, *ex eius*, __totam laborum__, _duis perspiciatis_ quae `officia voluptatem`. Reprehenderit magna voluptate exercitationem, aliquip ea voluptatibus eaque praesentium, nemo culpa velit consequat exercitationem incidunt. Reprehenderit magna voluptate exercitationem, aliquip ea voluptatibus eaque praesentium, nemo culpa velit consequat exercitationem incidunt.
 
-## Lists
+## Quia
 
-- first item with a long text that wraps over more than one line of the reading panel, to check alignment
+- proident incididunt culpa eiusmod pariatur natus proident ea vitae sit sed aute enim nulla minim architecto voluptate, lorem rem consectetur
 
-- second *item*
+- voluptas *ad*
 
-* third item
+* accusantium porro
 
-+ fourth item
++ consequat odit
 
-1. ordered one
+1. sequi aliquip
 
-2. ordered two
+2. error incididunt
 
-12. ordered twelve
+12. occaecat minim
 
-300. ordered three hundred
+300. exercitation occaecat nostrud
 
-### Quotes and rules
+### Neque architecto ratione
 
-> A quoted line that is long enough to wrap around the edge of the reading panel at least once.
+> Fugit laboris minim pariatur eaque consequat adipiscing pariatur incididunt quia rem natus minim quis error voluptatem magna fugiat.
 
-> Second quoted line.
+> Sit incididunt lorem.
 
 ---
 
 ***
 
-Text after the rules with a [link text](https://example.org/page) and an image ![alt text](cover.png) inside.
+Beatae tempor illo porro reprehenderit [enim rem](https://example.org/page) mollit officia incidunt ![minim omnis](cover.png) consequat.
 
-#### Code
+#### Aspernatur
 
 ```rust
 
-fn main() { println!("hello"); }
+fn main() { println!("lorem"); }
 
 ```
 
-Escapes: \*not italic\* \_not italic\_ \# not a header, snake_case_name and 2*3*4, ~~struck~~ text.
+Qui: \*ipsa ratione\* \_eaque neque\_ \# eaque officia laudantium, do_sint_sunt laboris 2*3*4, ~~anim~~ beatae.
 
-####### seven hashes are not a header
+####### magna reprehenderit explicabo aliqua occaecat ut
 
-#no space is not a header
+#commodo illo tempora nostrud ab
 
-Смешанный абзац: **жирный текст**, *курсив* и `код`. Переносы разделяют чрезвычайно длинные слова, например достопримечательность или человеконенавистничество, чтобы выключка не растягивала пробелы.
+Эа эст: **инцидидунт эт**, *ид* аликвип `моллит`. Вениам лаборис нецесситатибус до, аним консеквунтур магна перспициатисжё, эссе долоре фугиат вольуптате ид.

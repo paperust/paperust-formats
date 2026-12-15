@@ -106,19 +106,33 @@ fn fb2_pages_match_cpp() {
     let (pages, parser) = paginate(&testdata("books/reference.fb2"), 5);
     assert_same(&dump(&pages), &golden());
     assert_eq!(parser.language(), Some("en"));
-    // Every section starts on its own page; the C++ dump has 9, 11 and 19 pages per section.
+    // Every section starts on its own page; the C++ dump has 10, 9 and 18 pages per section.
     let sections: Vec<(u32, &str)> = parser.sections().iter().map(|s| (s.page, s.title.as_str())).collect();
-    assert_eq!(sections, [(0, "Chapter One"), (9, "Глава вторая"), (20, "Chapter Three")]);
+    assert_eq!(sections, [(0, "Lorem Ipsum"), (10, "Лорем ипсум долор"), (19, "Dolor Sit Amet")]);
 }
 
-/// Thai text has no spaces between words, Arabic text runs right to left. The C++ tool measures
-/// unshaped advances, as `WidthMode::AdvanceSum` does.
+/// Thai text has no spaces between words, Arabic and Hebrew text runs right to left; Chinese,
+/// Japanese, Korean, Devanagari, pseudo-localised Latin and emoji have no glyphs or only some in
+/// the built-in fonts. The C++ tool measures unshaped advances, as `WidthMode::AdvanceSum` does.
 #[test]
-fn thai_and_arabic_pages_match_cpp() {
+fn many_scripts_pages_match_cpp() {
     let (pages, parser) = paginate(&testdata("books/scripts.fb2"), 5);
     assert_same(&dump(&pages), &golden_of("scripts.fb2"));
     let sections: Vec<&str> = parser.sections().iter().map(|s| s.title.as_str()).collect();
-    assert_eq!(sections, ["ภาษาไทย", "العربية"]);
+    assert_eq!(
+        sections,
+        [
+            "ซิทลอเร็ม",
+            "سيت أليكوا",
+            "埃利特拉博雷",
+            "しっと根施句帝",
+            "에이우스모드 아멧",
+            "אמט סיט",
+            "ईयुस्मॉड टेम्पोर",
+            "[Ðîçţå Éŕŕöŕ]",
+            "Architecto Adipisci📚"
+        ]
+    );
 }
 
 #[test]
@@ -364,7 +378,7 @@ fn pictures_are_placed_and_text_before_them_matches_cpp() {
     // The inline picture splits its paragraph; the words after it go on.
     assert!(text.contains("Before the palette \n") && text.contains("after the palette. \n"), "{text}");
     let sections: Vec<&str> = parser.sections().iter().map(|section| section.title.as_str()).collect();
-    assert_eq!(sections, ["Картинки", "More"]);
+    assert_eq!(sections, ["Кульпа Консекват", "More"]);
 
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
