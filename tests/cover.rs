@@ -12,7 +12,7 @@ use paperust_image::{BmpReader, ConvertConfig, convert_image, is_packed_cover};
 const SCREEN: CoverRequest = CoverRequest { max_width: 480, max_height: 800 };
 
 fn testdata(path: &str) -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata")).join(path)
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
 fn image(name: &str) -> Vec<u8> {
@@ -293,7 +293,7 @@ fn metadata_names_the_book_for_the_home_screen() {
     let txt = dir.join("notes.txt");
     std::fs::write(&txt, "Text").unwrap();
     assert_eq!(book_metadata(&BookSource::file(&txt)), BookMetadata { title: "notes".into(), author: String::new() });
-    let epub = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/books/reference.epub");
+    let epub = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/books/reference.epub");
     let epub_meta = book_metadata(&BookSource::file(&epub));
     assert!(!epub_meta.title.is_empty() && epub_meta.title != "reference", "{epub_meta:?}");
     std::fs::remove_dir_all(&dir).unwrap();

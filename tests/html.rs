@@ -13,7 +13,7 @@ use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata")).join(path)
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
 fn reader_family() -> &'static FontFamily<'static> {

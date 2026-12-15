@@ -18,7 +18,7 @@ const TIME_LIMIT: Duration = Duration::from_secs(60);
 const MAX_PAGES: usize = 50_000;
 
 fn hostile_dir() -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/books/hostile"))
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/books/hostile"))
 }
 
 fn reader_family() -> &'static FontFamily<'static> {

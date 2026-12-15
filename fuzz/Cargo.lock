@@ -91,16 +91,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "paperust-book-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "paperust-fonts",
- "paperust-formats",
- "paperust-layout",
-]
-
-[[package]]
 name = "paperust-fonts"
 version = "0.0.0"
 dependencies = [
@@ -118,6 +108,16 @@ dependencies = [
  "paperust-layout",
  "paperust-text",
  "quick-xml",
+]
+
+[[package]]
+name = "paperust-formats-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "paperust-fonts",
+ "paperust-formats",
+ "paperust-layout",
 ]
 
 [[package]]
@@ -166,9 +166,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[patch.unused]]
+name = "paperust-net"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-app"
+version = "0.0.0"
+
+[[patch.unused]]
 name = "paperust-epd"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-net"
+name = "paperust-platform"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-gfx"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-ui"
 version = "0.0.0"

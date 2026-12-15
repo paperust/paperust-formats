@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates crates/paperust-formats/src/html/entity_table.rs from the entity table of the C++
+"""Generates src/html/entity_table.rs from the entity table of the C++
 firmware (lib/Epub/src/Epub/htmlEntities.cpp).
 
 Usage: gen_html_entities.py PATH_TO_htmlEntities.cpp > entity_table.rs

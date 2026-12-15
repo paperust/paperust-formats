@@ -9,37 +9,23 @@ code lay out identical input. Output is byte-stable: fixed timestamps, no random
 """
 import hashlib
 import io
+import os
 import struct
 import sys
 import warnings
 import zipfile
 from pathlib import Path
 
+# The lorem ipsum generator and the sentences of the books live in paperust-hyphen, whose word list
+# is made from the same sentences: its checkout next to this one, or PAPERUST_HYPHEN_DIR.
+HYPHEN = Path(os.environ.get("PAPERUST_HYPHEN_DIR", Path(__file__).resolve().parents[2] / "paperust-hyphen"))
+if not (HYPHEN / "tools" / "lorem.py").is_file():
+    sys.exit(f"paperust-hyphen not found at {HYPHEN} (set PAPERUST_HYPHEN_DIR)")
+sys.path.insert(0, str(HYPHEN / "tools"))
 sys.dont_write_bytecode = True  # no __pycache__ next to the generators
 import lorem  # noqa: E402
+from prose import EN, RU, RU_LONG  # noqa: E402
 
-# Lorem ipsum in the place of prose (tools/lorem.py): the sentences keep what the layout tests
-# need, long words for hyphenation, numbers, links and punctuation that must stay with their words.
-EN = [
-    lorem.sentence("la", "en.1", 15),
-    lorem.fill("la", "en.2", "{W} {w} {w} {L}, {w} {w} {L} {w} {L}, {w} {w} {w} {w} {L} {w}."),
-    "Lorem ipsum.",
-    lorem.fill(
-        "la",
-        "en.4",
-        "{W} {w} 3.14159 {w} 2026-12-11, {w} {w} https://example.org/a/very/long/path, {w} "
-        "{w} — {w}, “{w}”, {w}… — {w} {w} {w} {w}.",
-    ),
-]
-# The long Cyrillic word that hostile/truncated.fb2 is cut in.
-RU_LONG = lorem.long_words("ru", 2, "ru.2")
-RU = [
-    lorem.sentence("ru", "ru.1", 13),
-    lorem.fill("ru", "ru.2", "{W} {w} {L} {w}, {w} ") + f"{RU_LONG[0]} {lorem.words('ru', 1, 'ru.2.or')[0]} {RU_LONG[1]}, "
-    + lorem.fill("ru", "ru.2.end", "{w} {w} {w} {w} {w}."),
-    "Лорем ипсум.",
-    lorem.fill("ru", "ru.4", "«{W}», {w} — {w} {w}… {w} {w} {w} {w}; {w} {w} {w} {w} 3,14159 {w} {w} {w} 11.12.2026."),
-]
 CHAPTERS = [
     ("Lorem Ipsum", EN, "en"),
     ("Лорем ипсум долор", RU, "ru"),

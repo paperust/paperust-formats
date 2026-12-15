@@ -1,5 +1,5 @@
 [package]
-name = "paperust-book-fuzz"
+name = "paperust-formats-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -10,9 +10,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-paperust-fonts = { path = "../crates/paperust-fonts" }
-paperust-formats = { path = "../crates/paperust-formats" }
-paperust-layout = { path = "../crates/paperust-layout" }
+paperust-formats = { path = ".." }
+# A tag or rev is pinned when the repositories are published (see ../Cargo.toml).
+paperust-fonts = { git = "https://github.com/paperust/paperust-fonts" }
+paperust-layout = { git = "https://github.com/paperust/paperust-layout" }
 
 # Its own workspace: the fuzz build needs instrumentation flags the crates must not get.
 [workspace]
