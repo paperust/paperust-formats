@@ -32,11 +32,11 @@ pub fn reader_family() -> &'static FontFamily<'static> {
 pub const READER_SMALL: i32 = -1_039_698_260;
 
 /// Compares a page dump with its snapshot `testdata/golden/pages/<name>`. With the environment
-/// variable `PAPERUST_BLESS` set to anything but an empty string (`just bless`), writes the dump
-/// over the snapshot instead.
+/// variable `PAPERUST_BLESS` set to `1` (`just bless`), writes the dump over the snapshot
+/// instead.
 pub fn assert_snapshot(name: &str, actual: &str) {
     let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/golden/pages")).join(name);
-    if std::env::var_os("PAPERUST_BLESS").is_some_and(|bless| !bless.is_empty()) {
+    if std::env::var_os("PAPERUST_BLESS").is_some_and(|bless| bless == "1") {
         std::fs::write(&path, actual).unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
         return;
     }
@@ -50,6 +50,7 @@ pub fn assert_snapshot(name: &str, actual: &str) {
         );
     }
     assert_eq!(actual.lines().count(), expected.lines().count(), "{name}: number of lines");
+    assert!(actual == expected, "{name}: line endings differ (`just bless` rewrites the snapshot)");
 }
 
 /// CRC-32 of the zip format.
