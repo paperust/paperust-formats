@@ -92,7 +92,7 @@ use std::path::Path;
 use paperust_builtin_fonts as builtin; // the fonts of the Paperust firmware, or any FontFamily
 use paperust_formats::BookSource;
 use paperust_formats::cover::{CoverOutcome, CoverRequest, book_cover};
-use paperust_layout::{BlockStyle, FontMeasure, PageStore, RenderConfig, WidthMode};
+use paperust_layout::{BlockStyle, FontMeasure, RenderConfig, WidthMode};
 
 let config = RenderConfig {
     font_id: builtin::READER_SMALL,
@@ -109,22 +109,19 @@ let config = RenderConfig {
 let family = &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).unwrap().1;
 let measure = FontMeasure::new(family, WidthMode::BoundingBox);
 
-// The working folder of the book: converted pictures, unpacked entries, the page store.
+// The working folder of the book: converted pictures and unpacked entries.
 let work_dir = Path::new("cache/sample");
 let source = BookSource::zip_entry("books/sample.fb2.zip", "sample.fb2");
 let mut parser = paperust_formats::open(&source, config.clone(), work_dir)?;
-// The key ties the stored pages to this layout and this parser version.
+// A cache of the pages keys on this layout and this parser version.
 let key = config.cache_key() ^ u64::from(paperust_formats::PARSER_VERSION);
-let mut store = PageStore::create(&work_dir.join("pages.bin"), key)?;
+let mut pages = Vec::new();
 while parser.has_more_content() {
-    let mut pages = Vec::new();
     if !parser.parse_pages(&measure, &mut |page| pages.push(page), 5, &mut || false) {
         break; // the book cannot be read
     }
-    for page in &pages {
-        store.append(page)?;
-    }
 }
+println!("{} pages, layout key {key:016x}", pages.len());
 for section in parser.sections() {
     println!("{:>4}  {}", section.page + 1, section.title);
 }
