@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use paperust_formats::{BookSource, FileKind, ZipArchive, single_book};
-use paperust_layout::{BlockStyle, FontMeasure, RenderConfig, WidthMode};
+use paperust_layout::{BlockStyle, FontMeasure, RenderConfig};
 
 /// Time for one book in a debug build; the slowest takes a few seconds.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -30,7 +30,6 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
-        plain_text_hyphenation: true,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -50,7 +49,7 @@ enum Outcome {
 
 fn paginate(source: &BookSource, work: &Path) -> Outcome {
     let Ok(mut parser) = paperust_formats::open(source, config(), work) else { return Outcome::Refused };
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut pages = 0;
     while parser.has_more_content() {
         if !parser.parse_pages(&measure, &mut |_| pages += 1, 5, &mut || false) {

@@ -1,5 +1,4 @@
-FB2: "Кульпа Консекват" by  (2 sections, 2 TOC entries)
-    --- Page 0 ---
+--- page ---
 Кульпа Консекват 
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
@@ -20,7 +19,7 @@ eiusmod. (1.4)
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
-    --- Page 1 ---
+--- page ---
 consequat numquam dolore. (2.1) 
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
@@ -42,7 +41,7 @@ consequat numquam dolore. (3.1)
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
 bus eaque praesentium, nemo culpa 
-    --- Page 2 ---
+--- page ---
 velit consequat exercitationem 
 incidunt. (3.2) 
 Lorem ipsum. (3.3) 
@@ -64,7 +63,7 @@ incidunt. (4.2)
 Lorem ipsum. (4.3) 
 Aperiam veritatis 3.14159 dolore 
 2026-12-11, sunt sequi 
-    --- Page 3 ---
+--- page ---
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
 eiusmod… — unde pariatur fugiat 
@@ -86,7 +85,7 @@ ath, minim culpa — velit, “proident”,
 eiusmod… — unde pariatur fugiat 
 eiusmod. (5.4) 
 Qui consectetur aspernatur 
-    --- Page 4 ---
+--- page ---
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
 consequat numquam dolore. (6.1) 
@@ -108,7 +107,7 @@ consectetur officia ad accusantium
 consequat numquam dolore. (7.1) 
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
-    --- Page 5 ---
+--- page ---
 bus eaque praesentium, nemo culpa 
 velit consequat exercitationem 
 incidunt. (7.2) 
@@ -128,7 +127,7 @@ exercitationem, aliquip ea voluptati-
 bus eaque praesentium, nemo culpa 
 velit consequat exercitationem 
 incidunt. (8.2) 
-    --- Page 0 ---
+--- page ---
 More 
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
@@ -149,7 +148,7 @@ eiusmod. (1.4)
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
-    --- Page 1 ---
+--- page ---
 consequat numquam dolore. (2.1) 
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
@@ -171,7 +170,7 @@ Reprehenderit magna voluptate
 exercitationem, aliquip ea voluptati- 
 bus eaque praesentium, nemo culpa 
 velit consequat exercitationem 
-    --- Page 2 ---
+--- page ---
 incidunt. (3.2) 
 Lorem ipsum. (3.3) 
 Aperiam veritatis 3.14159 dolore 
@@ -180,4 +179,3 @@ https://example.org/a/very/long/p-
 ath, minim culpa — velit, “proident”, 
 eiusmod… — unde pariatur fugiat 
 eiusmod. (3.4) 
-FB2: 9 pages across 2 sections

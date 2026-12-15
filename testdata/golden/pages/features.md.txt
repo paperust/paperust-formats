@@ -1,29 +1,26 @@
-Markdown: "Lorem Markdown"
-Markdown: 3 pages
-    --- Page 0 ---
+--- page ---
 Lorem Markdown 
-Commodo unde proident modi quis 
-, ex eius , totam laborum , duis 
-perspiciatis quae officia voluptatem 
-. Reprehenderit magna voluptate 
-exercitationem, aliquip ea 
-voluptatibus eaque praesentium, 
-nemo culpa velit consequat 
-exercitationem incidunt. 
+Commodo unde proident modi quis , 
+ex eius , totam laborum , duis per- 
+spiciatis quae officia voluptatem . 
 Reprehenderit magna voluptate 
-exercitationem, aliquip ea 
+exercitationem, aliquip ea voluptati- 
+bus eaque praesentium, nemo culpa 
+velit consequat exercitationem 
+incidunt. Reprehenderit magna 
+voluptate exercitationem, aliquip ea 
 voluptatibus eaque praesentium, 
-nemo culpa velit consequat 
-exercitationem incidunt. 
+nemo culpa velit consequat exerci- 
+tationem incidunt. 
 Quia 
 • proident incididunt culpa eiusmod 
 pariatur natus proident ea vitae sit 
-sed aute enim nulla minim 
-architecto voluptate, lorem rem 
-consectetur 
+sed aute enim nulla minim archi- 
+tecto voluptate, lorem rem consecte- 
+tur 
 • voluptas ad 
-    --- Page 1 ---
 • accusantium porro 
+--- page ---
 • consequat odit 
 1. sequi aliquip 
 2. error incididunt 
@@ -31,20 +28,19 @@ consectetur
 30. exercitation occaecat nostrud 
 Neque architecto ratione 
 Fugit laboris minim pariatur eaque 
-consequat adipiscing pariatur 
-incididunt quia rem natus minim 
-quis error voluptatem magna fugiat. 
+consequat adipiscing pariatur inci- 
+didunt quia rem natus minim quis 
+error voluptatem magna fugiat. 
 Sit incididunt lorem. 
 ??????????? 
 ??????????? 
-Beatae tempor illo porro 
-reprehenderit enim rem mollit 
-officia incidunt [Image] minim 
-omnis consequat. 
+Beatae tempor illo porro reprehen- 
+derit enim rem mollit officia incidunt 
+[Image] minim omnis consequat. 
 Aspernatur 
-    --- Page 2 ---
 [Code: ...] 
 fn main() { println!("lorem"); } 
+--- page ---
 [Code: ...] 
 Qui: *ipsa ratione* _eaque neque_ # 
 eaque officia laudantium, do sint 
@@ -54,7 +50,7 @@ explicabo aliqua occaecat ut
 #commodo illo tempora nostrud ab 
 Эа эст: инцидидунт эт , ид 
 аликвип моллит . Вениам 
-лаборис нецесситатибус до, 
-аним консеквунтур магна 
+лаборис нецесситатибус до, аним 
+консеквунтур магна 
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. 

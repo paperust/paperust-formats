@@ -1,22 +1,21 @@
-//! Compares HTML pagination with the C++ firmware (`testdata/golden/pages/reference.html.txt`)
-//! and checks the element handling ported from `ChapterHtmlSlimParser.cpp`.
+//! Compares HTML pagination with its snapshot (`testdata/golden/pages/reference.html.txt`) and
+//! checks the element handling ported from `ChapterHtmlSlimParser.cpp`.
 
 mod common;
 
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use paperust_fonts::Style;
 use paperust_formats::html::HtmlChapterParser;
 use paperust_hyphen::Hyphenator;
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, TextMeasure, WidthMode};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, TextMeasure};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
-/// The configuration of the C++ `reader-test` tool.
+/// The configuration of the snapshots: the X4 portrait viewport with a status bar.
 fn config() -> RenderConfig {
     RenderConfig {
         font_id: common::READER_SMALL,
@@ -25,7 +24,6 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
-        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -37,7 +35,7 @@ fn parser(path: &Path) -> HtmlChapterParser {
 }
 
 fn paginate_with(mut parser: HtmlChapterParser, first_batch: u32) -> (Vec<Page>, HtmlChapterParser) {
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut pages = Vec::new();
     let mut batch = first_batch;
     while parser.has_more_content() {
@@ -75,27 +73,6 @@ fn dump(pages: &[Page]) -> String {
     out
 }
 
-fn golden(name: &str) -> String {
-    let text = std::fs::read_to_string(testdata(&format!("golden/pages/{name}"))).expect("golden dump exists");
-    let mut out = String::new();
-    for line in text.lines().filter(|line| !line.starts_with("HTML:")) {
-        if line.starts_with("    --- Page ") {
-            out.push_str("--- page ---\n");
-        } else {
-            writeln!(out, "{line}").unwrap();
-        }
-    }
-    out
-}
-
-fn assert_same(actual: &str, expected: &str) {
-    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
-    if let Some((line, (ours, theirs))) = mismatch {
-        panic!("line {} differs\n  rust: {ours:?}\n  c++:  {theirs:?}", line + 1);
-    }
-    assert_eq!(actual.lines().count(), expected.lines().count(), "number of lines");
-}
-
 /// Lays out an HTML text and returns its lines as words joined by spaces, with the style of
 /// each word marked: `*bold*`, `_italic_`.
 fn lines_of(html: &str) -> Vec<String> {
@@ -128,9 +105,9 @@ fn lines_of(html: &str) -> Vec<String> {
 }
 
 #[test]
-fn html_pages_match_cpp() {
+fn html_pages_match_the_snapshot() {
     let (pages, parser) = paginate(&testdata("books/reference.html"), 5);
-    assert_same(&dump(&pages), &golden("reference.html.txt"));
+    common::assert_snapshot("reference.html.txt", &dump(&pages));
     let titles: Vec<&str> = parser.sections().iter().map(|section| section.title.as_str()).collect();
     assert_eq!(titles, ["Lorem Ipsum", "Лорем ипсум долор", "Dolor Sit Amet"]);
     let pages_of: Vec<u32> = parser.sections().iter().map(|section| section.page).collect();
@@ -250,7 +227,7 @@ fn html_books_open_from_files_and_archives() {
     let zip = common::zip_stored(&[("book.html", &html)]);
     std::fs::write(dir.join("book.html.zip"), zip).unwrap();
 
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut results = Vec::new();
     for source in
         [BookSource::file(dir.join("book.htm")), BookSource::zip_entry(dir.join("book.html.zip"), "book.html")]
@@ -264,7 +241,7 @@ fn html_books_open_from_files_and_archives() {
         results.push(pages);
     }
     assert!(results[0] == results[1], "the archive must not change the pages");
-    assert_same(&dump(&results[0]), &golden("reference.html.txt"));
+    common::assert_snapshot("reference.html.txt", &dump(&results[0]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -330,7 +307,7 @@ fn style_attributes_indent_align_and_hide() {
         lines.iter().map(|(x, style, text)| (*x, *style, text.as_str())).collect();
     // A horizontal inset is at most two line heights.
     let cap = summary[2].0;
-    let line_height = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum).line_height();
+    let line_height = FontMeasure::new(common::reader_family()).line_height();
     assert_eq!(i32::from(cap), 2 * line_height);
     assert_eq!(
         summary,

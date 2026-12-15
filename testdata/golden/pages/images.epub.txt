@@ -1,6 +1,4 @@
-EPUB: "Hostile" by , 2 spine items
-  Spine 0: 10 pages
-    --- Page 0 ---
+--- page ---
 Pictures 
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
@@ -17,14 +15,14 @@ after the photo.
 Lorem ipsum. (1.3) 
 Aperiam veritatis 3.14159 dolore 
 2026-12-11, sunt sequi 
-    --- Page 1 ---
+--- page ---
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
 eiusmod… — unde pariatur fugiat 
 eiusmod. (1.4) 
-    --- Page 2 ---
+--- page ---
 [image 459x765 at 2,0]
-    --- Page 3 ---
+--- page ---
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
@@ -46,7 +44,7 @@ eiusmod. (2.4)
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
-    --- Page 4 ---
+--- page ---
 consequat numquam dolore. (3.1) 
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea 
@@ -68,7 +66,7 @@ Reprehenderit magna voluptate
 exercitationem, aliquip ea 
 voluptatibus eaque praesentium, 
 nemo culpa velit consequat 
-    --- Page 5 ---
+--- page ---
 exercitationem incidunt. (4.2) 
 Lorem ipsum. (4.3) 
 Aperiam veritatis 3.14159 dolore 
@@ -87,7 +85,7 @@ exercitationem, aliquip ea
 voluptatibus eaque praesentium, 
 nemo culpa velit consequat 
 exercitationem incidunt. (5.2) 
-    --- Page 6 ---
+--- page ---
 Lorem ipsum. (5.3) 
 Aperiam veritatis 3.14159 dolore 
 2026-12-11, sunt sequi 
@@ -109,7 +107,7 @@ Aperiam veritatis 3.14159 dolore
 2026-12-11, sunt sequi 
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
-    --- Page 7 ---
+--- page ---
 eiusmod… — unde pariatur fugiat 
 eiusmod. (6.4) 
 Qui consectetur aspernatur 
@@ -131,7 +129,7 @@ eiusmod. (7.4)
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
-    --- Page 8 ---
+--- page ---
 consequat numquam dolore. (8.1) 
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea 
@@ -150,14 +148,13 @@ Qui consectetur aspernatur
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
 consequat numquam dolore. (9.1) 
-    --- Page 9 ---
+--- page ---
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea 
 voluptatibus eaque praesentium, 
 nemo culpa velit consequat 
 exercitationem incidunt. (9.2) 
-  Spine 1: 5 pages
-    --- Page 0 ---
+--- page ---
 More pictures 
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
@@ -179,15 +176,15 @@ Qui consectetur aspernatur
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
 consequat numquam dolore. (2.1) 
-    --- Page 1 ---
+--- page ---
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea 
 voluptatibus eaque praesentium, 
 nemo culpa velit consequat 
 exercitationem incidunt. (2.2) 
-    --- Page 2 ---
+--- page ---
 [image 300x500 at 82,132]
-    --- Page 3 ---
+--- page ---
 Lorem ipsum. (2.3) 
 Aperiam veritatis 3.14159 dolore 
 2026-12-11, sunt sequi 
@@ -201,11 +198,10 @@ consectetur officia ad accusantium
 consequat numquam dolore. (3.1) 
 [image 200x150 at 132,398]
 [image 180x120 at 142,582]
-    --- Page 4 ---
+--- page ---
 [image 464x116 at 0,0]
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea 
 voluptatibus eaque praesentium, 
 nemo culpa velit consequat 
 exercitationem incidunt. (3.2) 
-Total: 15 pages

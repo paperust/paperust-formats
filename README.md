@@ -92,7 +92,7 @@ use std::path::Path;
 use paperust_builtin_fonts as builtin; // the fonts of the Paperust firmware, or any FontFamily
 use paperust_formats::BookSource;
 use paperust_formats::cover::{CoverOutcome, CoverRequest, book_cover};
-use paperust_layout::{BlockStyle, FontMeasure, RenderConfig, WidthMode};
+use paperust_layout::{BlockStyle, FontMeasure, RenderConfig};
 
 let config = RenderConfig {
     font_id: builtin::READER_SMALL,
@@ -101,13 +101,12 @@ let config = RenderConfig {
     spacing_level: 1,
     paragraph_alignment: BlockStyle::Justified,
     hyphenation: true,
-    plain_text_hyphenation: true,
     show_images: true,
     viewport_width: 464,
     viewport_height: 765,
 };
 let family = &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).unwrap().1;
-let measure = FontMeasure::new(family, WidthMode::BoundingBox);
+let measure = FontMeasure::new(family);
 
 // The working folder of the book: converted pictures and unpacked entries.
 let work_dir = Path::new("cache/sample");
@@ -139,6 +138,7 @@ All tools come from the Nix dev shell (`flake.nix`).
 ```sh
 nix develop -c just check      # cargo fmt --check, clippy -D warnings, tests
 nix develop -c just test       # tests only
+nix develop -c just bless      # rewrite the page snapshots in testdata/golden/pages
 nix develop -c just books      # regenerate testdata/books
 nix develop -c just fuzz 60    # fuzz every target for 60 s
 ```
@@ -153,7 +153,7 @@ other repositories. See [Development setup](https://github.com/paperust/paperust
 and [Library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories).
 
 The tests of this crate read only its own `testdata`; they read no `PAPERUST_*_DIR` variable.
-paperust-layout and paperust-app read the books and page goldens of this repository through
+paperust-layout and paperust-app read the books and page snapshots of this repository through
 `PAPERUST_FORMATS_DIR`.
 
 CI (`.github/workflows/check.yaml`) checks out every library repository and the `tools/siblings`
@@ -177,18 +177,19 @@ configuration and runs `nix develop -c just check`.
 - `testdata/fonts`: the small reader face of the Paperust firmware (Roboto, 2 bits per pixel)
   in regular, bold and italic, copied from
   [paperust-builtin-fonts](https://github.com/paperust/paperust/tree/main/crates/paperust-builtin-fonts).
-  The tests and the fuzz targets measure with it (`tests/common/mod.rs`); the page goldens
+  The tests and the fuzz targets measure with it (`tests/common/mod.rs`); the page snapshots
   depend on its metrics.
-- `testdata/golden/pages/*.txt`: page dumps of the C++ `reader-test` tool of PapyriX, built with
-  the real image converters. `tests/epub.rs`, `fb2.rs`, `html.rs` and
-  `markdown.rs` compare their pages line by line, and check that batch sizes do not change them;
-  `reference.txt.txt` is compared by `tests/pages.rs` of paperust-layout.
+- `testdata/golden/pages/*.txt`: page snapshots of the reference books, one line per text line
+  and a marker per page, laid out with the reader font, hyphenation on and words measured as the
+  renderer draws them. `tests/epub.rs`, `fb2.rs`, `html.rs` and `markdown.rs` compare their pages
+  line by line (`assert_snapshot` in `tests/common/mod.rs`), and check that batch sizes do not
+  change them; `reference.txt.txt` is compared by `tests/pages.rs` of paperust-layout.
 
-There are no goldens of the zipped books; the tests compare them with the plain ones. The page
-goldens are frozen: they were made once by a C++ oracle on the code of
-[PapyriX](https://github.com/bigbag/papyrix-reader) (its program is in the history of this
-repository) and are now the project's own snapshots, with no generator in the tree (architecture
-review, D2). A change that alters the output updates them on purpose.
+There are no snapshots of the zipped books; the tests compare them with the plain ones. The
+snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that
+alters the pages rewrites them on purpose with `just bless` (`PAPERUST_BLESS=1 cargo test`) here,
+and with `just bless` in paperust-layout for `reference.txt.txt`; review the diff before
+committing it.
 
 ## Fuzzing
 

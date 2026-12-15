@@ -1,5 +1,4 @@
-FB2: "Lorem Reference Book" by Lorem Ipsum (3 sections, 3 TOC entries)
-    --- Page 0 ---
+--- page ---
 Lorem Ipsum 
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
@@ -20,7 +19,7 @@ eiusmod. (1.4)
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
-    --- Page 1 ---
+--- page ---
 consequat numquam dolore. (2.1) 
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
@@ -42,7 +41,7 @@ Reprehenderit magna voluptate
 exercitationem, aliquip ea voluptati- 
 bus eaque praesentium, nemo culpa 
 velit consequat exercitationem 
-    --- Page 2 ---
+--- page ---
 incidunt. (3.2) 
 Lorem ipsum. (3.3) 
 Aperiam veritatis 3.14159 dolore 
@@ -64,7 +63,7 @@ Lorem ipsum. (4.3)
 Aperiam veritatis 3.14159 dolore 
 2026-12-11, sunt sequi 
 https://example.org/a/very/long/p- 
-    --- Page 3 ---
+--- page ---
 ath, minim culpa — velit, “proident”, 
 eiusmod… — unde pariatur fugiat 
 eiusmod. (4.4) 
@@ -86,7 +85,7 @@ eiusmod… — unde pariatur fugiat
 eiusmod. (5.4) 
 Qui consectetur aspernatur 
 deserunt porro eaque do architecto 
-    --- Page 4 ---
+--- page ---
 consectetur officia ad accusantium 
 consequat numquam dolore. (6.1) 
 Reprehenderit magna voluptate 
@@ -108,7 +107,7 @@ consequat numquam dolore. (7.1)
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
 bus eaque praesentium, nemo culpa 
-    --- Page 5 ---
+--- page ---
 velit consequat exercitationem 
 incidunt. (7.2) 
 Lorem ipsum. (7.3) 
@@ -130,7 +129,7 @@ incidunt. (8.2)
 Lorem ipsum. (8.3) 
 Aperiam veritatis 3.14159 dolore 
 2026-12-11, sunt sequi 
-    --- Page 6 ---
+--- page ---
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
 eiusmod… — unde pariatur fugiat 
@@ -152,7 +151,7 @@ ath, minim culpa — velit, “proident”,
 eiusmod… — unde pariatur fugiat 
 eiusmod. (9.4) 
 Qui consectetur aspernatur 
-    --- Page 7 ---
+--- page ---
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
 consequat numquam dolore. (10.1) 
@@ -174,7 +173,7 @@ consectetur officia ad accusantium
 consequat numquam dolore. (11.1) 
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
-    --- Page 8 ---
+--- page ---
 bus eaque praesentium, nemo culpa 
 velit consequat exercitationem 
 incidunt. (11.2) 
@@ -196,18 +195,18 @@ velit consequat exercitationem
 incidunt. (12.2) 
 Lorem ipsum. (12.3) 
 Aperiam veritatis 3.14159 dolore 
-    --- Page 9 ---
+--- page ---
 2026-12-11, sunt sequi 
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
 eiusmod… — unde pariatur fugiat 
 eiusmod. (12.4) 
-    --- Page 0 ---
+--- page ---
 Лорем ипсум долор 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (1.1) 
+вольуптате ёжиум аним ируре ин. 
+(1.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -220,10 +219,10 @@ eiusmod. (12.4)
 11.12.2026. (1.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (2.1) 
+вольуптате ёжиум аним ируре ин. 
+(2.1) 
 Вениам лаборис нецесситатибус 
-    --- Page 1 ---
+--- page ---
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (2.2) 
@@ -235,8 +234,8 @@ eiusmod. (12.4)
 11.12.2026. (2.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (3.1) 
+вольуптате ёжиум аним ируре ин. 
+(3.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -245,13 +244,13 @@ eiusmod. (12.4)
 «Эа», хьярум — велит ноструд… 
 эиусмод ид лаборум сунт; аликуа 
 моллит лаборум вольуптате 
-    --- Page 2 ---
+--- page ---
 3,14159 эа лаборум аликуа 
 11.12.2026. (3.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (4.1) 
+вольуптате ёжиум аним ируре ин. 
+(4.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -264,10 +263,10 @@ eiusmod. (12.4)
 11.12.2026. (4.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (5.1) 
+вольуптате ёжиум аним ируре ин. 
+(5.1) 
 Вениам лаборис нецесситатибус 
-    --- Page 3 ---
+--- page ---
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (5.2) 
@@ -279,8 +278,8 @@ eiusmod. (12.4)
 11.12.2026. (5.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (6.1) 
+вольуптате ёжиум аним ируре ин. 
+(6.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -289,13 +288,13 @@ eiusmod. (12.4)
 «Эа», хьярум — велит ноструд… 
 эиусмод ид лаборум сунт; аликуа 
 моллит лаборум вольуптате 
-    --- Page 4 ---
+--- page ---
 3,14159 эа лаборум аликуа 
 11.12.2026. (6.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (7.1) 
+вольуптате ёжиум аним ируре ин. 
+(7.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -308,10 +307,10 @@ eiusmod. (12.4)
 11.12.2026. (7.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (8.1) 
+вольуптате ёжиум аним ируре ин. 
+(8.1) 
 Вениам лаборис нецесситатибус 
-    --- Page 5 ---
+--- page ---
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (8.2) 
@@ -323,8 +322,8 @@ eiusmod. (12.4)
 11.12.2026. (8.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (9.1) 
+вольуптате ёжиум аним ируре ин. 
+(9.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -333,13 +332,13 @@ eiusmod. (12.4)
 «Эа», хьярум — велит ноструд… 
 эиусмод ид лаборум сунт; аликуа 
 моллит лаборум вольуптате 
-    --- Page 6 ---
+--- page ---
 3,14159 эа лаборум аликуа 
 11.12.2026. (9.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (10.1) 
+вольуптате ёжиум аним ируре ин. 
+(10.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -352,10 +351,10 @@ eiusmod. (12.4)
 11.12.2026. (10.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (11.1) 
+вольуптате ёжиум аним ируре ин. 
+(11.1) 
 Вениам лаборис нецесситатибус 
-    --- Page 7 ---
+--- page ---
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (11.2) 
@@ -367,8 +366,8 @@ eiusmod. (12.4)
 11.12.2026. (11.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (12.1) 
+вольуптате ёжиум аним ируре ин. 
+(12.1) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -377,10 +376,10 @@ eiusmod. (12.4)
 «Эа», хьярум — велит ноструд… 
 эиусмод ид лаборум сунт; аликуа 
 моллит лаборум вольуптате 
-    --- Page 8 ---
+--- page ---
 3,14159 эа лаборум аликуа 
 11.12.2026. (12.4) 
-    --- Page 0 ---
+--- page ---
 Dolor Sit Amet 
 Aperiam veritatis 3.14159 dolore 
 2026-12-11, sunt sequi 
@@ -400,9 +399,9 @@ consectetur officia ad accusantium
 consequat numquam dolore. (1.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-    --- Page 1 ---
-ин. (1.5) 
+вольуптате ёжиум аним ируре ин. 
+--- page ---
+(1.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -423,7 +422,7 @@ Lorem ipsum. (2.2)
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
 bus eaque praesentium, nemo culpa 
-    --- Page 2 ---
+--- page ---
 velit consequat exercitationem 
 incidunt. (2.3) 
 Qui consectetur aspernatur 
@@ -432,8 +431,8 @@ consectetur officia ad accusantium
 consequat numquam dolore. (2.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (2.5) 
+вольуптате ёжиум аним ируре ин. 
+(2.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -445,7 +444,7 @@ consequat numquam dolore. (2.4)
 3,14159 эа лаборум аликуа 
 11.12.2026. (2.8) 
 Aperiam veritatis 3.14159 dolore 
-    --- Page 3 ---
+--- page ---
 2026-12-11, sunt sequi 
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
@@ -463,11 +462,11 @@ consectetur officia ad accusantium
 consequat numquam dolore. (3.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (3.5) 
+вольуптате ёжиум аним ируре ин. 
+(3.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
-    --- Page 4 ---
+--- page ---
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (3.6) 
 Лорем ипсум. (3.7) 
@@ -489,14 +488,14 @@ bus eaque praesentium, nemo culpa
 velit consequat exercitationem 
 incidunt. (4.3) 
 Qui consectetur aspernatur 
-    --- Page 5 ---
+--- page ---
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
 consequat numquam dolore. (4.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (4.5) 
+вольуптате ёжиум аним ируре ин. 
+(4.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -511,7 +510,7 @@ Aperiam veritatis 3.14159 dolore
 2026-12-11, sunt sequi 
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
-    --- Page 6 ---
+--- page ---
 eiusmod… — unde pariatur fugiat 
 eiusmod. (5.1) 
 Lorem ipsum. (5.2) 
@@ -526,14 +525,14 @@ consectetur officia ad accusantium
 consequat numquam dolore. (5.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (5.5) 
+вольуптате ёжиум аним ируре ин. 
+(5.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (5.6) 
 Лорем ипсум. (5.7) 
-    --- Page 7 ---
+--- page ---
 «Эа», хьярум — велит ноструд… 
 эиусмод ид лаборум сунт; аликуа 
 моллит лаборум вольуптате 
@@ -555,11 +554,11 @@ Qui consectetur aspernatur
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
 consequat numquam dolore. (6.4) 
-    --- Page 8 ---
+--- page ---
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (6.5) 
+вольуптате ёжиум аним ируре ин. 
+(6.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -577,7 +576,7 @@ ath, minim culpa — velit, “proident”,
 eiusmod… — unde pariatur fugiat 
 eiusmod. (7.1) 
 Lorem ipsum. (7.2) 
-    --- Page 9 ---
+--- page ---
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
 bus eaque praesentium, nemo culpa 
@@ -589,8 +588,8 @@ consectetur officia ad accusantium
 consequat numquam dolore. (7.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (7.5) 
+вольуптате ёжиум аним ируре ин. 
+(7.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -599,7 +598,7 @@ consequat numquam dolore. (7.4)
 «Эа», хьярум — велит ноструд… 
 эиусмод ид лаборум сунт; аликуа 
 моллит лаборум вольуптате 
-    --- Page 10 ---
+--- page ---
 3,14159 эа лаборум аликуа 
 11.12.2026. (7.8) 
 Aperiam veritatis 3.14159 dolore 
@@ -620,9 +619,9 @@ consectetur officia ad accusantium
 consequat numquam dolore. (8.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-    --- Page 11 ---
-ин. (8.5) 
+вольуптате ёжиум аним ируре ин. 
+--- page ---
+(8.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -643,7 +642,7 @@ Lorem ipsum. (9.2)
 Reprehenderit magna voluptate 
 exercitationem, aliquip ea voluptati- 
 bus eaque praesentium, nemo culpa 
-    --- Page 12 ---
+--- page ---
 velit consequat exercitationem 
 incidunt. (9.3) 
 Qui consectetur aspernatur 
@@ -652,8 +651,8 @@ consectetur officia ad accusantium
 consequat numquam dolore. (9.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (9.5) 
+вольуптате ёжиум аним ируре ин. 
+(9.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -665,7 +664,7 @@ consequat numquam dolore. (9.4)
 3,14159 эа лаборум аликуа 
 11.12.2026. (9.8) 
 Aperiam veritatis 3.14159 dolore 
-    --- Page 13 ---
+--- page ---
 2026-12-11, sunt sequi 
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
@@ -683,11 +682,11 @@ consectetur officia ad accusantium
 consequat numquam dolore. (10.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (10.5) 
+вольуптате ёжиум аним ируре ин. 
+(10.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
-    --- Page 14 ---
+--- page ---
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (10.6) 
 Лорем ипсум. (10.7) 
@@ -709,14 +708,14 @@ bus eaque praesentium, nemo culpa
 velit consequat exercitationem 
 incidunt. (11.3) 
 Qui consectetur aspernatur 
-    --- Page 15 ---
+--- page ---
 deserunt porro eaque do architecto 
 consectetur officia ad accusantium 
 consequat numquam dolore. (11.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (11.5) 
+вольуптате ёжиум аним ируре ин. 
+(11.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
@@ -731,7 +730,7 @@ Aperiam veritatis 3.14159 dolore
 2026-12-11, sunt sequi 
 https://example.org/a/very/long/p- 
 ath, minim culpa — velit, “proident”, 
-    --- Page 16 ---
+--- page ---
 eiusmod… — unde pariatur fugiat 
 eiusmod. (12.1) 
 Lorem ipsum. (12.2) 
@@ -746,17 +745,16 @@ consectetur officia ad accusantium
 consequat numquam dolore. (12.4) 
 Хьярум куи инцидидунт куи 
 миним амет эст лаборе 
-вольуптате ёжиум аним ируре 
-ин. (12.5) 
+вольуптате ёжиум аним ируре ин. 
+(12.5) 
 Вениам лаборис нецесситатибус 
 до, аним консеквунтур магна 
 перспициатисжё, эссе долоре 
 фугиат вольуптате ид. (12.6) 
 Лорем ипсум. (12.7) 
-    --- Page 17 ---
+--- page ---
 «Эа», хьярум — велит ноструд… 
 эиусмод ид лаборум сунт; аликуа 
 моллит лаборум вольуптате 
 3,14159 эа лаборум аликуа 
 11.12.2026. (12.8) 
-FB2: 37 pages across 3 sections

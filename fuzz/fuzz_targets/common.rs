@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use paperust_fonts::{EpdFont, FontFamily};
 use paperust_formats::BookSource;
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, RenderConfig, WidthMode};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, RenderConfig};
 
 /// Pages read from one input. A seed of a hundred kilobytes can unpack to a hundred megabytes of
 /// text, a legitimate book of many thousand pages. The costliest page (words of 200 letters,
@@ -46,7 +46,6 @@ pub fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
-        plain_text_hyphenation: true,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -76,7 +75,7 @@ pub fn read_source(source: &BookSource, work: &std::path::Path) {
 }
 
 pub fn paginate(parser: &mut dyn ContentParser) {
-    let measure = FontMeasure::new(family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(family());
     let mut pages = 0usize;
     let mut batches = 0usize;
     while parser.has_more_content() {
