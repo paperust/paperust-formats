@@ -8,7 +8,7 @@ implements the `ContentParser` trait of
 [paperust-layout](https://github.com/paperust/paperust-layout) and turns a book into pages in
 batches, in bounded memory; pictures are converted for the panel with
 [paperust-image](https://github.com/paperust/paperust-image). The crate also reads zip archives,
-finds covers and makes home-screen thumbnails. [paperust-app](https://github.com/paperust/paperust-app)
+finds covers and makes home-screen thumbnails. [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app)
 opens books, covers and metadata through it, and [paperust-net](https://github.com/paperust/paperust-net)
 uses `FileKind` to tell which uploaded files are books.
 
@@ -215,7 +215,7 @@ Depends on (normal dependencies):
 [paperust-image](https://github.com/paperust/paperust-image).
 The fuzz workspace also uses paperust-fonts and paperust-layout.
 
-Used by [paperust-app](https://github.com/paperust/paperust-app) and
+Used by [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) and
 [paperust-net](https://github.com/paperust/paperust-net).
 
 ## Documentation
