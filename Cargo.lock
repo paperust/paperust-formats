@@ -77,15 +77,19 @@ dependencies = [
 ]
 
 [[patch.unused]]
+name = "paperust-ui"
+version = "0.0.0"
+
+[[patch.unused]]
 name = "paperust-net"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-app"
+name = "paperust-epd"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-epd"
+name = "paperust-app"
 version = "0.0.0"
 
 [[patch.unused]]
@@ -94,8 +98,4 @@ version = "0.0.0"
 
 [[patch.unused]]
 name = "paperust-gfx"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "paperust-ui"
 version = "0.0.0"
