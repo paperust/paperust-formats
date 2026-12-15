@@ -241,7 +241,9 @@ fn html_books_open_from_files_and_archives() {
         results.push(pages);
     }
     assert!(results[0] == results[1], "the archive must not change the pages");
-    common::assert_snapshot("reference.html.txt", &dump(&results[0]));
+    // The same pages as the parser opened directly, which the snapshot test checks.
+    let (direct, _) = paginate(&testdata("books/reference.html"), 5);
+    assert!(dump(&results[0]) == dump(&direct), "opening the book must not change the pages");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
