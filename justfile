@@ -1,9 +1,8 @@
 # paperust-formats: EPUB, FB2, HTML, Markdown and TXT parsers.
-# Host recipes run inside `nix develop`; the C++ oracle runs in Docker.
+# Host recipes run inside `nix develop`.
 
 # The directory that holds this checkout and the other Paperust repositories (see README.md).
 siblings := env("PAPERUST_SIBLINGS", parent_directory(justfile_directory()))
-cpp_dir := env("PAPYRIX_CPP", siblings / "papyrix-reader")
 
 default:
     @just --list
@@ -21,10 +20,6 @@ test:
 # generator and the sentences come from the paperust-hyphen checkout (tools/lorem.py, tools/prose.py).
 books:
     PAPERUST_HYPHEN_DIR="{{siblings}}/paperust-hyphen" python3 tools/gen_books.py
-
-# Regenerate src/html/entity_table.rs from the entity table of the C++ firmware.
-entities:
-    python3 tools/gen_html_entities.py "{{cpp_dir}}/lib/Epub/src/Epub/htmlEntities.cpp" > src/html/entity_table.rs
 
 fuzz_targets := "zip fb2 markdown txt html_normalizer html_chapter opf toc css epub"
 
@@ -49,12 +44,3 @@ fuzz seconds="300" *targets=fuzz_targets:
     for target in {{targets}}; do printf '%-16s %s\n' $target "$(grep -E '^Done|^SUMMARY|panicked' logs/$target.log | head -1)"; done
     exit $status
 
-# C++ oracle in a Linux container (see tools/oracle/oracle.sh). The C++ sources are papyrix-reader
-# next to this repository, or PAPYRIX_CPP.
-oracle *args="golden":
-    docker build -q -t paperust-formats-oracle -f docker/oracle.Dockerfile docker
-    docker run --rm \
-      -v "{{justfile_directory()}}":/work/repo \
-      -v "{{cpp_dir}}":/work/papyrix-reader:ro \
-      -e PAPYRIX_CPP=/work/papyrix-reader \
-      paperust-formats-oracle tools/oracle/oracle.sh {{args}}
