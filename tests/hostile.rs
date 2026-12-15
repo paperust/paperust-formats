@@ -4,11 +4,12 @@
 //! pages. It must end in an error or a book: no panic, no endless loop, and within a time limit.
 //! Each book is read on its own thread, so a parser stuck inside one call fails the test too.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use paperust_fonts::{FontFamily, builtin};
 use paperust_formats::{BookSource, FileKind, ZipArchive, single_book};
 use paperust_layout::{BlockStyle, FontMeasure, RenderConfig, WidthMode};
 
@@ -21,13 +22,9 @@ fn hostile_dir() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/books/hostile"))
 }
 
-fn reader_family() -> &'static FontFamily<'static> {
-    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
-}
-
 fn config() -> RenderConfig {
     RenderConfig {
-        font_id: builtin::READER_SMALL,
+        font_id: common::READER_SMALL,
         line_compression: 1.0,
         indent_level: 2,
         spacing_level: 1,
@@ -53,7 +50,7 @@ enum Outcome {
 
 fn paginate(source: &BookSource, work: &Path) -> Outcome {
     let Ok(mut parser) = paperust_formats::open(source, config(), work) else { return Outcome::Refused };
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut pages = 0;
     while parser.has_more_content() {
         if !parser.parse_pages(&measure, &mut |_| pages += 1, 5, &mut || false) {

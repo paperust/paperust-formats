@@ -9,7 +9,7 @@ mod common;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use paperust_fonts::{FontFamily, Style, builtin};
+use paperust_fonts::Style;
 use paperust_formats::epub::EpubParser;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig, WidthMode};
 use paperust_text::Codepoints;
@@ -18,14 +18,10 @@ fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
-fn reader_family() -> &'static FontFamily<'static> {
-    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
-}
-
 /// The configuration of the C++ `reader-test` tool.
 fn config() -> RenderConfig {
     RenderConfig {
-        font_id: builtin::READER_SMALL,
+        font_id: common::READER_SMALL,
         line_compression: 1.0,
         indent_level: 0,
         spacing_level: 1,
@@ -43,7 +39,7 @@ fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, EpubParser) {
 }
 
 fn paginate_parser(mut parser: EpubParser, first_batch: u32) -> (Vec<Page>, EpubParser) {
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut pages = Vec::new();
     let mut batch = first_batch;
     while parser.has_more_content() {
@@ -58,7 +54,7 @@ fn paginate_parser(mut parser: EpubParser, first_batch: u32) -> (Vec<Page>, Epub
 }
 
 fn dump(pages: &[Page]) -> String {
-    let family = reader_family();
+    let family = common::reader_family();
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");
@@ -201,7 +197,7 @@ fn a_request_to_stop_ends_the_batch_at_a_picture() {
     let book = testdata("books/images.epub");
     let images = temp_dir("picture-abort");
     let mut parser = EpubParser::new(&book, config()).with_images(images.clone());
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     // The first picture comes on the first page: stop as soon as it is being converted.
     let mut calls = 0;
     let mut pages = Vec::new();
@@ -311,7 +307,7 @@ fn a_book_without_a_table_of_contents_has_a_chapter_per_document() {
 
 #[test]
 fn broken_books_fail_without_panicking() {
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     // Not an archive, no package, an empty spine.
     let dir = std::env::temp_dir().join(format!("paperust-epub-broken-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

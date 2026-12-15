@@ -2,6 +2,34 @@
 
 #![allow(dead_code)]
 
+use std::sync::OnceLock;
+
+use paperust_fonts::{EpdFont, FontFamily};
+
+/// The reader font of the tests: Roboto with 2 bits per pixel at the small reader size of the
+/// Paperust firmware, with bold and italic (bold stands in for bold-italic). The faces are copies
+/// in `testdata/fonts/`; the layout and the goldens depend on their metrics.
+pub fn reader_family() -> &'static FontFamily<'static> {
+    static FAMILY: OnceLock<FontFamily<'static>> = OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let face = |bytes: &'static [u8]| EpdFont::parse(bytes).expect("test font");
+        let bold =
+            face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small_bold.epdfont")));
+        FontFamily {
+            regular: face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fonts/reader_small.epdfont"))),
+            italic: Some(face(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/fonts/reader_small_italic.epdfont"
+            )))),
+            bold_italic: Some(bold.clone()),
+            bold: Some(bold),
+        }
+    })
+}
+
+/// The identifier of that font in the firmware; the layout records it in the cache key only.
+pub const READER_SMALL: i32 = -1_039_698_260;
+
 /// CRC-32 of the zip format.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;

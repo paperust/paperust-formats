@@ -6,7 +6,7 @@ mod common;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use paperust_fonts::{FontFamily, Style, builtin};
+use paperust_fonts::Style;
 use paperust_formats::html::HtmlChapterParser;
 use paperust_hyphen::Hyphenator;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, TextMeasure, WidthMode};
@@ -16,14 +16,10 @@ fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
-fn reader_family() -> &'static FontFamily<'static> {
-    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
-}
-
 /// The configuration of the C++ `reader-test` tool.
 fn config() -> RenderConfig {
     RenderConfig {
-        font_id: builtin::READER_SMALL,
+        font_id: common::READER_SMALL,
         line_compression: 1.0,
         indent_level: 0,
         spacing_level: 1,
@@ -41,7 +37,7 @@ fn parser(path: &Path) -> HtmlChapterParser {
 }
 
 fn paginate_with(mut parser: HtmlChapterParser, first_batch: u32) -> (Vec<Page>, HtmlChapterParser) {
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut pages = Vec::new();
     let mut batch = first_batch;
     while parser.has_more_content() {
@@ -61,7 +57,7 @@ fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, HtmlChapterParser) {
 
 /// One line per text line, every word followed by a space, pages separated by a marker.
 fn dump(pages: &[Page]) -> String {
-    let family = reader_family();
+    let family = common::reader_family();
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");
@@ -254,7 +250,7 @@ fn html_books_open_from_files_and_archives() {
     let zip = common::zip_stored(&[("book.html", &html)]);
     std::fs::write(dir.join("book.html.zip"), zip).unwrap();
 
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut results = Vec::new();
     for source in
         [BookSource::file(dir.join("book.htm")), BookSource::zip_entry(dir.join("book.html.zip"), "book.html")]
@@ -334,7 +330,7 @@ fn style_attributes_indent_align_and_hide() {
         lines.iter().map(|(x, style, text)| (*x, *style, text.as_str())).collect();
     // A horizontal inset is at most two line heights.
     let cap = summary[2].0;
-    let line_height = FontMeasure::new(reader_family(), WidthMode::AdvanceSum).line_height();
+    let line_height = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum).line_height();
     assert_eq!(i32::from(cap), 2 * line_height);
     assert_eq!(
         summary,
