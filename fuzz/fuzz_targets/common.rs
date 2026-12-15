@@ -3,8 +3,9 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
-use paperust_fonts::{FontFamily, builtin};
+use paperust_fonts::{EpdFont, FontFamily};
 use paperust_formats::BookSource;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, RenderConfig, WidthMode};
 
@@ -16,14 +17,30 @@ const MAX_PAGES: usize = 1_000;
 /// Batches one input may take; a parser that never finishes is a bug.
 const MAX_BATCHES: usize = 20_000;
 
+/// The reader font of the tests: Roboto with 2 bits per pixel at the small reader size of the
+/// Paperust firmware, with bold and italic (bold stands in for bold-italic). The faces are copies
+/// in `testdata/fonts/`; the layout and the goldens depend on their metrics.
 pub fn family() -> &'static FontFamily<'static> {
-    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
+    static FAMILY: OnceLock<FontFamily<'static>> = OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let face = |bytes: &'static [u8]| EpdFont::parse(bytes).expect("test font");
+        let bold = face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/fonts/reader_small_bold.epdfont")));
+        FontFamily {
+            regular: face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/fonts/reader_small.epdfont"))),
+            italic: Some(face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/fonts/reader_small_italic.epdfont")))),
+            bold_italic: Some(bold.clone()),
+            bold: Some(bold),
+        }
+    })
 }
+
+/// The identifier of that font in the firmware; the layout records it in the cache key only.
+pub const READER_SMALL: i32 = -1_039_698_260;
 
 /// The reader's layout with every feature that changes the parse turned on.
 pub fn config() -> RenderConfig {
     RenderConfig {
-        font_id: builtin::READER_SMALL,
+        font_id: READER_SMALL,
         line_compression: 1.0,
         indent_level: 2,
         spacing_level: 1,

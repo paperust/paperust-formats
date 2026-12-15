@@ -1,8 +1,10 @@
 //! Compares Markdown pagination with the C++ firmware (`testdata/golden/pages/*.md.txt`).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
-use paperust_fonts::{FontFamily, Style, builtin};
+use paperust_fonts::Style;
 use paperust_formats::MarkdownParser;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, Section, WidthMode};
 use paperust_text::Codepoints;
@@ -11,14 +13,10 @@ fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
-fn reader_family() -> &'static FontFamily<'static> {
-    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
-}
-
 /// The configuration of the C++ `reader-test` tool.
 fn config() -> RenderConfig {
     RenderConfig {
-        font_id: builtin::READER_SMALL,
+        font_id: common::READER_SMALL,
         line_compression: 1.0,
         indent_level: 0,
         spacing_level: 1,
@@ -40,7 +38,7 @@ fn paginate_with_sections(path: &Path, first_batch: u32) -> (Vec<Page>, Vec<Sect
 }
 
 fn paginate_with_config(path: &Path, first_batch: u32, config: RenderConfig) -> (Vec<Page>, Vec<Section>) {
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut parser = MarkdownParser::new(path, config);
     let mut pages = Vec::new();
     let mut batch = first_batch;
@@ -58,7 +56,7 @@ fn paginate_with_config(path: &Path, first_batch: u32, config: RenderConfig) -> 
 }
 
 fn dump(pages: &[Page]) -> String {
-    let family = reader_family();
+    let family = common::reader_family();
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");

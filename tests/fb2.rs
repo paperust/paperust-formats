@@ -8,7 +8,7 @@ mod common;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use paperust_fonts::{FontFamily, Style, builtin};
+use paperust_fonts::Style;
 use paperust_formats::Fb2Parser;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig, WidthMode};
 use paperust_text::Codepoints;
@@ -17,14 +17,10 @@ fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
-fn reader_family() -> &'static FontFamily<'static> {
-    &builtin::families().iter().find(|(id, _)| *id == builtin::READER_SMALL).expect("reader font").1
-}
-
 /// The configuration of the C++ `reader-test` tool.
 fn config() -> RenderConfig {
     RenderConfig {
-        font_id: builtin::READER_SMALL,
+        font_id: common::READER_SMALL,
         line_compression: 1.0,
         indent_level: 0,
         spacing_level: 1,
@@ -42,7 +38,7 @@ fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, Fb2Parser) {
 }
 
 fn paginate_with(mut parser: Fb2Parser, first_batch: u32) -> (Vec<Page>, Fb2Parser) {
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut pages = Vec::new();
     let mut batch = first_batch;
     while parser.has_more_content() {
@@ -58,7 +54,7 @@ fn paginate_with(mut parser: Fb2Parser, first_batch: u32) -> (Vec<Page>, Fb2Pars
 
 /// One line per text line, every word followed by a space, pages separated by a marker.
 fn dump(pages: &[Page]) -> String {
-    let family = reader_family();
+    let family = common::reader_family();
     let mut out = String::new();
     for page in pages {
         out.push_str("--- page ---\n");
@@ -143,7 +139,7 @@ fn zipped_fb2_gives_the_same_pages() {
     assert!(from_zip == plain, "the archive must not change the pages");
     assert_eq!(parser.progress().0, parser.progress().1, "the whole book was read");
     // A missing entry is refused.
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut wrong = Fb2Parser::new_zip_entry(testdata("books/reference.fb2.zip"), "other.fb2", config());
     assert!(!wrong.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
 }
@@ -267,7 +263,7 @@ fn section_titles_come_from_the_first_title_only() {
 fn oversized_markup_is_rejected() {
     // 300 KB of text without a single tag is over the event limit.
     let path = write_book("oversized", &format!("<section><p>{}</p></section>", "x".repeat(300_000)), "");
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut parser = Fb2Parser::new(&path, config());
     assert!(!parser.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -420,7 +416,7 @@ fn file_names(mut pages: Vec<Page>) -> Vec<Page> {
 
 /// Like [`paginate_with`], every batch of the same size.
 fn paginate_fixed(mut parser: Fb2Parser, batch: u32) -> (Vec<Page>, Fb2Parser) {
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut pages = Vec::new();
     while parser.has_more_content() {
         assert!(parser.parse_pages(&measure, &mut |page| pages.push(page), batch, &mut || false), "parse failed");
@@ -431,7 +427,7 @@ fn paginate_fixed(mut parser: Fb2Parser, batch: u32) -> (Vec<Page>, Fb2Parser) {
 #[test]
 fn a_request_to_stop_ends_the_batch_at_a_picture() {
     let dir = fresh_dir("abort");
-    let measure = FontMeasure::new(reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
     let mut parser = picture_parser(&testdata("books/images.fb2"), None, &dir);
     let mut calls = 0;
     let mut pages = 0;

@@ -89,7 +89,7 @@ a shortened book, never in a panic or unbounded memory.
 ```rust,ignore
 use std::path::Path;
 
-use paperust_fonts::builtin;
+use paperust_builtin_fonts as builtin; // the fonts of the Paperust firmware, or any FontFamily
 use paperust_formats::BookSource;
 use paperust_formats::cover::{CoverOutcome, CoverRequest, book_cover};
 use paperust_layout::{BlockStyle, FontMeasure, PageStore, RenderConfig, WidthMode};
@@ -179,6 +179,11 @@ configuration and runs `nix develop -c just check`.
   and names, UTF-16 files. `tests/hostile.rs` reads them.
 - `testdata/images`: copies of five test images of paperust-image; `images.epub` and
   `images.fb2` embed them and `tests/cover.rs` reads them.
+- `testdata/fonts`: the small reader face of the Paperust firmware (Roboto, 2 bits per pixel)
+  in regular, bold and italic, copied from
+  [paperust-builtin-fonts](https://github.com/paperust/paperust/tree/main/crates/paperust-builtin-fonts).
+  The tests and the fuzz targets measure with it (`tests/common/mod.rs`); the page goldens
+  depend on its metrics.
 - `testdata/golden/pages/*.txt`: page dumps of the C++ `reader-test` tool of PapyriX, built with
   the real image converters (`tools/oracle/reader`). `tests/epub.rs`, `fb2.rs`, `html.rs` and
   `markdown.rs` compare their pages line by line, and check that batch sizes do not change them;
@@ -202,7 +207,7 @@ nix develop -c just fuzz 60 zip css # the named targets for 60 s
 
 The recipe runs `cargo fuzz` on the stable `rustc` of the dev shell (`RUSTC_BOOTSTRAP=1`),
 without a sanitizer, with `-rss_limit_mb=256` and `-timeout=10`. The test books (with
-`hostile/`), the test images and the fonts of the paperust-fonts checkout seed every target; new
+`hostile/`), the test images and the test fonts seed every target; new
 inputs go to `fuzz/corpus/<target>`, findings to `fuzz/artifacts/<target>`, logs to `fuzz/logs`.
 
 ## Paperust dependencies
