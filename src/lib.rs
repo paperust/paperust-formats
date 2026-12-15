@@ -25,6 +25,12 @@ pub use markdown::MarkdownParser;
 pub use source::Utf8Source;
 pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};
 
+/// Changes whenever a parser of this crate gives different pages for the same book and
+/// [`paperust_layout::RenderConfig`]: other blocks, styles, pictures or page breaks. A page cache
+/// keys on it together with [`paperust_layout::RenderConfig::cache_key`], so that pages of an
+/// older parser are not reused.
+pub const PARSER_VERSION: u32 = 1;
+
 /// Formats the reader can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {

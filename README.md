@@ -20,6 +20,8 @@ uses `FileKind` to tell which uploaded files are books.
 - `FileKind::of_name` classifies a file for the library: a book, a zipped book (`.fb2.zip`,
   `.fbz`, `.md.zip`, `.txt.zip`, `.html.zip`, `.epub.zip`; a book when `single_book` finds
   exactly one file of that format in it), or any other zip, browsed as a folder.
+- `PARSER_VERSION` changes whenever a parser gives different pages for the same book and
+  settings; a page cache keys on it together with `RenderConfig::cache_key`.
 - EPUB 2 and 3 (`epub::EpubParser`): container, OPF package (`read_package`), spine, NCX and
   nav tables of contents (`read_toc`). Spine documents are laid out one after the other, each
   from a new page, with pages numbered through the book; a table of contents entry with a
@@ -110,8 +112,10 @@ let measure = FontMeasure::new(family, WidthMode::BoundingBox);
 // The working folder of the book: converted pictures, unpacked entries, the page store.
 let work_dir = Path::new("cache/sample");
 let source = BookSource::zip_entry("books/sample.fb2.zip", "sample.fb2");
-let mut parser = paperust_formats::open(&source, config, work_dir)?;
-let mut store = PageStore::create(&work_dir.join("pages.bin"))?;
+let mut parser = paperust_formats::open(&source, config.clone(), work_dir)?;
+// The key ties the stored pages to this layout and this parser version.
+let key = config.cache_key() ^ u64::from(paperust_formats::PARSER_VERSION);
+let mut store = PageStore::create(&work_dir.join("pages.bin"), key)?;
 while parser.has_more_content() {
     let mut pages = Vec::new();
     if !parser.parse_pages(&measure, &mut |page| pages.push(page), 5, &mut || false) {
