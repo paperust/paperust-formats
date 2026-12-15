@@ -1,4 +1,4 @@
-//! Compares Markdown pagination with the C++ firmware (`testdata/golden/pages/*.md.txt`).
+//! Compares Markdown pagination with its snapshots (`testdata/golden/pages/*.md.txt`).
 
 mod common;
 
@@ -6,14 +6,14 @@ use std::path::{Path, PathBuf};
 
 use paperust_fonts::Style;
 use paperust_formats::MarkdownParser;
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, Section, WidthMode};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, Section};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
-/// The configuration of the C++ `reader-test` tool.
+/// The configuration of the snapshots: the X4 portrait viewport with a status bar.
 fn config() -> RenderConfig {
     RenderConfig {
         font_id: common::READER_SMALL,
@@ -22,7 +22,6 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
-        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -38,7 +37,7 @@ fn paginate_with_sections(path: &Path, first_batch: u32) -> (Vec<Page>, Vec<Sect
 }
 
 fn paginate_with_config(path: &Path, first_batch: u32, config: RenderConfig) -> (Vec<Page>, Vec<Section>) {
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut parser = MarkdownParser::new(path, config);
     let mut pages = Vec::new();
     let mut batch = first_batch;
@@ -74,32 +73,14 @@ fn dump(pages: &[Page]) -> String {
     out
 }
 
-fn golden(name: &str) -> String {
-    let text = std::fs::read_to_string(testdata("golden/pages").join(name)).expect("golden dump exists");
-    let mut out = String::new();
-    for line in text.lines().filter(|line| !line.starts_with("Markdown:")) {
-        out.push_str(if line.starts_with("    --- Page ") { "--- page ---" } else { line });
-        out.push('\n');
-    }
-    out
-}
-
-fn assert_same(actual: &str, expected: &str) {
-    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
-    if let Some((line, (ours, theirs))) = mismatch {
-        panic!("line {} differs\n  rust: {ours:?}\n  c++:  {theirs:?}", line + 1);
-    }
-    assert_eq!(actual.lines().count(), expected.lines().count(), "number of lines");
+#[test]
+fn reference_book_matches_the_snapshot() {
+    common::assert_snapshot("reference.md.txt", &dump(&paginate(&testdata("books/reference.md"), 5)));
 }
 
 #[test]
-fn reference_book_matches_cpp() {
-    assert_same(&dump(&paginate(&testdata("books/reference.md"), 5)), &golden("reference.md.txt"));
-}
-
-#[test]
-fn every_markdown_construct_matches_cpp() {
-    assert_same(&dump(&paginate(&testdata("books/features.md"), 5)), &golden("features.md.txt"));
+fn every_markdown_construct_matches_the_snapshot() {
+    common::assert_snapshot("features.md.txt", &dump(&paginate(&testdata("books/features.md"), 5)));
 }
 
 #[test]
@@ -205,9 +186,9 @@ fn windows_1251_and_empty_files() {
 
 #[test]
 fn detected_language_hyphenates_without_adding_pages() {
-    let hyphenated = RenderConfig { plain_text_hyphenation: true, ..config() };
+    let hyphenated = config();
     let book = testdata("books/reference.md");
-    let plain = paginate(&book, 0);
+    let (plain, _) = paginate_with_config(&book, 0, RenderConfig { hyphenation: false, ..config() });
     let (with_patterns, _) = paginate_with_config(&book, 0, hyphenated.clone());
     assert!(with_patterns.len() <= plain.len(), "{} pages with patterns, {} without", with_patterns.len(), plain.len());
     assert_ne!(dump(&with_patterns), dump(&plain), "English patterns must change some line breaks");

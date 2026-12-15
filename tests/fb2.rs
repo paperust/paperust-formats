@@ -1,7 +1,4 @@
-//! Compares FB2 pagination with the C++ firmware (`testdata/golden/pages/reference.fb2.txt`).
-//!
-//! The C++ tool paginates every section separately and numbers its pages from zero; this parser
-//! numbers pages through the book. The test compares the page contents in order.
+//! Compares FB2 pagination with its snapshots (`testdata/golden/pages/*.fb2.txt`).
 
 mod common;
 
@@ -10,14 +7,14 @@ use std::path::{Path, PathBuf};
 
 use paperust_fonts::Style;
 use paperust_formats::Fb2Parser;
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig, WidthMode};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
 }
 
-/// The configuration of the C++ `reader-test` tool.
+/// The configuration of the snapshots: the X4 portrait viewport with a status bar.
 fn config() -> RenderConfig {
     RenderConfig {
         font_id: common::READER_SMALL,
@@ -26,7 +23,6 @@ fn config() -> RenderConfig {
         spacing_level: 1,
         paragraph_alignment: BlockStyle::Justified,
         hyphenation: true,
-        plain_text_hyphenation: false,
         show_images: false,
         viewport_width: 464,
         viewport_height: 765,
@@ -38,7 +34,7 @@ fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, Fb2Parser) {
 }
 
 fn paginate_with(mut parser: Fb2Parser, first_batch: u32) -> (Vec<Page>, Fb2Parser) {
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut pages = Vec::new();
     let mut batch = first_batch;
     while parser.has_more_content() {
@@ -72,48 +68,23 @@ fn dump(pages: &[Page]) -> String {
     out
 }
 
-fn golden() -> String {
-    golden_of("reference.fb2")
-}
-
-fn golden_of(book: &str) -> String {
-    let text = std::fs::read_to_string(testdata(&format!("golden/pages/{book}.txt"))).expect("golden dump exists");
-    let mut out = String::new();
-    for line in text.lines().filter(|line| !line.starts_with("FB2:")) {
-        if line.starts_with("    --- Page ") {
-            out.push_str("--- page ---\n");
-        } else {
-            writeln!(out, "{line}").unwrap();
-        }
-    }
-    out
-}
-
-fn assert_same(actual: &str, expected: &str) {
-    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
-    if let Some((line, (ours, theirs))) = mismatch {
-        panic!("line {} differs\n  rust: {ours:?}\n  c++:  {theirs:?}", line + 1);
-    }
-    assert_eq!(actual.lines().count(), expected.lines().count(), "number of lines");
-}
-
 #[test]
-fn fb2_pages_match_cpp() {
+fn fb2_pages_match_the_snapshot() {
     let (pages, parser) = paginate(&testdata("books/reference.fb2"), 5);
-    assert_same(&dump(&pages), &golden());
+    common::assert_snapshot("reference.fb2.txt", &dump(&pages));
     assert_eq!(parser.language(), Some("en"));
-    // Every section starts on its own page; the C++ dump has 10, 9 and 18 pages per section.
+    // Every section starts on its own page; the chapter starts of the snapshot.
     let sections: Vec<(u32, &str)> = parser.sections().iter().map(|s| (s.page, s.title.as_str())).collect();
     assert_eq!(sections, [(0, "Lorem Ipsum"), (10, "Лорем ипсум долор"), (19, "Dolor Sit Amet")]);
 }
 
 /// Thai text has no spaces between words, Arabic and Hebrew text runs right to left; Chinese,
 /// Japanese, Korean, Devanagari, pseudo-localised Latin and emoji have no glyphs or only some in
-/// the built-in fonts. The C++ tool measures unshaped advances, as `WidthMode::AdvanceSum` does.
+/// the built-in fonts. Arabic and Thai words are measured shaped, as the renderer draws them.
 #[test]
-fn many_scripts_pages_match_cpp() {
+fn many_scripts_pages_match_the_snapshot() {
     let (pages, parser) = paginate(&testdata("books/scripts.fb2"), 5);
-    assert_same(&dump(&pages), &golden_of("scripts.fb2"));
+    common::assert_snapshot("scripts.fb2.txt", &dump(&pages));
     let sections: Vec<&str> = parser.sections().iter().map(|s| s.title.as_str()).collect();
     assert_eq!(
         sections,
@@ -139,7 +110,7 @@ fn zipped_fb2_gives_the_same_pages() {
     assert!(from_zip == plain, "the archive must not change the pages");
     assert_eq!(parser.progress().0, parser.progress().1, "the whole book was read");
     // A missing entry is refused.
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut wrong = Fb2Parser::new_zip_entry(testdata("books/reference.fb2.zip"), "other.fb2", config());
     assert!(!wrong.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
 }
@@ -263,7 +234,7 @@ fn section_titles_come_from_the_first_title_only() {
 fn oversized_markup_is_rejected() {
     // 300 KB of text without a single tag is over the event limit.
     let path = write_book("oversized", &format!("<section><p>{}</p></section>", "x".repeat(300_000)), "");
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut parser = Fb2Parser::new(&path, config());
     assert!(!parser.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -278,19 +249,6 @@ fn unclosed_elements_do_not_end_a_long_book() {
     let path = write_book("unclosed", &body, "");
     let (pages, _) = paginate(&path, 5);
     assert_eq!(words(&pages), ["first"]);
-}
-
-fn images_golden() -> String {
-    let text = std::fs::read_to_string(testdata("golden/pages/images.fb2.txt")).expect("golden dump exists");
-    let mut out = String::new();
-    for line in text.lines().filter(|line| !line.starts_with("FB2:")) {
-        if line.starts_with("    --- Page ") {
-            out.push_str("--- page ---\n");
-        } else {
-            writeln!(out, "{line}").unwrap();
-        }
-    }
-    out
 }
 
 /// Like [`dump`], with the pictures.
@@ -332,23 +290,23 @@ fn fresh_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn pictures_are_skipped_like_cpp_without_a_folder() {
-    // C++ skips FB2 pictures: without pictures the pages are the same.
+fn pictures_are_skipped_without_a_folder() {
     let (pages, parser) = paginate(&testdata("books/images.fb2"), 5);
-    assert_same(&dump(&pages), &images_golden());
+    common::assert_snapshot("images.fb2.txt", &dump(&pages));
     assert_eq!(parser.sections().len(), 2);
 }
 
 #[test]
-fn pictures_are_placed_and_text_before_them_matches_cpp() {
+fn pictures_are_placed_and_text_before_them_is_unchanged() {
     let dir = fresh_dir("placed");
     let (pages, parser) = paginate_with(picture_parser(&testdata("books/images.fb2"), None, &dir), 5);
     let text = dump_with_pictures(&pages);
-    // Up to the first picture the pages are those of C++.
+    // Up to the first picture the pages are those without pictures.
     let first = text.find("[image").unwrap();
     let before = &text[..text[..first].rfind("--- page ---").unwrap()];
     assert!(before.lines().count() > 10);
-    assert!(images_golden().starts_with(before), "pages before the first picture differ from C++");
+    let without = dump(&paginate(&testdata("books/images.fb2"), 5).0);
+    assert!(without.starts_with(before), "pages before the first picture differ from those without pictures");
 
     let pictures: Vec<&str> = text.lines().filter(|line| line.starts_with("[image")).collect();
     assert_eq!(
@@ -416,7 +374,7 @@ fn file_names(mut pages: Vec<Page>) -> Vec<Page> {
 
 /// Like [`paginate_with`], every batch of the same size.
 fn paginate_fixed(mut parser: Fb2Parser, batch: u32) -> (Vec<Page>, Fb2Parser) {
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut pages = Vec::new();
     while parser.has_more_content() {
         assert!(parser.parse_pages(&measure, &mut |page| pages.push(page), batch, &mut || false), "parse failed");
@@ -427,7 +385,7 @@ fn paginate_fixed(mut parser: Fb2Parser, batch: u32) -> (Vec<Page>, Fb2Parser) {
 #[test]
 fn a_request_to_stop_ends_the_batch_at_a_picture() {
     let dir = fresh_dir("abort");
-    let measure = FontMeasure::new(common::reader_family(), WidthMode::AdvanceSum);
+    let measure = FontMeasure::new(common::reader_family());
     let mut parser = picture_parser(&testdata("books/images.fb2"), None, &dir);
     let mut calls = 0;
     let mut pages = 0;

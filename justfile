@@ -16,6 +16,10 @@ check:
 test:
     cargo test --workspace
 
+# Rewrite the page snapshots in testdata/golden/pages from the current parsers and layout.
+bless:
+    PAPERUST_BLESS=1 cargo test --workspace
+
 # Regenerate the reference books in testdata/books (byte-stable: CI can diff them). The lorem ipsum
 # generator and the sentences come from the paperust-hyphen checkout (tools/lorem.py, tools/prose.py).
 books:

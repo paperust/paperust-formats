@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use paperust_fonts::{EpdFont, FontFamily};
@@ -29,6 +30,27 @@ pub fn reader_family() -> &'static FontFamily<'static> {
 
 /// The identifier of that font in the firmware; the layout records it in the cache key only.
 pub const READER_SMALL: i32 = -1_039_698_260;
+
+/// Compares a page dump with its snapshot `testdata/golden/pages/<name>`. With the environment
+/// variable `PAPERUST_BLESS` set to anything but an empty string (`just bless`), writes the dump
+/// over the snapshot instead.
+pub fn assert_snapshot(name: &str, actual: &str) {
+    let path = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/golden/pages")).join(name);
+    if std::env::var_os("PAPERUST_BLESS").is_some_and(|bless| !bless.is_empty()) {
+        std::fs::write(&path, actual).unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+        return;
+    }
+    let expected =
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let mismatch = actual.lines().zip(expected.lines()).enumerate().find(|(_, (a, e))| a != e);
+    if let Some((line, (ours, snapshot))) = mismatch {
+        panic!(
+            "{name}: line {} differs (`just bless` rewrites the snapshot)\n  actual:   {ours:?}\n  snapshot: {snapshot:?}",
+            line + 1
+        );
+    }
+    assert_eq!(actual.lines().count(), expected.lines().count(), "{name}: number of lines");
+}
 
 /// CRC-32 of the zip format.
 pub fn crc32(data: &[u8]) -> u32 {
