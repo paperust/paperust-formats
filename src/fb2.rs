@@ -17,8 +17,6 @@ use std::cell::Cell;
 use std::io::BufReader;
 use std::path::PathBuf;
 
-use paperust_layout::Encoding;
-
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_layout::{
@@ -29,6 +27,7 @@ use paperust_text::{Codepoints, normalize_nfc};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::encoding::Encoding;
 use crate::fb2_binary::{BinaryIndex, BinaryReader};
 use crate::html::{CachedImage, Failure, ImageCache, Outcome};
 use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};

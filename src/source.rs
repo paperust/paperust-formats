@@ -4,10 +4,10 @@ use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::path::Path;
 
-use paperust_layout::{Encoding, detect_encoding};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use crate::encoding::{Encoding, detect_encoding};
 use crate::zip::ZipArchive;
 
 const PEEK_SIZE: usize = 4096;

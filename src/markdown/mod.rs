@@ -23,11 +23,13 @@ use std::path::PathBuf;
 use paperust_fonts::Style;
 use paperust_hyphen::Hyphenator;
 use paperust_layout::{
-    BlockStyle, ContentParser, Encoding, LayoutContext, MAX_SECTIONS, MAX_WORDS_PER_BLOCK, Page, PageElement,
-    ParsedText, RenderConfig, Section, TextLine, TextMeasure, detect_encoding, text_hyphenator,
+    BlockStyle, ContentParser, LayoutContext, MAX_SECTIONS, MAX_WORDS_PER_BLOCK, Page, PageElement, ParsedText,
+    RenderConfig, Section, TextLine, TextMeasure,
 };
 use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, normalize_nfc};
 
+use crate::encoding::{Encoding, detect_encoding};
+use crate::text::text_hyphenator;
 use tokenizer::{Token, tokenize_line};
 
 /// A run of this many bytes without whitespace is cut into separate words.
