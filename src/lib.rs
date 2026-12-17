@@ -6,23 +6,27 @@
 
 mod base64;
 pub mod cover;
+mod encoding;
 pub mod epub;
 mod fb2;
 mod fb2_binary;
 pub mod html;
 mod markdown;
 mod source;
+mod text;
 mod zip;
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use paperust_hyphen::Hyphenator;
-use paperust_layout::{ContentParser, PlainTextParser, RenderConfig};
+use paperust_layout::{ContentParser, Paginated, RenderConfig};
 
+pub use encoding::{Encoding, detect_encoding};
 pub use fb2::Fb2Parser;
 pub use markdown::MarkdownParser;
 pub use source::Utf8Source;
+pub use text::TextSource;
 pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};
 
 /// Changes whenever a parser of this crate gives different pages for the same book and
@@ -179,7 +183,7 @@ pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::R
         source.format().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported book format"))?;
     let Some(entry) = &source.entry else {
         return Ok(match format {
-            Format::Text => Box::new(PlainTextParser::new(&source.path, config)),
+            Format::Text => Box::new(Paginated::new(TextSource::new(&source.path), config)),
             Format::Markdown => Box::new(MarkdownParser::new(&source.path, config)),
             Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
             Format::Html => Box::new(html_book(source, config)),
@@ -198,7 +202,7 @@ pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::R
         Format::Text => {
             let unpacked = work_dir.join("content.txt");
             extract(source, entry, &unpacked)?;
-            Box::new(PlainTextParser::new(unpacked, config))
+            Box::new(Paginated::new(TextSource::new(unpacked), config))
         }
         Format::Markdown => {
             let unpacked = work_dir.join("content.md");

@@ -41,7 +41,15 @@ uses `FileKind` to tell which uploaded files are books.
   `text-align`, `font-style`, `font-weight`, `direction`, `margin*`, `padding*` and `display`.
 - Markdown (`MarkdownParser`): headers, bold, italic, lists, block quotes and inline code; code
   fences and images become markers, link targets are dropped.
-- Plain text through `PlainTextParser` of paperust-layout.
+- Plain text (`TextSource`): the first parser that only emits the document events of
+  [paperust-doc](https://github.com/paperust/paperust-doc); `open` pairs it with the `Paginator`
+  of paperust-layout (`Paginated`). A blank line ends a paragraph, a line break inside one is a
+  space; the encoding (`detect_encoding`: UTF-8 with or without a byte order mark,
+  Windows-1251, KOI8-R or Windows-1252) and the language of the hyphenation patterns come from
+  the first 4 KiB, the first Arabic word turns the rest right-to-left, and a run of more than
+  `MAX_WORD_BYTES` (100) bytes without white space is cut at a character boundary. Each event
+  carries the byte offset of its word in the file; between batches the source closes the file
+  and frees its 4 KiB chunk.
 - `Utf8Source`: text or XML in UTF-8, Windows-1251, KOI8-R or Windows-1252, from the XML
   declaration, an HTML `<meta charset>` or byte statistics; UTF-16 is not supported.
 - `ZipArchive`: stored and deflated entries (`miniz_oxide`), streamed with one 32 KiB inflate
@@ -184,6 +192,12 @@ configuration and runs `nix develop -c just check`.
   renderer draws them. `tests/epub.rs`, `fb2.rs`, `html.rs` and `markdown.rs` compare their pages
   line by line (`assert_snapshot` in `tests/common/mod.rs`), and check that batch sizes do not
   change them; `reference.txt.txt` is compared by `tests/pages.rs` of paperust-layout.
+- `tests/txt_differential.rs` lays out every text file of the test books (also those inside
+  archives) and 45 generated texts (paragraphs around the 512-word window, Arabic, CJK, legacy
+  encodings, long runs, broken UTF-8, random mixtures) with the paginator and with
+  `PlainTextParser` of paperust-layout, in five layouts and four batch sizes, and requires the
+  same pages, byte for byte in their debug form, the same results and the same progress after
+  every batch. A digest per file, taken from `PlainTextParser`, is kept in the test.
 
 There are no snapshots of the zipped books; the tests compare them with the plain ones. The
 snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that
@@ -210,6 +224,7 @@ inputs go to `fuzz/corpus/<target>`, findings to `fuzz/artifacts/<target>`, logs
 ## Paperust dependencies
 
 Depends on (normal dependencies):
+[paperust-doc](https://github.com/paperust/paperust-doc),
 [paperust-text](https://github.com/paperust/paperust-text),
 [paperust-fonts](https://github.com/paperust/paperust-fonts),
 [paperust-hyphen](https://github.com/paperust/paperust-hyphen),

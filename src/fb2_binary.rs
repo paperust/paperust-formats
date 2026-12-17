@@ -11,9 +11,10 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use paperust_layout::{Encoding, MAX_SECTIONS};
+use paperust_layout::MAX_SECTIONS;
 
 use crate::base64::Base64;
+use crate::encoding::Encoding;
 use crate::html::{Failure, MAX_IMAGE_FILE_BYTES};
 use crate::zip::ZipArchive;
 
