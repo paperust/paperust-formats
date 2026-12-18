@@ -8,12 +8,17 @@
 //!
 //! [`TextSource`] reads the file in chunks of 4 KiB and keeps its place between batches: it
 //! closes the file and frees the chunk when paused, and seeks back on the next pull.
+//!
+//! The positions of its events are offsets in the decoded text: the file transcoded to UTF-8,
+//! without its byte order mark and carriage returns, each word in NFC as its run gives it. For a
+//! file in UTF-8 without a byte order mark and carriage returns, whose words are NFC already,
+//! they are the offsets in the file. Its progress counts the bytes of the file.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use paperust_doc::{Block, Direction, Event, EventSource, InlineStyle, Located, Progress, SourcePos};
+use paperust_doc::{Block, Direction, Event, EventSource, InlineStyle, Located, MAX_RUN_BYTES, Progress, SourcePos};
 use paperust_hyphen::Hyphenator;
 use paperust_layout::RenderConfig;
 use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, detect_language, normalize_nfc};
@@ -23,6 +28,8 @@ use crate::encoding::{Encoding, detect_encoding};
 const READ_CHUNK_SIZE: usize = 4096;
 /// A run of this many bytes without white space is cut into separate words.
 pub const MAX_WORD_BYTES: usize = 100;
+// A word is cut once it is longer, after a character of up to four bytes; NFC never lengthens it.
+const _: () = assert!(MAX_WORD_BYTES + 4 <= MAX_RUN_BYTES);
 
 /// True if the first non-ASCII character of the word is Arabic.
 fn is_arabic_word(word: &[u8]) -> bool {
@@ -123,8 +130,10 @@ pub struct TextSource {
     saw_newline: bool,
     /// A paragraph is open.
     in_block: bool,
-    /// The word being read, decoded to UTF-8, and the offset of its first byte. A complete word
-    /// stays here while its run is lent, and is cleared at the next pull.
+    /// The offset in the decoded text of everything before the word being read.
+    decoded: u64,
+    /// The word being read, decoded to UTF-8, and its offset in the decoded text. A complete
+    /// word stays here while its run is lent, and is cleared at the next pull.
     word: Vec<u8>,
     word_start: u64,
     /// The word is lent as a run.
@@ -152,6 +161,7 @@ impl TextSource {
             rtl: false,
             saw_newline: false,
             in_block: false,
+            decoded: 0,
             word: Vec::new(),
             word_start: 0,
             lent: false,
@@ -212,6 +222,7 @@ impl TextSource {
             self.ready.push(Ready::Rtl, self.word_start);
         }
         self.ready.push(Ready::Run, self.word_start);
+        self.decoded = self.word_start + self.word.len() as u64;
     }
 
     /// After a run was lent: the next word starts, with the rest of a cut word if there is one.
@@ -225,8 +236,8 @@ impl TextSource {
         }
     }
 
-    /// Reads one byte at offset `at`.
-    fn byte(&mut self, byte: u8, at: u64) {
+    /// Reads one byte of the file.
+    fn byte(&mut self, byte: u8) {
         match byte {
             b'\r' => return,
             b'\n' => {
@@ -238,14 +249,16 @@ impl TextSource {
                 } else if self.in_block {
                     // A blank line: the paragraph ends.
                     self.in_block = false;
-                    self.ready.push(Ready::BlockEnd, at);
+                    self.ready.push(Ready::BlockEnd, self.decoded);
                 }
+                self.decoded += 1;
                 return;
             }
             b' ' | b'\t' => {
                 if !self.word.is_empty() {
                     self.complete_word();
                 }
+                self.decoded += 1;
                 return;
             }
             _ => {}
@@ -253,7 +266,7 @@ impl TextSource {
 
         self.saw_newline = false;
         if self.word.is_empty() {
-            self.word_start = at;
+            self.word_start = self.decoded;
         }
         match (self.encoding, byte) {
             (Encoding::Utf8, _) | (_, ..0x80) => self.word.push(byte),
@@ -277,10 +290,9 @@ impl TextSource {
             if safe_len > 0 {
                 self.overflow = self.word.split_off(safe_len);
             }
-            // The rest is the last character: its UTF-8 bytes, or one byte of an 8-bit encoding.
-            let raw_len = if self.encoding == Encoding::Utf8 { self.overflow.len() } else { 1 };
-            self.overflow_start = (at + 1).saturating_sub(raw_len as u64);
             self.complete_word();
+            // The rest goes on right after the piece.
+            self.overflow_start = self.decoded;
         }
     }
 
@@ -290,7 +302,7 @@ impl TextSource {
         }
         if self.in_block {
             self.in_block = false;
-            self.ready.push(Ready::BlockEnd, self.size);
+            self.ready.push(Ready::BlockEnd, self.decoded);
         }
         self.offset = self.size;
         self.ended = true;
@@ -301,7 +313,7 @@ impl TextSource {
             Ready::Language => Event::Language(self.language.unwrap_or_default()),
             Ready::Rtl => Event::Direction(Direction::Rtl),
             Ready::BlockStart => Event::BlockStart(Block::PARAGRAPH),
-            Ready::Run => Event::Run { text: &self.word, style: InlineStyle::REGULAR },
+            Ready::Run => Event::Run { text: &self.word, style: InlineStyle::REGULAR, glue: false },
             Ready::BlockEnd => Event::BlockEnd,
         };
         Located { pos: SourcePos::at_offset(0, at), event }
@@ -330,9 +342,8 @@ impl EventSource for TextSource {
             }
             let byte = self.chunk[self.cursor];
             self.cursor += 1;
-            let at = self.offset;
             self.offset += 1;
-            self.byte(byte, at);
+            self.byte(byte);
         }
     }
 
@@ -422,17 +433,18 @@ mod tests {
     fn paragraphs_words_and_positions() {
         let text = b"\xEF\xBB\xBFLorem ipsum\r\ndolor\n \n\nsit amet";
         // The blank line ends the paragraph at its line break; the file end closes the last.
+        // Positions are in the decoded text, without the byte order mark and the carriage return.
         let expected = [
             "0:lang en",
-            "3:<p>",
-            "3:Lorem",
-            "9:ipsum",
-            "16:dolor",
-            "23:</p>",
-            "25:<p>",
-            "25:sit",
-            "29:amet",
-            "33:</p>",
+            "0:<p>",
+            "0:Lorem",
+            "6:ipsum",
+            "12:dolor",
+            "19:</p>",
+            "21:<p>",
+            "21:sit",
+            "25:amet",
+            "29:</p>",
         ];
         assert_eq!(events("words", text, usize::MAX), expected);
         // Pausing after every event changes nothing.
@@ -443,8 +455,9 @@ mod tests {
     fn legacy_encodings_are_decoded_and_long_runs_cut() {
         // "Лорем ипсум" in Windows-1251.
         let cp1251 = b"\xCB\xEE\xF0\xE5\xEC \xE8\xEF\xF1\xF3\xEC";
-        assert_eq!(events("cp1251", cp1251, 3), ["0:lang ru", "0:<p>", "0:Лорем", "6:ипсум", "11:</p>"]);
-        // 60 two-byte letters: the cut keeps whole letters and places the rest at its first byte.
+        // Positions count the decoded UTF-8: two bytes a letter.
+        assert_eq!(events("cp1251", cp1251, 3), ["0:lang ru", "0:<p>", "0:Лорем", "11:ипсум", "21:</p>"]);
+        // 60 two-byte letters: the cut keeps whole letters and places the rest right after them.
         let long = "ж".repeat(60);
         let cut = events("long", long.as_bytes(), usize::MAX);
         assert_eq!(cut[2], format!("0:{}", "ж".repeat(50)));

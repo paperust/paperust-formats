@@ -49,9 +49,10 @@ uses `FileKind` to tell which uploaded files are books.
   space; the encoding (`detect_encoding`: UTF-8 with or without a byte order mark,
   Windows-1251, KOI8-R or Windows-1252) and the language of the hyphenation patterns come from
   the first 4 KiB, the first Arabic word turns the rest right-to-left, and a run of more than
-  `MAX_WORD_BYTES` (100) bytes without white space is cut at a character boundary. Each event
-  carries the byte offset of its word in the file; between batches the source closes the file
-  and frees its 4 KiB chunk.
+  `MAX_WORD_BYTES` (100) bytes without white space is cut at a character boundary. UTF-16 is not
+  supported: such a file is read in one of the encodings above, as garbage. Each event carries
+  the offset of its word in the decoded text (UTF-8, without the byte order mark and carriage
+  returns, words in NFC); between batches the source closes the file and frees its 4 KiB chunk.
 - `Utf8Source`: text or XML in UTF-8, Windows-1251, KOI8-R or Windows-1252, from the XML
   declaration, an HTML `<meta charset>` or byte statistics; UTF-16 is not supported.
 - `ZipArchive`: stored and deflated entries (`miniz_oxide`), streamed with one 32 KiB inflate
