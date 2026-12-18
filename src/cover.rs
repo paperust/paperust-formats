@@ -1,8 +1,8 @@
-//! Covers of books and their thumbnails, kept in the book's working folder.
+//! Where the cover of a book is, and the title and author the home screen shows.
 //!
 //! Port of the cover search of the C++ firmware (`Epub::generateCoverBmp`, `Fb2::prepareCoverSource`,
-//! `Txt::generateCoverBmp`, `CoverHelpers`, `CoverLinkParser`, `home_thumbnail`). The cover is
-//! looked for, in order:
+//! `Txt::generateCoverBmp`, `CoverHelpers`, `CoverLinkParser`). The cover is looked for, in
+//! order:
 //!
 //! - an image next to the book: `<name>.jpg` (`.jpeg`, `.png`, `.bmp`), then `cover.jpg` and so
 //!   on, where the name is the file name without its extension, or for FB2 the book title;
@@ -12,17 +12,14 @@
 //!   image gives its largest picture (`<img>` or SVG `<image>`);
 //! - FB2: the `<coverpage>` image, decoded from its `<binary>` element.
 //!
-//! The cover is converted to `cover.bmp`, at most the size of the screen; the thumbnail of the
-//! home screen, `thumb.bmp`, is reduced from a black-and-white cover to fit 320 × 440.
+//! [`find_cover`] gives each image it finds to the caller's converter until one converts: what
+//! the cover becomes (its file, its size, the marks of a search that found nothing) is the
+//! caller's.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use paperust_image::{
-    BmpReader, ConvertConfig, ConvertError, THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH, convert_image, detect_format,
-    is_packed_cover, reduce_packed_cover, thumbnail_size,
-};
 use quick_xml::NsReader;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::ResolveResult;
@@ -35,12 +32,7 @@ use crate::source::{EventLimit, OpenElements, document_reader, open_book_source,
 use crate::zip::ZipArchive;
 use crate::{BookSource, Format};
 
-pub const COVER_FILE: &str = "cover.bmp";
-pub const THUMBNAIL_FILE: &str = "thumb.bmp";
-/// Left by a book without a cover image next to it (text, Markdown, HTML), so the search is not
-/// repeated; by a cover that gives no thumbnail.
-const COVER_FAILED: &str = ".cover.failed";
-const THUMBNAIL_FAILED: &str = ".thumb.failed";
+/// Where an image of an archive is copied for the converter; removed after the search.
 const SOURCE_FILE: &str = ".cover-source.tmp";
 
 /// Largest cover image taken from an EPUB book, as in C++.
@@ -77,35 +69,26 @@ const COMMON_COVER_FOLDERS: [&str; 12] = [
     "EPUB/Images/",
 ];
 
-/// What became of a request for a cover or a thumbnail.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CoverOutcome {
-    Ready(PathBuf),
-    /// The book has no usable cover.
-    Unavailable,
-    /// `should_abort` asked to stop; the next request starts again.
+/// What became of a cover search, or of the conversion of one image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverStep {
+    /// Converted: the search ends.
+    Done,
+    /// Not there, or not an image that converts: the search goes on.
+    NotFound,
+    /// `should_abort` asked to stop.
     Cancelled,
 }
 
-/// The size of a cover: the screen in its reading orientation (480 × 800 on the X4), as
-/// `CoverHelpers::convertImageToBmp` takes it. Covers are always black and white: C++ accepts
-/// only a 1-bit cover (`validateCover`), so a 2-bit one never counts there either.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoverRequest {
-    pub max_width: i32,
-    pub max_height: i32,
-}
+use CoverStep as Step;
+
+/// Converts the image file it is given into the cover; `should_abort` is the search's.
+pub type Convert<'a> = dyn FnMut(&Path, &mut dyn FnMut() -> bool) -> CoverStep + 'a;
 
 struct Search<'a> {
     work_dir: &'a Path,
-    request: CoverRequest,
+    convert: &'a mut Convert<'a>,
     should_abort: &'a mut dyn FnMut() -> bool,
-}
-
-enum Step {
-    Done,
-    NotFound,
-    Cancelled,
 }
 
 impl Search<'_> {
@@ -113,53 +96,23 @@ impl Search<'_> {
         (self.should_abort)()
     }
 
-    fn cover_path(&self) -> PathBuf {
-        self.work_dir.join(COVER_FILE)
-    }
-
     fn source_path(&self) -> PathBuf {
         self.work_dir.join(SOURCE_FILE)
     }
 
-    /// Converts the image at `input` into the cover.
+    /// Gives the image at `input` to the converter.
     fn convert(&mut self, input: &Path) -> Step {
-        let cover = self.cover_path();
-        let part = self.work_dir.join(format!("{COVER_FILE}.part"));
-        let config = ConvertConfig {
-            max_width: self.request.max_width,
-            max_height: self.request.max_height,
-            one_bit: true,
-            progressive_jpeg: true,
-        };
-        let should_abort = &mut *self.should_abort;
-        let converted = (|| -> Result<(), ConvertError> {
-            let input = BufReader::new(File::open(input)?);
-            let mut output = BufWriter::new(File::create(&part)?);
-            convert_image(input, &mut output, &config, should_abort)?;
-            output.into_inner().map_err(|error| error.into_error())?.sync_all()?;
-            Ok(())
-        })();
-        let valid = converted.is_ok() && cover_is_valid(&part, 0, 0);
-        if !valid || fs::rename(&part, &cover).is_err() {
-            let _ = fs::remove_file(&part);
-            return if self.aborted() { Step::Cancelled } else { Step::NotFound };
-        }
-        Step::Done
+        (self.convert)(input, &mut *self.should_abort)
     }
 }
 
-/// `validateBmp`: whether the file is a complete 1-bit top-down BMP within the size (0: any).
-fn cover_is_valid(path: &Path, max_width: i32, max_height: i32) -> bool {
-    let Ok(file) = File::open(path) else { return false };
-    let Ok(bitmap) = BmpReader::new(BufReader::new(file), false) else { return false };
-    is_packed_cover(&bitmap, max_width, max_height)
-}
-
+/// Whether the file starts as a JPEG, a PNG or a BMP.
 fn is_image_file(path: &Path) -> bool {
     let mut head = [0u8; 8];
     let Ok(mut file) = File::open(path) else { return false };
     let count = file.read(&mut head).unwrap_or(0);
-    detect_format(&head[..count]).is_some()
+    let head = &head[..count];
+    head.starts_with(&[0xFF, 0xD8]) || head.starts_with(b"\x89PNG\r\n\x1a\n") || head.starts_with(b"BM")
 }
 
 /// `CoverHelpers::findCoverImage`: an image named after the book, or `cover`, next to it.
@@ -567,12 +520,8 @@ pub fn book_metadata(source: &BookSource) -> BookMetadata {
             }
         }
         Some(Format::Fb2) => {
-            let mut never = || false;
-            let mut search = Search {
-                work_dir: Path::new(""),
-                request: CoverRequest { max_width: 0, max_height: 0 },
-                should_abort: &mut never,
-            };
+            let (mut never, mut no_converter) = (|| false, |_: &Path, _: &mut dyn FnMut() -> bool| Step::NotFound);
+            let mut search = Search { work_dir: Path::new(""), convert: &mut no_converter, should_abort: &mut never };
             let (description, _) = read_fb2(source, None, None, true, &mut search);
             // C++ names the book by its file until a `<book-title>` says otherwise, then trims
             // it (`isspace`, with the vertical tab) and turns line breaks into spaces. Unknown
@@ -813,96 +762,30 @@ fn file_stem(name: &str) -> &str {
     }
 }
 
-/// Makes the cover of the book, `cover.bmp` in `work_dir`, or finds the one made before.
-///
-/// As in C++, an EPUB book searches again on every request until it has a cover, while the
-/// other formats leave `.cover.failed` after a search that found nothing usable and do not
-/// search again while it is there.
-pub fn book_cover(
+/// Looks for the cover of the book and gives each image it finds, in the order of the C++
+/// firmware, to `convert` until one converts. Images inside the book are copied into `work_dir`
+/// for the converter (and an EPUB book inside an archive is unpacked there for the search); the
+/// copies are removed before it returns.
+pub fn find_cover(
     source: &BookSource,
     work_dir: &Path,
-    request: CoverRequest,
+    convert: &mut Convert<'_>,
     should_abort: &mut dyn FnMut() -> bool,
-) -> CoverOutcome {
-    let Some(format) = source.format() else { return CoverOutcome::Unavailable };
-    let mut search = Search { work_dir, request, should_abort };
+) -> CoverStep {
+    let Some(format) = source.format() else { return Step::NotFound };
+    let mut search = Search { work_dir, convert, should_abort };
+    let search = &mut search;
+    let folder = source.path.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let name = source.name();
     if format == Format::Epub {
-        epub_book_cover(source, &mut search)
-    } else {
-        marked_book_cover(source, format, &mut search)
+        return if let Some(image) = sidecar_image(&folder, file_stem(&name), search) {
+            search.convert(&image)
+        } else if search.aborted() {
+            Step::Cancelled
+        } else {
+            epub_cover(source, search)
+        };
     }
-}
-
-/// `finish` of `Epub::generateCoverBmp`, and the end of the others: a cover made while a stop
-/// was asked for is thrown away.
-fn finish(search: &mut Search, step: Step) -> Step {
-    let cover = search.cover_path();
-    if search.aborted() {
-        let _ = fs::remove_file(&cover);
-        return Step::Cancelled;
-    }
-    match step {
-        Step::Done if cover_is_valid(&cover, 0, 0) => Step::Done,
-        Step::Cancelled => Step::Cancelled,
-        _ => Step::NotFound,
-    }
-}
-
-fn outcome(search: &Search, step: Step) -> CoverOutcome {
-    match step {
-        Step::Done => CoverOutcome::Ready(search.cover_path()),
-        Step::NotFound => CoverOutcome::Unavailable,
-        Step::Cancelled => CoverOutcome::Cancelled,
-    }
-}
-
-/// `Epub::generateCoverBmp`.
-fn epub_book_cover(source: &BookSource, search: &mut Search) -> CoverOutcome {
-    if search.aborted() {
-        return CoverOutcome::Cancelled;
-    }
-    if fs::create_dir_all(search.work_dir).is_err() {
-        return CoverOutcome::Unavailable;
-    }
-    let cover = search.cover_path();
-    if cover_is_valid(&cover, 0, 0) {
-        return CoverOutcome::Ready(cover);
-    }
-    let _ = fs::remove_file(&cover);
-    let folder = source.path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let name = source.name();
-    let step = if let Some(image) = sidecar_image(&folder, file_stem(&name), search) {
-        search.convert(&image)
-    } else if search.aborted() {
-        Step::Cancelled
-    } else {
-        epub_cover(source, search)
-    };
-    let step = finish(search, step);
-    if let Step::Done = step {
-        // A new cover may give the thumbnail that failed before.
-        let _ = fs::remove_file(search.work_dir.join(THUMBNAIL_FAILED));
-    }
-    outcome(search, step)
-}
-
-/// `Fb2::generateCoverBmp`, `Txt::generateCoverBmp` and the like.
-fn marked_book_cover(source: &BookSource, format: Format, search: &mut Search) -> CoverOutcome {
-    let cover = search.cover_path();
-    let marker = search.work_dir.join(COVER_FAILED);
-    if cover_is_valid(&cover, 0, 0) {
-        let _ = fs::remove_file(&marker);
-        return CoverOutcome::Ready(cover);
-    }
-    let _ = fs::remove_file(&cover);
-    if marker.exists() {
-        return CoverOutcome::Unavailable;
-    }
-    if fs::create_dir_all(search.work_dir).is_err() {
-        return CoverOutcome::Unavailable;
-    }
-    let folder = source.path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    let name = source.name();
     let mut stem = file_stem(&name).to_string();
     let mut cover_id = None;
     if format == Format::Fb2 {
@@ -934,17 +817,7 @@ fn marked_book_cover(source: &BookSource, format: Format, search: &mut Search) -
     if let Some(temporary) = temporary {
         let _ = fs::remove_file(temporary);
     }
-    let step = finish(search, step);
-    match step {
-        Step::Done => {
-            let _ = fs::remove_file(&marker);
-        }
-        Step::NotFound => {
-            let _ = File::create(&marker);
-        }
-        Step::Cancelled => {}
-    }
-    outcome(search, step)
+    step
 }
 
 fn epub_cover(source: &BookSource, search: &mut Search) -> Step {
@@ -972,62 +845,6 @@ fn epub_cover(source: &BookSource, search: &mut Search) -> Step {
     let _ = fs::remove_file(search.source_path());
     let _ = fs::remove_file(&unpacked);
     step
-}
-
-/// Makes the home-screen thumbnail of the book, `thumb.bmp` in `work_dir`, from its cover, or
-/// finds the one made before: `home_thumbnail::generateFromCover` after the cover.
-pub fn book_thumbnail(
-    source: &BookSource,
-    work_dir: &Path,
-    request: CoverRequest,
-    should_abort: &mut dyn FnMut() -> bool,
-) -> CoverOutcome {
-    let thumbnail = work_dir.join(THUMBNAIL_FILE);
-    let marker = work_dir.join(THUMBNAIL_FAILED);
-    if cover_is_valid(&thumbnail, THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT) {
-        let _ = fs::remove_file(&marker);
-        return CoverOutcome::Ready(thumbnail);
-    }
-    let cover = match book_cover(source, work_dir, request, should_abort) {
-        CoverOutcome::Ready(cover) => cover,
-        other => return other,
-    };
-    if marker.exists() {
-        return CoverOutcome::Unavailable;
-    }
-    if should_abort() {
-        return CoverOutcome::Cancelled;
-    }
-    let part = work_dir.join(format!("{THUMBNAIL_FILE}.part"));
-    let reduced = (|| -> Result<(), ConvertError> {
-        let mut bitmap = BmpReader::new(BufReader::new(File::open(&cover)?), false)?;
-        if !is_packed_cover(&bitmap, 0, 0) {
-            return Err(ConvertError::Unsupported);
-        }
-        let (width, height) = thumbnail_size(bitmap.width(), bitmap.height());
-        if (width, height) == (bitmap.width(), bitmap.height()) {
-            fs::copy(&cover, &part)?;
-            return Ok(());
-        }
-        let mut output = BufWriter::new(File::create(&part)?);
-        reduce_packed_cover(&mut bitmap, &mut output, width, height, should_abort)?;
-        output.into_inner().map_err(|error| error.into_error())?.sync_all()?;
-        Ok(())
-    })();
-    if matches!(reduced, Err(ConvertError::Aborted)) || should_abort() {
-        let _ = fs::remove_file(&part);
-        return CoverOutcome::Cancelled;
-    }
-    if reduced.is_ok()
-        && cover_is_valid(&part, THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT)
-        && fs::rename(&part, &thumbnail).is_ok()
-    {
-        let _ = fs::remove_file(&marker);
-        return CoverOutcome::Ready(thumbnail);
-    }
-    let _ = fs::remove_file(&part);
-    let _ = File::create(&marker);
-    CoverOutcome::Unavailable
 }
 
 #[cfg(test)]
