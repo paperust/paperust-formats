@@ -81,28 +81,30 @@ enum Ready {
 
 /// The events one byte makes, at most four (the end of the file: a paragraph opens, turns
 /// right-to-left, gets its last word and closes), in a ring that needs no heap.
+/// Positions are kept as the `u32` of [`SourcePos`], which saturates.
 #[derive(Debug, Clone, Copy)]
 struct Queue {
-    items: [(Ready, u64); 4],
-    head: usize,
-    len: usize,
+    items: [(Ready, u32); 4],
+    head: u8,
+    len: u8,
 }
 
 impl Queue {
     const EMPTY: Self = Self { items: [(Ready::BlockEnd, 0); 4], head: 0, len: 0 };
 
     fn push(&mut self, ready: Ready, at: u64) {
-        debug_assert!(self.len < self.items.len(), "more events for one byte than the queue holds");
-        self.items[(self.head + self.len) % self.items.len()] = (ready, at);
-        self.len = (self.len + 1).min(self.items.len());
+        let size = self.items.len() as u8;
+        debug_assert!(self.len < size, "more events for one byte than the queue holds");
+        self.items[usize::from((self.head + self.len) % size)] = (ready, u32::try_from(at).unwrap_or(u32::MAX));
+        self.len = (self.len + 1).min(size);
     }
 
-    fn pop(&mut self) -> Option<(Ready, u64)> {
+    fn pop(&mut self) -> Option<(Ready, u32)> {
         if self.len == 0 {
             return None;
         }
-        let item = self.items[self.head];
-        self.head = (self.head + 1) % self.items.len();
+        let item = self.items[usize::from(self.head)];
+        self.head = (self.head + 1) % self.items.len() as u8;
         self.len -= 1;
         Some(item)
     }
@@ -136,11 +138,11 @@ pub struct TextSource {
     /// word stays here while its run is lent, and is cleared at the next pull.
     word: Vec<u8>,
     word_start: u64,
-    /// The word is lent as a run.
+    /// The bytes at the start of `word` that make the queued run; the rest of a cut word follows
+    /// them and goes on once the run is lent.
+    run_len: usize,
+    /// The run is lent.
     lent: bool,
-    /// The rest of a cut word, which goes on once the piece before it is lent; rarely used.
-    overflow: Vec<u8>,
-    overflow_start: u64,
     ready: Queue,
 }
 
@@ -164,9 +166,8 @@ impl TextSource {
             decoded: 0,
             word: Vec::new(),
             word_start: 0,
+            run_len: 0,
             lent: false,
-            overflow: Vec::new(),
-            overflow_start: 0,
             ready: Queue::EMPTY,
         }
     }
@@ -222,18 +223,17 @@ impl TextSource {
             self.ready.push(Ready::Rtl, self.word_start);
         }
         self.ready.push(Ready::Run, self.word_start);
+        self.run_len = self.word.len();
         self.decoded = self.word_start + self.word.len() as u64;
     }
 
-    /// After a run was lent: the next word starts, with the rest of a cut word if there is one.
+    /// After a run was lent: the next word starts, with the rest of a cut word if there is one,
+    /// right after the piece.
     fn release(&mut self) {
         self.lent = false;
-        self.word.clear();
-        if !self.overflow.is_empty() {
-            self.word.append(&mut self.overflow);
-            self.overflow = Vec::new();
-            self.word_start = self.overflow_start;
-        }
+        self.word.drain(..self.run_len);
+        self.run_len = 0;
+        self.word_start = self.decoded;
     }
 
     /// Reads one byte of the file.
@@ -287,12 +287,10 @@ impl TextSource {
             if safe_len > 0 && self.word[safe_len - 1] >= 0xC0 {
                 safe_len -= 1;
             }
-            if safe_len > 0 {
-                self.overflow = self.word.split_off(safe_len);
-            }
+            // The piece is normalized on its own; the rest waits behind it.
+            let rest = if safe_len > 0 { self.word.split_off(safe_len) } else { Vec::new() };
             self.complete_word();
-            // The rest goes on right after the piece.
-            self.overflow_start = self.decoded;
+            self.word.extend_from_slice(&rest);
         }
     }
 
@@ -308,15 +306,15 @@ impl TextSource {
         self.ended = true;
     }
 
-    fn lend(&self, ready: Ready, at: u64) -> Located<'_> {
+    fn lend(&self, ready: Ready, at: u32) -> Located<'_> {
         let event = match ready {
             Ready::Language => Event::Language(self.language.unwrap_or_default()),
             Ready::Rtl => Event::Direction(Direction::Rtl),
             Ready::BlockStart => Event::BlockStart(Block::PARAGRAPH),
-            Ready::Run => Event::Run { text: &self.word, style: InlineStyle::REGULAR, glue: false },
+            Ready::Run => Event::Run { text: &self.word[..self.run_len], style: InlineStyle::REGULAR, glue: false },
             Ready::BlockEnd => Event::BlockEnd,
         };
-        Located { pos: SourcePos::at_offset(0, at), event }
+        Located { pos: SourcePos::new(0, at), event }
     }
 }
 
@@ -348,9 +346,14 @@ impl EventSource for TextSource {
     }
 
     fn pause(&mut self) {
+        if self.lent {
+            self.release();
+        }
         self.file = None;
         self.chunk = Vec::new();
         (self.filled, self.cursor) = (0, 0);
+        // Between batches the word buffer is empty, unless a cut word waits.
+        self.word.shrink_to_fit();
     }
 
     fn progress(&self) -> Progress {
