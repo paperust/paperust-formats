@@ -58,8 +58,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "html_chapter"
-path = "fuzz_targets/html_chapter.rs"
+name = "html"
+path = "fuzz_targets/html.rs"
 test = false
 doc = false
 bench = false

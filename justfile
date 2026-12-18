@@ -25,7 +25,7 @@ bless:
 books:
     PAPERUST_HYPHEN_DIR="{{siblings}}/paperust-hyphen" python3 tools/gen_books.py
 
-fuzz_targets := "zip fb2 markdown txt html_normalizer html_chapter opf toc css epub"
+fuzz_targets := "zip fb2 markdown txt html_normalizer html opf toc css epub"
 
 # cargo-fuzz wants nightly; RUSTC_BOOTSTRAP lets the stable rustc of the dev shell take its flags.
 # Without a sanitizer: the crates have no unsafe code, the fuzzer looks for panics, hangs and

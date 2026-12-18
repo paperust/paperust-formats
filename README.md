@@ -286,7 +286,7 @@ blessed: a change that alters them updates them by hand, with the reason.
 ## Fuzzing
 
 `fuzz/` is a separate cargo-fuzz workspace with ten targets: `zip`, `fb2`, `markdown`, `txt`,
-`html_normalizer`, `html_chapter`, `opf`, `toc`, `css` and `epub`. The book targets open the
+`html_normalizer`, `html`, `opf`, `toc`, `css` and `epub`. The book targets open the
 input as a file of their format and read it in batches, as the reader does.
 
 ```sh
