@@ -246,62 +246,98 @@ fn html_books_open_from_files_and_archives() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// An EPUB book of the documents `<name>.xhtml` in this order, with a table of contents of
+/// `toc`; documents named `gone*` are in the spine only.
+fn epub_book(path: &Path, docs: &[(&str, &str)], toc: &[&str]) {
+    let manifest: String = docs
+        .iter()
+        .map(|(name, _)| format!("<item id=\"{name}\" href=\"{name}.xhtml\" media-type=\"application/xhtml+xml\"/>"))
+        .collect();
+    let spine: String = docs.iter().map(|(name, _)| format!("<itemref idref=\"{name}\"/>")).collect();
+    let nav: String = toc.iter().map(|href| format!("<li><a href=\"{href}\">{href}</a></li>")).collect();
+    let mut files: Vec<(String, String)> = vec![
+        ("mimetype".into(), "application/epub+zip".into()),
+        (
+            "META-INF/container.xml".into(),
+            r#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#.into(),
+        ),
+        (
+            "content.opf".into(),
+            format!(
+                "<package><metadata><dc:language>en</dc:language></metadata><manifest>{manifest}<item \
+                 id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\
+                 </manifest><spine>{spine}</spine></package>"
+            ),
+        ),
+        ("nav.xhtml".into(), format!("<html><body><nav epub:type=\"toc\"><ol>{nav}</ol></nav></body></html>")),
+    ];
+    for (name, body) in docs.iter().filter(|(name, _)| !name.starts_with("gone")) {
+        files.push((format!("{name}.xhtml"), format!("<html><body>{body}</body></html>")));
+    }
+    let stored: Vec<(&str, &[u8])> = files.iter().map(|(name, text)| (name.as_str(), text.as_bytes())).collect();
+    std::fs::write(path, common::zip_stored(&stored)).unwrap();
+}
+
+/// The chapters of an EPUB book as `(title, page)`, and its page count.
+fn chapters(path: &Path, first_batch: u32) -> (Vec<(String, u32)>, usize) {
+    let (pages, parser) = paginate_with(HtmlBook::epub(path, config(), None), first_batch);
+    (parser.sections().iter().map(|section| (section.title.clone(), section.page)).collect(), pages.len())
+}
+
 #[test]
 fn table_of_contents_fragments_take_the_page_of_their_first_content() {
     let dir = std::env::temp_dir().join(format!("paperust-html-anchors-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let paragraph = "<p>Text of the paragraph, long enough to fill a few lines of the page when repeated.</p>";
     let html = format!(
-        "<html><body><h1 id=\"top\">Top</h1>{}<div id=\"middle\"></div>{}<h2 id=\"end\">End</h2><span \
-         id=\"last\"></span></body></html>",
+        "<h1 id=\"top\">Top</h1>{}<div id=\"middle\"></div>{}<h2 id=\"end\">End</h2><span id=\"last\"></span>",
         paragraph.repeat(40),
         paragraph.repeat(40)
     );
-    let toc: String = ["top", "middle", "end", "last", "absent"]
-        .map(|id| format!("<li><a href=\"doc.xhtml#{id}\">{id}</a></li>"))
-        .concat();
-    let files: [(&str, String); 5] = [
-        ("mimetype", "application/epub+zip".into()),
-        (
-            "META-INF/container.xml",
-            r#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#.into(),
-        ),
-        (
-            "content.opf",
-            "<package><metadata><dc:language>en</dc:language></metadata><manifest><item id=\"d\" \
-             href=\"doc.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"nav\" href=\"nav.xhtml\" \
-             media-type=\"application/xhtml+xml\" properties=\"nav\"/></manifest><spine><itemref \
-             idref=\"d\"/></spine></package>"
-                .into(),
-        ),
-        ("nav.xhtml", format!("<html><body><nav epub:type=\"toc\"><ol>{toc}</ol></nav></body></html>")),
-        ("doc.xhtml", html),
-    ];
-    let stored: Vec<(&str, &[u8])> = files.iter().map(|(name, text)| (*name, text.as_bytes())).collect();
-    std::fs::write(dir.join("book.epub"), common::zip_stored(&stored)).unwrap();
-    let (pages, parser) = paginate_with(HtmlBook::epub(dir.join("book.epub"), config(), None), 2);
+    let toc = ["doc.xhtml#top", "doc.xhtml#middle", "doc.xhtml#end", "doc.xhtml#last", "doc.xhtml#absent"];
+    epub_book(&dir.join("book.epub"), &[("doc", &html)], &toc);
+    let (pages, _) = paginate_with(HtmlBook::epub(dir.join("book.epub"), config(), None), 2);
     let page_of = |text: &str| {
         pages.iter().position(|page| {
             page.lines().any(|(line, ..)| line.words.iter().any(|word| String::from_utf8_lossy(&word.text) == text))
         })
     };
-    let sections: Vec<(&str, u32)> =
-        parser.sections().iter().map(|section| (section.title.as_str(), section.page)).collect();
+    let (sections, count) = chapters(&dir.join("book.epub"), 2);
     let middle = sections[1].1;
-    assert!(middle > 0 && middle < pages.len() as u32 - 1, "{middle} of {}", pages.len());
+    assert!(middle > 0 && middle < count as u32 - 1, "{middle} of {count}");
     let end = page_of("End").unwrap() as u32;
-    assert_eq!(
-        sections,
-        [
-            ("top", 0),
-            ("middle", middle),
-            ("end", end),
-            // An id with nothing after it takes the last page of its document.
-            ("last", pages.len() as u32 - 1),
-            // One that is not in the document takes its first page.
-            ("absent", 0),
-        ]
-    );
+    let expected = [
+        ("doc.xhtml#top", 0),
+        ("doc.xhtml#middle", middle),
+        ("doc.xhtml#end", end),
+        // An id with nothing after it takes the last page of its document.
+        ("doc.xhtml#last", count as u32 - 1),
+        // One that is not in the document takes its first page.
+        ("doc.xhtml#absent", 0),
+    ];
+    assert_eq!(sections, expected.map(|(title, page)| (title.to_string(), page)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn chapters_of_missing_documents_take_the_next_start_and_never_pass_the_last_page() {
+    let dir = std::env::temp_dir().join(format!("paperust-html-gone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("book.epub");
+    let long = "<p>Text of the paragraph, long enough to fill a few lines of the page when repeated.</p>".repeat(60);
+    let docs = [("a", long.as_str()), ("gone", ""), ("b", "<p id=\"x\">b</p>"), ("gone2", "")];
+    // A fragment into a missing document holds back no chapter after it; it starts where the
+    // next document does. A chapter of a missing last document is on the last page, not past it.
+    let toc = ["a.xhtml", "gone.xhtml#z", "b.xhtml#x", "gone2.xhtml", "gone2.xhtml#y"];
+    epub_book(&path, &docs, &toc);
+    for batch in [0, 1, 5] {
+        let (sections, count) = chapters(&path, batch);
+        let (b, last) = (count as u32 - 1, count as u32 - 1);
+        let expected =
+            [("a.xhtml", 0), ("gone.xhtml#z", b), ("b.xhtml#x", b), ("gone2.xhtml", last), ("gone2.xhtml#y", last)];
+        assert_eq!(sections, expected.map(|(title, page)| (title.to_string(), page)), "batch {batch}");
+        assert!(count > 2, "{count} pages");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -77,8 +77,9 @@ impl HtmlBook {
     /// The first page of the document `spine`, once the paginator reached it or went past it.
     fn document_start(&self, spine: u16, finished: bool) -> Option<u32> {
         let paginator = self.book.paginator();
-        // A document without events (missing, unreadable) starts where the next one does.
-        paginator.part_start(spine).or_else(|| finished.then(|| paginator.page_count()))
+        // A document without events (missing, unreadable) starts where the next one does, and
+        // one after the last on the last page.
+        paginator.part_start(spine).or_else(|| finished.then(|| paginator.page_count().saturating_sub(1)))
     }
 
     /// Gives out the entries of the table of contents whose pages are known, in their order.
@@ -107,8 +108,8 @@ impl HtmlBook {
             let page = match &entry.fragment {
                 None => self.document_start(spine, finished),
                 // An id is known once its document is laid out to its end; a document missing
-                // from the archive never is.
-                Some(_) if book.entries[usize::from(spine)].is_none() => None,
+                // from the archive never is, and its entries take where it would start.
+                Some(_) if book.entries[usize::from(spine)].is_none() => self.document_start(spine, finished),
                 Some(_) if !finished && paginator.parts_done() <= spine => None,
                 Some(fragment) => {
                     let earlier = book.toc[..self.entries_done]
@@ -118,7 +119,12 @@ impl HtmlBook {
                     anchor.or_else(|| self.document_start(spine, true))
                 }
             };
-            let Some(page) = page else { break };
+            let Some(mut page) = page else { break };
+            if finished {
+                // No chapter starts past the last page (an anchor bound to the empty end of a
+                // book).
+                page = page.min(paginator.page_count().saturating_sub(1));
+            }
             self.sections.push(Section { page, title: entry.title.clone() });
             self.entries_done += 1;
         }

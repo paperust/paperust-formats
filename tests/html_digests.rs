@@ -854,7 +854,7 @@ const DIGESTS: &[(&str, u64)] = &[
     ("random 27.epub", 0x1ad6043b90585b89),
     ("random 28.epub", 0xe8a7c5fdbba8b879),
     ("random 29.epub", 0x83c5c0a578ae5148),
-    ("many.epub", 0xe217e19d4140d35c),
+    ("many.epub", 0x3b65507561410191),
     ("many without toc.epub", 0xc4637ab95ad6d80e),
     ("too much css.epub", 0xbe65117f150adbf3),
     ("random book 0.epub", 0xdb8ff3651a2838f2),
