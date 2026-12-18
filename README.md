@@ -9,9 +9,9 @@ bounded memory and resumable at any event; it knows nothing of fonts, pages or l
 (`docs/DOC_IR.md` of the paperust repository). The pictures of a book go to the `ImageSink` the
 caller gives. [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app)
 lays the events out with the `Paginator` of
-[paperust-layout](https://github.com/paperust/paperust-layout) and converts the pictures with
-[paperust-image](https://github.com/paperust/paperust-image). The crate also reads zip archives,
-finds covers and makes home-screen thumbnails, which paperust-app shows, and
+[paperust-layout](https://github.com/paperust/paperust-layout) and converts the pictures and
+covers with [paperust-image](https://github.com/paperust/paperust-image). The crate also reads
+zip archives, finds the cover of a book and reads its title and author, and
 [paperust-net](https://github.com/paperust/paperust-net) uses `FileKind` to tell which uploaded
 files are books.
 
@@ -101,10 +101,12 @@ files are books.
   (an EPUB entry of type JPEG, PNG or BMP by its extension, in 4 KiB pieces; a decoded FB2
   `<binary>`; at most 16 MiB of either). A picture the sink shows is an `Image` event, one it
   finds broken a `[Image]` or `[Image: alt text]` placeholder, one too small to see nothing.
-- `cover`: `book_cover` makes `cover.bmp` (1-bit, at most `CoverRequest` in size) from an image
-  next to the book, the EPUB cover declarations, cover pages and usual paths, or the FB2
-  `<coverpage>`; `book_thumbnail` reduces it to `thumb.bmp` (at most 320 x 440);
-  `book_metadata` reads the title and author.
+- `cover`: `find_cover` looks for the cover in the order of the C++ firmware (an image next to
+  the book, named after it or `cover`; the EPUB cover declarations, cover pages, whose largest
+  picture comes first, the landmarks and the usual paths; the FB2 `<coverpage>`, decoded from
+  its `<binary>`) and gives each image it finds to the caller's converter until one converts
+  (`CoverStep`); images inside the book are copied into the working folder for it and removed
+  after. `book_metadata` reads the title and author.
 - Every source is resumable: a consumer may pause it after any event and go on later, and
   `should_abort` is polled during long work.
 
@@ -140,7 +142,7 @@ a shortened book, never in a panic or unbounded memory.
 use std::path::Path;
 
 use paperust_doc::{Event, EventSource};
-use paperust_formats::cover::{CoverOutcome, CoverRequest, book_cover};
+use paperust_formats::cover::{CoverStep, find_cover};
 use paperust_formats::{BookSource, Chapters};
 
 // The working folder of the book: unpacked entries.
@@ -160,10 +162,17 @@ while let Some(located) = book.events.next_event()? {
 assert!(matches!(book.events.chapters(), Chapters::Events));
 println!("{words} runs, {:?}", book.events.progress());
 
-let request = CoverRequest { max_width: 480, max_height: 800 };
-if let CoverOutcome::Ready(path) = book_cover(&source, work_dir, request, &mut || false) {
-    println!("cover: {}", path.display());
-}
+// The cover: the first image the converter takes.
+let step = find_cover(
+    &source,
+    work_dir,
+    &mut |image, _should_abort| match std::fs::copy(image, work_dir.join("cover.img")) {
+        Ok(_) => CoverStep::Done,
+        Err(_) => CoverStep::NotFound,
+    },
+    &mut || false,
+);
+println!("cover: {step:?}");
 ```
 
 ## Building and testing
@@ -207,7 +216,7 @@ configuration and runs `nix develop -c just check`.
   deep nesting, a "billion laughs" FB2, huge and many-rule style sheets, spine loops, long words
   and names, UTF-16 files. `tests/hostile.rs` reads them.
 - `testdata/images`: copies of five test images of paperust-image; `images.epub` and
-  `images.fb2` embed them and `tests/cover.rs` reads them.
+  `images.fb2` embed them and `tests/cover.rs` finds them as covers.
 - `tests/corpus/mod.rs`: the books of the tests: every book of each format in `testdata/books`
   (also inside archives), and generated ones that reach the corners of each format: 45 texts
   (paragraphs around the 512-word window, Arabic, CJK, legacy encodings, long runs, broken UTF-8,
@@ -252,10 +261,9 @@ inputs go to `fuzz/corpus/<target>`, findings to `fuzz/artifacts/<target>`, logs
 
 Depends on (normal dependencies):
 [paperust-doc](https://github.com/paperust/paperust-doc),
-[paperust-text](https://github.com/paperust/paperust-text),
-[paperust-image](https://github.com/paperust/paperust-image) (covers and thumbnails only).
-Not on paperust-layout, paperust-fonts or paperust-hyphen: the layout is the caller's. The fuzz
-workspace also uses paperust-doc.
+[paperust-text](https://github.com/paperust/paperust-text).
+Not on paperust-layout, paperust-fonts, paperust-hyphen or paperust-image: the layout and the
+conversion of pictures and covers are the caller's. The fuzz workspace also uses paperust-doc.
 
 Used by [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) and
 [paperust-net](https://github.com/paperust/paperust-net).

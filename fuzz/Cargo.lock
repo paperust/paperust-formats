@@ -100,7 +100,6 @@ version = "0.0.0"
 dependencies = [
  "miniz_oxide",
  "paperust-doc",
- "paperust-image",
  "paperust-text",
  "quick-xml",
 ]
@@ -113,10 +112,6 @@ dependencies = [
  "paperust-doc",
  "paperust-formats",
 ]
-
-[[package]]
-name = "paperust-image"
-version = "0.0.0"
 
 [[package]]
 name = "paperust-text"
@@ -145,6 +140,10 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[patch.unused]]
 name = "paperust-fonts"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-image"
 version = "0.0.0"
 
 [[patch.unused]]

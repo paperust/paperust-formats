@@ -33,14 +33,9 @@ version = "0.0.0"
 dependencies = [
  "miniz_oxide",
  "paperust-doc",
- "paperust-image",
  "paperust-text",
  "quick-xml",
 ]
-
-[[package]]
-name = "paperust-image"
-version = "0.0.0"
 
 [[package]]
 name = "paperust-text"
@@ -57,6 +52,10 @@ dependencies = [
 
 [[patch.unused]]
 name = "paperust-fonts"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-image"
 version = "0.0.0"
 
 [[patch.unused]]
