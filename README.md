@@ -202,8 +202,11 @@ The tests of this crate read only its own `testdata`; they read no `PAPERUST_*_D
 need no fonts. paperust-app reads the books of this repository through `PAPERUST_FORMATS_DIR`,
 and includes `tests/corpus/mod.rs` in its page and cover tests.
 
-CI (`.github/workflows/check.yaml`) checks out this repository alone, gives git `SIBLINGS_TOKEN`
-for the fetch of paperust-doc and paperust-text, and runs `nix develop -c just check`.
+CI (`.github/workflows/check.yaml`) checks out this repository alone and fetches the
+dependencies in a step of their own (`cargo fetch`, which records the current commits of
+paperust-doc and paperust-text in the job's lock), the only one that gets `SIBLINGS_TOKEN`,
+through git's environment variables; then `nix develop -c just check` runs offline
+(`CARGO_NET_OFFLINE=true`) with no token.
 
 ## Test data
 
