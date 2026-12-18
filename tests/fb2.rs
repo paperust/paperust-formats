@@ -1,12 +1,22 @@
-//! Compares FB2 pagination with its snapshots (`testdata/golden/pages/*.fb2.txt`).
+//! FB2: the pages of `reference.fb2`, `scripts.fb2` and `images.fb2` against their snapshots
+//! (`testdata/golden/pages/*.fb2.txt`), the chapters, the pictures, and the pages of every FB2
+//! book of the test books (also inside archives) and of a set of generated books, in several
+//! layouts (with and without pictures) and batch sizes, against their digests. A digest covers
+//! every batch: its pages byte for byte in their debug form (every word, position, style, source
+//! index and picture), its result, `has_more_content`, `progress` and the chapters. The digests
+//! are those of `Fb2Source` and the paginator when they replaced `Fb2Parser`, the FB2 page filler
+//! before them; the two were compared batch by batch, and agreed wherever the old parser's pages
+//! did not depend on the batch size.
 
 mod common;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use common::reader_family;
+
 use paperust_fonts::Style;
-use paperust_formats::{BookSource, Fb2Source};
+use paperust_formats::{BookSource, Fb2Source, ZipArchive};
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, LongBlocks, Page, PageElement, Paginated, RenderConfig};
 use paperust_text::Codepoints;
 
@@ -27,6 +37,95 @@ fn config() -> RenderConfig {
         viewport_width: 464,
         viewport_height: 765,
     }
+}
+
+/// The layouts compared: the snapshot's, and every setting that changes the page filling, three
+/// of them with pictures.
+fn configs() -> Vec<RenderConfig> {
+    let base = config();
+    vec![
+        base.clone(),
+        RenderConfig { show_images: true, ..base.clone() },
+        RenderConfig { indent_level: 2, spacing_level: 3, show_images: true, ..base.clone() },
+        RenderConfig { indent_level: 3, paragraph_alignment: BlockStyle::Left, hyphenation: false, ..base.clone() },
+        RenderConfig { indent_level: 1, paragraph_alignment: BlockStyle::Center, spacing_level: 0, ..base.clone() },
+        RenderConfig {
+            paragraph_alignment: BlockStyle::Right,
+            line_compression: 1.2,
+            viewport_width: 300,
+            viewport_height: 401,
+            show_images: true,
+            ..base
+        },
+    ]
+}
+
+/// Batch sizes: as the reader's page cache asks (5, then 50 from 30 pages on), one page, a few,
+/// and everything at once.
+#[derive(Clone, Copy, Debug)]
+enum Schedule {
+    Reader,
+    Fixed(u32),
+}
+
+impl Schedule {
+    fn next(self, pages: usize) -> u32 {
+        match self {
+            Schedule::Reader if pages >= 30 => 50,
+            Schedule::Reader => 5,
+            Schedule::Fixed(size) => size,
+        }
+    }
+}
+
+const SCHEDULES: [Schedule; 4] = [Schedule::Reader, Schedule::Fixed(1), Schedule::Fixed(3), Schedule::Fixed(0)];
+
+/// Everything a batch tells the reader, as text, with the picture folder `work` written `<work>`.
+fn run(parser: &mut dyn ContentParser, schedule: Schedule, work: &Path) -> String {
+    let measure = FontMeasure::new(reader_family());
+    let mut out = String::new();
+    let mut pages = 0usize;
+    let mut batches = 0;
+    writeln!(out, "start {:?} {}", parser.progress(), parser.has_more_content()).unwrap();
+    while parser.has_more_content() {
+        let mut batch = Vec::new();
+        let ok = parser.parse_pages(&measure, &mut |page| batch.push(page), schedule.next(pages), &mut || false);
+        pages += batch.len();
+        writeln!(out, "batch {ok} {:?} {} {:?}", parser.progress(), parser.has_more_content(), parser.sections())
+            .unwrap();
+        for page in batch {
+            writeln!(out, "{page:?}").unwrap();
+        }
+        batches += 1;
+        assert!(batches < 100_000, "no progress");
+        if !ok {
+            break;
+        }
+    }
+    out.replace(&*work.to_string_lossy(), "<work>")
+}
+
+/// A book of the test: a file, or an entry of an archive.
+struct Book {
+    name: String,
+    path: PathBuf,
+    entry: Option<String>,
+}
+
+/// A run in a fresh working folder, so that every run converts its pictures itself.
+fn fresh(work: &Path) {
+    let _ = std::fs::remove_dir_all(work);
+    std::fs::create_dir_all(work).unwrap();
+}
+
+fn new_run(book: &Book, config: &RenderConfig, schedule: Schedule, work: &Path) -> String {
+    fresh(work);
+    let source = match &book.entry {
+        Some(entry) => BookSource::zip_entry(&book.path, entry.clone()),
+        None => BookSource::file(&book.path),
+    };
+    let mut parser = paperust_formats::open(&source, config.clone(), work).unwrap();
+    run(parser.as_mut(), schedule, work)
 }
 
 /// The parser of the reader for the book `entry` of the archive at `path`, or the file at `path`,
@@ -409,3 +508,523 @@ fn a_request_to_stop_ends_the_batch_at_a_picture() {
         .unwrap_or_default();
     assert!(left.iter().all(|name| !name.to_string_lossy().starts_with(".tmp")), "{left:?}");
 }
+
+fn books() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/books"))
+}
+
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("paperust-fb2-digests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn is_fb2(name: &str) -> bool {
+    name.to_lowercase().ends_with(".fb2")
+}
+
+/// The FB2 books of the test books, with the FB2 entries of their archives.
+fn sample_books() -> Vec<Book> {
+    let mut found = Vec::new();
+    let mut pending = vec![books()];
+    while let Some(folder) = pending.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path.strip_prefix(books()).unwrap().display().to_string();
+            if path.is_dir() {
+                pending.push(path);
+            } else if is_fb2(&name) {
+                found.push(Book { name, path, entry: None });
+            } else if let Some(archive) = name.ends_with(".zip").then(|| ZipArchive::open(&path).ok()).flatten() {
+                for entry in archive.entries() {
+                    if is_fb2(&entry.name) {
+                        let name = format!("{name}:{}", entry.name);
+                        found.push(Book { name, path: path.clone(), entry: Some(entry.name.clone()) });
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A small deterministic generator.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % below
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let value = u32::from(bytes[0]) << 16 | u32::from(bytes[1]) << 8 | u32::from(bytes[2]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(char::from(ALPHABET[(value >> (18 - 6 * index) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+        if out.len() % 77 == 76 {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A grey PNG of `width` by `height`, stored without compression.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let chunk = |kind: &[u8], data: &[u8], out: &mut Vec<u8>| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend(data);
+        out.extend(&body);
+        out.extend(common::crc32(&body).to_be_bytes());
+    };
+    let mut raw = Vec::new();
+    for row in 0..height {
+        raw.push(0);
+        raw.extend((0..width).map(|column| ((row * 7 + column * 3) % 256) as u8));
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (index, block) in blocks.iter().enumerate() {
+        zlib.push(u8::from(index + 1 == blocks.len()));
+        zlib.extend((block.len() as u16).to_le_bytes());
+        zlib.extend((!(block.len() as u16)).to_le_bytes());
+        zlib.extend(*block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend((b << 16 | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 0, 0, 0, 0]);
+    chunk(b"IHDR", &header, &mut out);
+    chunk(b"IDAT", &zlib, &mut out);
+    chunk(b"IEND", &[], &mut out);
+    out
+}
+
+/// The binaries of the generated books: a small picture, a tall one, one too small to show, one
+/// that is no picture, and a JPEG of the test images.
+fn binaries() -> String {
+    let jpeg = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/images/jpeg444.jpg")).unwrap();
+    [
+        ("pic", "image/png", png(120, 80)),
+        ("tall", "image/png", png(90, 700)),
+        ("tiny", "image/png", png(8, 8)),
+        ("bad", "image/png", b"not a picture at all".to_vec()),
+        ("photo.jpg", "image/jpeg", jpeg),
+    ]
+    .iter()
+    .map(|(id, kind, data)| format!("<binary id=\"{id}\" content-type=\"{kind}\">{}</binary>", base64(data)))
+    .collect()
+}
+
+/// A book of `body`, with notes and the binaries after it.
+fn book(body: &str, binaries: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\" \
+         xmlns:l=\"http://www.w3.org/1999/xlink\"><description><title-info><book-title>Book</book-title>\
+         <lang>ru</lang></title-info></description><body>{body}</body><body name=\"notes\"><section><title><p>Notes\
+         </p></title><p>note text</p></section></body>{binaries}</FictionBook>"
+    )
+}
+
+/// Books that reach the corners of the page filling: every element, sections and titles in every
+/// arrangement, paragraphs and lines around the 512-word mark, pictures in and between
+/// paragraphs, references, CDATA, broken markup, legacy encodings, right-to-left text, and random
+/// mixtures.
+fn generated() -> Vec<(String, Vec<u8>)> {
+    let words = |count: usize, word: &str| vec![word; count].join(" ");
+    let binaries = binaries();
+    let book = |body: &str| book(body, &binaries).into_bytes();
+    let paragraphs = |count: usize, per: usize| format!("<p>{}</p>", words(per, "lorem")).repeat(count);
+    let mut books: Vec<(String, Vec<u8>)> = vec![
+        ("empty body".into(), book("")),
+        ("text outside paragraphs".into(), book(&format!("text before <section>{} loose {}</section>", paragraphs(3, 40), words(300, "w")))),
+        (
+            "every element".into(),
+            book(
+                &"<section><title><p>Chapter <emphasis>one</emphasis></p><p>second line</p></title>\
+                  <epigraph><p>epigraph text</p><text-author>Author</text-author></epigraph>\
+                  <p>Text <strong>strong</strong> and <emphasis>emph<strong>both</strong></emphasis> and <code>code</code>.</p>\
+                  <empty-line/><subtitle>A subtitle</subtitle><poem><title><p>Poem</p></title><stanza><v>line one</v>\
+                  <v>line two</v></stanza><stanza><v>third</v></stanza><text-author>Poet</text-author></poem>\
+                  <cite><p>cited</p><text-author>Someone</text-author></cite><annotation><p>note</p></annotation>\
+                  <table><tr><td>cell</td></tr></table><p>after</p></section>"
+                    .repeat(40),
+            ),
+        ),
+        (
+            "nested sections".into(),
+            book(
+                &format!(
+                    "<section><section><title><p>Part</p></title><section><title><p>Chapter</p></title>{}</section>\
+                     <section>{}</section></section><section><title><p>Empty</p></title></section></section>",
+                    paragraphs(12, 30),
+                    paragraphs(2, 9)
+                )
+                .repeat(25),
+            ),
+        ),
+        ("empty sections".into(), book(&"<section></section><section><section/></section><section><p>x</p></section>".repeat(60))),
+        (
+            "titles before sections".into(),
+            book(&format!(
+                "<title><p>Book title</p></title><epigraph><p>e</p></epigraph>{}",
+                format!("<section><p>{}</p><title><p>late title</p></title></section>", words(80, "a")).repeat(30)
+            )),
+        ),
+        (
+            "long titles".into(),
+            book(&format!("<section><title><p>{}</p></title>{}</section>", words(700, "title"), paragraphs(2, 50)).repeat(3)),
+        ),
+        ("many sections".into(), book(&"<section><title><p>Глава</p></title><p>текст</p></section>".repeat(1100))),
+        ("paragraph 511".into(), book(&format!("<section><p>{}</p><p>next</p></section>", words(511, "ipsum")))),
+        ("paragraph 512".into(), book(&format!("<section><p>{}</p><p>next</p></section>", words(512, "ipsum")))),
+        ("paragraph 513".into(), book(&format!("<section><p>{}</p><p>next</p></section>", words(513, "ipsum")))),
+        ("paragraph 5000".into(), book(&format!("<section><p>{}</p><p>next</p></section>", words(5000, "слово")))),
+        (
+            "styled long paragraph".into(),
+            book(&format!("<section><p>{}</p></section>", "a <emphasis>b</emphasis>c <strong>d</strong> ".repeat(900))),
+        ),
+        ("words cut by markup".into(), book(&format!("<section><p>{}</p></section>", "<emphasis>сл</emphasis>".repeat(3000)))),
+        (
+            "long words".into(),
+            book(&format!("<section><p>{} {} {} end</p></section>", "x".repeat(450), "ж".repeat(333), "y".repeat(199)).repeat(20)),
+        ),
+        (
+            "long poem".into(),
+            book(&format!("<section><poem><stanza>{}</stanza></poem></section>", "<v>a line of the verse</v>".repeat(800))),
+        ),
+        (
+            "empty lines".into(),
+            book(&format!("<section>{}</section>", "<empty-line/><p>x</p><empty-line/><empty-line/><p></p><p>y</p>".repeat(200))),
+        ),
+        (
+            "empty blocks".into(),
+            book(&format!("<section>{}</section>", "<p></p><v></v><title></title><subtitle/><p> </p>loose".repeat(150))),
+        ),
+        (
+            "nested paragraphs".into(),
+            book(&format!("<section>{}</section>", "<p>outer <p>inner</p> tail</p><v>verse<p>in</p></v>".repeat(150))),
+        ),
+        (
+            "references".into(),
+            book(&format!(
+                "<section>{}</section>",
+                "<p>a&amp;b &lt;c&gt; &#1046;&#x416; &nbsp;x&quot; &unknown; &#xZZ; &#0; &apos;</p>".repeat(150)
+            )),
+        ),
+        (
+            "cdata".into(),
+            book(&format!("<section>{}</section>", "<p>before <![CDATA[inside <b> text]]>after</p>".repeat(150))),
+        ),
+        (
+            "pictures".into(),
+            book(
+                &format!(
+                    "<section><title><p>Pictures</p></title><p>before</p><image l:href=\"#pic\"/><p>after</p>\
+                     <p>in <image l:href=\"#pic\"/> the paragraph</p><p>{}</p><image l:href=\"#tall\"/>\
+                     <p>mid<image l:href=\"#tiny\"/>word</p><image l:href=\"#missing\" alt=\"a lost picture\"/>\
+                     <image l:href=\"#bad\"/><image l:href=\"http://example.com/x.png\"/><image/>\
+                     <p><image l:href=\"#photo.jpg\"></image></p><title><image l:href=\"#pic\"/></title>\
+                     <subtitle>sub<image l:href=\"#missing\"/>title</subtitle><empty-line/><image l:href=\"#tall\"/>\
+                     <image l:href=\"#tall\"/></section>",
+                    words(150, "text")
+                )
+                .repeat(8),
+            ),
+        ),
+        (
+            "pictures in a long paragraph".into(),
+            book(&format!("<section><p>{}</p></section>", format!("{} <image l:href=\"#pic\"/>", words(300, "w")).repeat(12))),
+        ),
+        (
+            "pictures between sections".into(),
+            book(&"<section><image l:href=\"#tall\"/></section><section><image l:href=\"#pic\"/><p>x</p></section>".repeat(20)),
+        ),
+        ("deep nesting".into(), book(&format!("<section><p>first</p>{}<p>deep</p></section>", "<cite>".repeat(150)))),
+        ("unclosed".into(), book(&format!("<section><p>a {}</p>", "<empty-line>".repeat(3000)))),
+        (
+            "arabic".into(),
+            book(&"<section><title><p>مرحبا</p></title><p>latin first مرحبا بالعالم</p><poem><stanza><v>سلام</v></stanza></poem></section>".repeat(30)),
+        ),
+        ("arabic after 512".into(), book(&format!("<section><p>{} مرحبا</p><p>latin</p></section>", words(515, "amet")))),
+        ("nfd".into(), book(&"<section><title><p>Cafe\u{301}</p></title><p>e\u{301}te\u{301}</p></section>".repeat(80))),
+        ("crlf".into(), book(&"<section>\r\n<p>line\r\none</p>\r\n<p>two\ttabs</p></section>\r\n".repeat(100))),
+        ("truncated".into(), {
+            let mut bytes = book(&paragraphs(200, 30));
+            bytes.truncate(bytes.len() / 2);
+            bytes
+        }),
+        ("broken markup".into(), book(&format!("{}<p>after <<oops</p>{}", paragraphs(50, 20), paragraphs(50, 20)))),
+        ("bad attribute".into(), book(&format!("{}<p a=\"b>x</p>{}", paragraphs(20, 20), paragraphs(20, 20)))),
+    ];
+    books.push((
+        "no lang".into(),
+        String::from_utf8(book(&paragraphs(30, 40))).unwrap().replace("<lang>ru</lang>", "").into_bytes(),
+    ));
+    // Windows-1251: "Лорем ипсум" as a title and a paragraph.
+    let cp1251 = format!(
+        "<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\">\
+         <description><title-info><lang>ru</lang></title-info></description><body>{}</body>{binaries}</FictionBook>",
+        "<section><title><p>@T</p></title><p>@P <emphasis>@P</emphasis> &#1046; @P</p><image l:href=\"#pic\"/></section>"
+            .repeat(150)
+    );
+    let mut bytes = Vec::new();
+    for (index, piece) in cp1251.split('@').enumerate() {
+        let piece = match (index > 0).then(|| piece.as_bytes()[0]) {
+            Some(b'T') => {
+                bytes.extend_from_slice(b"\xCB\xEE\xF0\xE5\xEC");
+                &piece[1..]
+            }
+            Some(b'P') => {
+                bytes.extend_from_slice(b"\xE8\xEF\xF1\xF3\xEC");
+                &piece[1..]
+            }
+            _ => piece,
+        };
+        bytes.extend_from_slice(piece.as_bytes());
+    }
+    books.push(("cp1251".into(), bytes));
+    // Random mixtures of every kind of piece.
+    let pieces: [&str; 46] = [
+        "lorem",
+        "ipsum",
+        "consectetur-adipiscing",
+        " ",
+        " ",
+        " ",
+        "\n",
+        "<p>",
+        "</p>",
+        "<p>",
+        "</p>",
+        "<section>",
+        "</section>",
+        "<title>",
+        "</title>",
+        "<subtitle>",
+        "</subtitle>",
+        "<empty-line/>",
+        "<poem>",
+        "</poem>",
+        "<stanza>",
+        "</stanza>",
+        "<v>",
+        "</v>",
+        "<cite>",
+        "</cite>",
+        "<epigraph>",
+        "</epigraph>",
+        "<text-author>",
+        "</text-author>",
+        "<emphasis>",
+        "</emphasis>",
+        "<strong>",
+        "</strong>",
+        "<code>",
+        "</code>",
+        "<image l:href=\"#pic\"/>",
+        "<image l:href=\"#tall\"/>",
+        "<image l:href=\"#tiny\"/>",
+        "<image l:href=\"#gone\" alt=\"gone\"/>",
+        "&amp;",
+        "&#1046;",
+        "<![CDATA[cdata text]]>",
+        "Привет",
+        "مرحبا",
+        "e\u{301}",
+    ];
+    let mut random = Lcg(0x5eed);
+    for index in 0..40 {
+        let mut body = String::new();
+        let length = 200 + random.next(14_000);
+        while body.len() < length {
+            match random.next(60) {
+                0 => body.push_str(&"z".repeat(150 + random.next(150))),
+                1 => body.push_str(&words(100 + random.next(700), "w")),
+                _ => body.push_str(pieces[random.next(pieces.len())]),
+            }
+            if random.next(3) > 0 {
+                body.push(' ');
+            }
+        }
+        books.push((format!("random {index}"), book(&body)));
+    }
+    books
+}
+
+/// 64-bit FNV-1a.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// Lays out one book in every layout and batch size; returns the pages, the pictures and a
+/// digest of all batches.
+fn digest(book: &Book, work: &Path) -> (usize, usize, u64) {
+    let (mut pages, mut pictures) = (0, 0);
+    let mut all = String::new();
+    for config in configs() {
+        for schedule in SCHEDULES {
+            let batches = new_run(book, &config, schedule, work);
+            pages += batches.lines().filter(|line| line.starts_with("Page")).count();
+            pictures += batches.matches("Image {").count();
+            all.push_str(&batches);
+        }
+    }
+    (pages, pictures, fnv(&all))
+}
+
+#[test]
+fn fb2_pages_keep_their_digests() {
+    let dir = scratch();
+    let work = dir.join("work");
+    let mut all = sample_books();
+    assert!(all.len() >= 8, "only {} FB2 books found", all.len());
+    for (name, bytes) in generated() {
+        let path = dir.join(format!("{}.fb2", name.replace(' ', "-")));
+        std::fs::write(&path, bytes).unwrap();
+        all.push(Book { name, path, entry: None });
+    }
+    // The generated books in an archive too, which cannot be sought in.
+    let zipped = dir.join("generated.fb2.zip");
+    let entries: Vec<(String, Vec<u8>)> = ["every element", "pictures", "paragraph 5000", "cp1251", "truncated"]
+        .iter()
+        .map(|name| {
+            let name = format!("{}.fb2", name.replace(' ', "-"));
+            let bytes = std::fs::read(dir.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect();
+    let stored: Vec<(&str, &[u8])> = entries.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    std::fs::write(&zipped, common::zip_stored(&stored)).unwrap();
+    for (name, _) in &entries {
+        all.push(Book { name: format!("generated.fb2.zip:{name}"), path: zipped.clone(), entry: Some(name.clone()) });
+    }
+    let (mut pages, mut pictures) = (0, 0);
+    let mut digests = String::new();
+    for book in &all {
+        let (count, shown, digest) = digest(book, &work);
+        (pages, pictures) = (pages + count, pictures + shown);
+        writeln!(digests, "    ({:?}, 0x{digest:016x}),", book.name).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(pages > 50_000, "{pages} pages laid out");
+    assert!(pictures > 1_000, "{pictures} pictures placed");
+    let expected: String = DIGESTS.iter().map(|(name, digest)| format!("    ({name:?}, 0x{digest:016x}),\n")).collect();
+    assert!(digests == expected, "the digests differ; now:\n{digests}");
+}
+
+/// Digests of the batches of every book, in every layout and batch size.
+const DIGESTS: &[(&str, u64)] = &[
+    ("images.fb2", 0x98e59465c1ed9ad3),
+    ("images.fb2.zip:images.fb2", 0x98e59465c1ed9ad3),
+    ("library.zip:reference.fb2", 0xd6228db974b1449c),
+    ("library.zip:__MACOSX/._reference.fb2", 0x60ab8ac5f46d8f4d),
+    ("reference.fb2", 0xd6228db974b1449c),
+    ("reference.fb2.zip:reference.fb2", 0xd6228db974b1449c),
+    ("scripts.fb2", 0xb739ebe30a78d4da),
+    ("hostile/empty.fb2", 0x3c05fada339f62ed),
+    ("hostile/garbage.fb2", 0x8ff17e287c875e7d),
+    ("hostile/laughs.fb2", 0x52a066e69892c67d),
+    ("hostile/long-names.fb2.zip:long-names.fb2", 0x4b881a106f4d00cd),
+    ("hostile/nested.fb2.zip:nested.fb2", 0x404c249f85bc7b0d),
+    ("hostile/truncated.fb2", 0xc1237562fa5209ae),
+    ("hostile/utf16.fb2", 0x4dbd937a7036f6a5),
+    ("empty body", 0xb2637a0e6f59401d),
+    ("text outside paragraphs", 0x21bacf90049600d9),
+    ("every element", 0x6b2f5e7963b1eeab),
+    ("nested sections", 0x02052c0489397b02),
+    ("empty sections", 0x2fd6cb015da4f219),
+    ("titles before sections", 0xd6c2386701aa48ba),
+    ("long titles", 0x3a32a59d958f5cde),
+    ("many sections", 0x580edd0df904992b),
+    ("paragraph 511", 0x4d04de25ef9d8763),
+    ("paragraph 512", 0x67843611f2a7935b),
+    ("paragraph 513", 0x468b7b9e69a49e19),
+    ("paragraph 5000", 0x92aa6502891e83ce),
+    ("styled long paragraph", 0x8b33f28ce2df2940),
+    ("words cut by markup", 0xace9731f9f05b3c8),
+    ("long words", 0xecba5462f58ccc9d),
+    ("long poem", 0xa2e966478843a0dc),
+    ("empty lines", 0xa09cffe92b46c402),
+    ("empty blocks", 0x8fd6aafea6106c38),
+    ("nested paragraphs", 0x7057e64990dba3da),
+    ("references", 0xcf9ae62d514e0b0c),
+    ("cdata", 0x0aa3bdea2c689061),
+    ("pictures", 0xd177d12e71c2769e),
+    ("pictures in a long paragraph", 0x2c332781551871bf),
+    ("pictures between sections", 0xddb67ab43bc011bc),
+    ("deep nesting", 0x0a2cf1237cee633d),
+    ("unclosed", 0x67f22b9a516109c9),
+    ("arabic", 0x2f9f8636a93a80dd),
+    ("arabic after 512", 0x5f18a6bef28d4984),
+    ("nfd", 0xbb81e48af9f2a211),
+    ("crlf", 0xa2bc0bed1693610d),
+    ("truncated", 0x8e37fd07866611e0),
+    ("broken markup", 0x746b5856c28a85f5),
+    ("bad attribute", 0x1169b37a54c9f66b),
+    ("no lang", 0x30b86233b7257cc2),
+    ("cp1251", 0xf5baedbe0681637d),
+    ("random 0", 0x729a16fb9744e368),
+    ("random 1", 0x904e563ae7661626),
+    ("random 2", 0xc492b3146e8257aa),
+    ("random 3", 0x269c7074c35dbf30),
+    ("random 4", 0x61a8fc99840023bb),
+    ("random 5", 0xec42493650822d5c),
+    ("random 6", 0x4ceeed6b474fc67e),
+    ("random 7", 0xfde81eaad70d736b),
+    ("random 8", 0xaee8e676ce2efb31),
+    ("random 9", 0x3c643551971818a2),
+    ("random 10", 0x5f35cb2b7edf2a7a),
+    ("random 11", 0xae77a29895eb4956),
+    ("random 12", 0xcc42fd71ef08ce67),
+    ("random 13", 0xabd7aa9086931a8f),
+    ("random 14", 0xaef39ac077c1a2f2),
+    ("random 15", 0x833a4f5448655c2a),
+    ("random 16", 0x57db8c9014c2cb53),
+    ("random 17", 0x28118001001e1bca),
+    ("random 18", 0xf654306431cf88aa),
+    ("random 19", 0xa5c7c03899de3bf7),
+    ("random 20", 0xf7b6213bcb25b3c1),
+    ("random 21", 0x91e70b1c87278bb6),
+    ("random 22", 0xc46205db5619dc86),
+    ("random 23", 0x20319d451a318754),
+    ("random 24", 0x7a14d8f84c2b5922),
+    ("random 25", 0x9e2bdb365ab96335),
+    ("random 26", 0x65b45e2759aee540),
+    ("random 27", 0x423a070218973b5f),
+    ("random 28", 0xbca8cd98e797d032),
+    ("random 29", 0xbb92f213dab22b75),
+    ("random 30", 0x3efd2ff21b6542c9),
+    ("random 31", 0x4d0611219c1a53ed),
+    ("random 32", 0xa91577b70d4f3d1f),
+    ("random 33", 0xbe648abb04b9627b),
+    ("random 34", 0xe7aa4655b95be8af),
+    ("random 35", 0x5674e4efc5b1af79),
+    ("random 36", 0xf302cb8e532ef689),
+    ("random 37", 0x700d0c5446a29b62),
+    ("random 38", 0x84291c835d69f34f),
+    ("random 39", 0xcf3bc93eed5c8f7b),
+    ("generated.fb2.zip:every-element.fb2", 0x6b2f5e7963b1eeab),
+    ("generated.fb2.zip:pictures.fb2", 0xd177d12e71c2769e),
+    ("generated.fb2.zip:paragraph-5000.fb2", 0x92aa6502891e83ce),
+    ("generated.fb2.zip:cp1251.fb2", 0xf5baedbe0681637d),
+    ("generated.fb2.zip:truncated.fb2", 0x8e37fd07866611e0),
+];
