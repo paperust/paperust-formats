@@ -620,7 +620,7 @@ fn read_fb2(
     let mut decoded = Step::NotFound;
     let mut events = 0u32;
     const EVENTS_PER_ABORT_CHECK: u32 = 256;
-    loop {
+    'events: loop {
         events = events.wrapping_add(1);
         if events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && search.aborted() {
             return (found, Step::Cancelled);
@@ -631,8 +631,13 @@ fn read_fb2(
         buffer.clear();
         if skip_text_next {
             skip_text_next = false;
-            if skip_text(reader.get_mut().inner_mut()).is_err() {
-                break;
+            loop {
+                match skip_text(reader.get_mut().inner_mut()) {
+                    Ok((_, true)) => break,
+                    Ok((_, false)) if search.aborted() => return (found, Step::Cancelled),
+                    Ok((_, false)) => {}
+                    Err(_) => break 'events,
+                }
             }
         }
         reader.get_mut().refill(MAX_EVENT_BYTES);

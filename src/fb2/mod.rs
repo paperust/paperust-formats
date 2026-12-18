@@ -95,16 +95,16 @@ fn is_arabic_word(word: &[u8]) -> bool {
 }
 
 /// The error of the XML reader as an I/O error: a read error keeps its kind, broken markup is
-/// `InvalidData`. Their messages are left out, so the firmware carries none of them.
+/// `InvalidData`. Errors carry no messages, so the firmware carries none of their text.
 fn xml_error(error: quick_xml::Error) -> io::Error {
     match error {
-        quick_xml::Error::Io(error) => io::Error::new(error.kind(), "the book cannot be read"),
-        _ => io::Error::new(io::ErrorKind::InvalidData, "the markup of the book is broken"),
+        quick_xml::Error::Io(error) => io::Error::from(error.kind()),
+        _ => io::Error::from(io::ErrorKind::InvalidData),
     }
 }
 
 fn interrupted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "stopped")
+    io::Error::from(io::ErrorKind::Interrupted)
 }
 
 /// An event waiting to be pulled.
@@ -348,7 +348,8 @@ impl Fb2Source {
             while left > 0 {
                 let available = input.fill_buf()?.len();
                 if available == 0 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "the book changed while it was read"));
+                    // The book got shorter since it was read.
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
                 }
                 let skip = usize::try_from(left).map_or(available, |left| left.min(available));
                 input.consume(skip);
@@ -394,20 +395,31 @@ impl Fb2Source {
         if self.xml_events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && should_abort() {
             return Err(interrupted());
         }
-        let read = self.read_markup();
+        let read = self.read_markup(should_abort);
         self.update_progress();
-        if read.is_err() {
+        // After a stop the reader is where it was; after an error it is not to be trusted.
+        if read.as_ref().is_err_and(|error| error.kind() != io::ErrorKind::Interrupted) {
             self.reader = None;
         }
         read
     }
 
-    fn read_markup(&mut self) -> io::Result<()> {
+    fn read_markup(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
         let Some(reader) = self.reader.as_mut() else { return Ok(()) };
         // The content of skipped elements, typically a base64 image of hundreds of kilobytes, is
         // discarded straight from the input instead of being collected.
         if self.skip_until_depth < self.depth {
-            self.base += skip_text(reader.get_mut().inner_mut())?;
+            loop {
+                let (skipped, found) = skip_text(reader.get_mut().inner_mut())?;
+                self.base += skipped;
+                if found {
+                    break;
+                }
+                // Megabytes of a skipped element are stopped as often as markup is.
+                if should_abort() {
+                    return Err(interrupted());
+                }
+            }
         }
         reader.get_mut().refill(MAX_EVENT_BYTES);
         let at = self.base + reader.buffer_position();
@@ -775,14 +787,20 @@ impl Fb2Source {
         true
     }
 
-    /// Converts the waiting picture and makes its events. A request to stop before or after the
-    /// conversion keeps it waiting.
+    /// Converts the waiting picture and makes its events. A request to stop before, during or after
+    /// the conversion keeps it waiting: the sink may take a stop for a failure, and a caller that
+    /// says stop once is not asked again.
     fn picture_step(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
         let Some(picture) = self.picture.as_ref() else { return Ok(()) };
         // Conversion can take seconds: a request to stop is honoured before and after.
         if should_abort() {
             return Err(interrupted());
         }
+        let mut stopped = false;
+        let mut watched = || {
+            stopped = stopped || should_abort();
+            stopped
+        };
         let outcome = match picture.href.as_deref().and_then(|href| href.strip_prefix(b"#")) {
             Some(id) if !id.is_empty() && id.len() <= MAX_ALT_BYTES => {
                 let id = String::from_utf8_lossy(id).into_owned();
@@ -797,7 +815,7 @@ impl Fb2Source {
                     id: &id,
                 };
                 match self.images.as_mut() {
-                    Some(images) => images.picture(key.as_bytes(), &mut bytes, should_abort),
+                    Some(images) => images.picture(key.as_bytes(), &mut bytes, &mut watched),
                     None => Picture::Missing,
                 }
             }
@@ -805,7 +823,7 @@ impl Fb2Source {
             _ => Picture::Missing,
         };
         // A conversion that a stop cut short may have failed for it.
-        if should_abort() {
+        if watched() {
             return Err(interrupted());
         }
         let Some(picture) = self.picture.take() else { return Ok(()) };
@@ -892,27 +910,35 @@ struct Binary<'a> {
 }
 
 impl PictureBytes for Binary<'_> {
-    fn write_to(&mut self, out: &mut dyn io::Write, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+    fn write_to(
+        &mut self,
+        out: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
         if self.binaries.is_none() {
+            // The index could not be built: a card that failed, not a broken picture.
             if *self.failed {
-                return Err(io::Error::other("the pictures of the book cannot be found"));
+                return Err(io::Error::from(io::ErrorKind::Other));
             }
             match BinaryIndex::build(self.path, self.entry, self.encoding, should_abort) {
                 Ok(index) => *self.binaries = Some(index),
                 Err(error) => {
                     // A stop is not a failure: the next layout builds the index.
-                    *self.failed = error.kind() != io::ErrorKind::Interrupted;
-                    return Err(io::Error::new(error.kind(), "the pictures of the book cannot be found"));
+                    let kind = match error.kind() {
+                        io::ErrorKind::Interrupted => io::ErrorKind::Interrupted,
+                        _ => io::ErrorKind::Other,
+                    };
+                    *self.failed = kind == io::ErrorKind::Other;
+                    return Err(io::Error::from(kind));
                 }
             }
         }
         let offset = self.binaries.as_ref().and_then(|index| index.offset(self.id));
-        let Some(offset) = offset else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "no such picture in the book"));
-        };
+        // No such picture in the book.
+        let Some(offset) = offset else { return Err(io::Error::from(io::ErrorKind::InvalidData)) };
         self.reader.extract(self.path, self.entry, offset, out, should_abort).map_err(|failure| match failure {
-            Failure::Permanent => io::Error::new(io::ErrorKind::InvalidData, "the picture is damaged"),
-            Failure::Transient => io::Error::other("the picture cannot be read now"),
+            Failure::Permanent => io::Error::from(io::ErrorKind::InvalidData),
+            Failure::Transient => io::Error::from(io::ErrorKind::Other),
         })
     }
 }
@@ -1194,6 +1220,41 @@ mod tests {
     }
 
     #[test]
+    fn a_long_binary_is_skipped_in_pieces_that_can_be_stopped() {
+        // Four megabytes of one binary between two paragraphs.
+        let book = format!(
+            "<FictionBook><body><p>first</p><binary id=\"x\">{}</binary><p>last</p></body></FictionBook>",
+            "QUJD".repeat(1 << 20)
+        );
+        let dir = scratch("long-binary");
+        let path = write(&dir, book.as_bytes());
+        let expected = drain(&mut Fb2Source::new(&path), usize::MAX);
+        let mut source = Fb2Source::new(&path);
+        let mut got = pull_until(&mut source, ":first");
+        let (mut polls, mut stops) = (0u32, 0);
+        loop {
+            // Every poll in the binary stops the pull once; the next pull goes on.
+            let result = source.next_event_or_abort(&mut || {
+                polls += 1;
+                true
+            });
+            match result {
+                Ok(Some(located)) => got.push(show(&located)),
+                Ok(None) => break,
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                    stops += 1;
+                    assert!(stops < 1_000, "the binary is never left");
+                }
+            }
+        }
+        // One poll per piece of the binary but the last, which ends at its end tag.
+        assert!(stops >= (4 << 20) / crate::source::SKIP_BYTES as usize - 1, "{stops} stops, {polls} polls");
+        assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn skipped_markup_is_stopped_as_often_as_it_is_read() {
         // Thousands of elements outside the body, and binaries: nothing to show for a long time.
         let book = format!(
@@ -1242,7 +1303,13 @@ mod tests {
             should_abort: &mut dyn FnMut() -> bool,
         ) -> Picture {
             let mut data = Vec::new();
-            let result = bytes.write_to(&mut data, should_abort);
+            let result = bytes.write_to(
+                &mut |piece| {
+                    data.extend_from_slice(piece);
+                    Ok(())
+                },
+                should_abort,
+            );
             let key = String::from_utf8_lossy(key).into_owned();
             self.log.borrow_mut().push(format!("{key} {:?} {}", result.as_ref().map_err(io::Error::kind), data.len()));
             match (key.as_str(), result) {
@@ -1314,16 +1381,17 @@ mod tests {
         let log = std::rc::Rc::default();
         let expected =
             drain(&mut Fb2Source::new(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) })), usize::MAX);
-        // Stopped before the conversion and after it, then let go.
+        // Stopped before the conversion and during it, then let go.
         for stop_at in [1, 2] {
             log.borrow_mut().clear();
             let mut source = Fb2Source::new(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
             let mut got = pull_until(&mut source, ":a");
             let mut polls = 0;
-            // A request to stop stays until the batch ends.
+            // Asked to stop once only: the source must remember it, also when the sink took the
+            // stop for a failure.
             let stop = source.next_event_or_abort(&mut || {
                 polls += 1;
-                polls >= stop_at
+                polls == stop_at
             });
             let stop = stop.map(|event| event.map(|located| show(&located)));
             assert_eq!(
