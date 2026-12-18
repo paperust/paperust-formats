@@ -1,7 +1,7 @@
 //! FictionBook 2 (`.fb2`), also inside a zip archive (`.fb2.zip`, `.fbz`), as document events.
 //!
-//! The file is read once, front to back. Every `<section>` but the first of the book starts a
-//! new page ([`Event::PageBreak`]) and a chapter ([`Event::ChapterStart`]), which the first
+//! The file is read once, front to back. Every `<section>` but the first of the body starts a
+//! new page ([`Event::PageBreak`], unless the page is still empty) and a chapter ([`Event::ChapterStart`]), which the first
 //! `<title>` after it names ([`Event::TitleStart`]); a section that starts where its parent
 //! started is the same chapter. Titles and subtitles are centred and bold; `<emphasis>` and
 //! `<code>` are italic, `<strong>` bold; verses and text authors are left-aligned. An
@@ -9,7 +9,8 @@
 //! a cite, an epigraph or an annotation add an empty line ([`Event::EmptyLine`]). The book's
 //! `<lang>` is the [`Event::Language`] of its text. Only the first `<body>` is read; the others
 //! hold notes. Elements nested deeper than [`MAX_DEPTH`] are skipped. A word is a run of its own,
-//! cut after [`MAX_WORD_BYTES`] bytes; the first Arabic word turns the rest of the book
+//! cut after [`MAX_WORD_BYTES`] bytes, inside a character if one is there, as the filler before the
+//! events cut it (the layout decodes leniently); the first Arabic word turns the rest of the book
 //! right-to-left. The paginator lays the events out with
 //! [`LongBlocks::MovingMark`](paperust_layout::LongBlocks) for long paragraphs.
 //!
@@ -29,8 +30,9 @@
 //!
 //! The positions of the events are offsets in the decoded text: the file (or the entry of the
 //! archive) transcoded to UTF-8 without its byte order mark, as the XML reader reads it. A run is
-//! placed at the first byte of its word (a reference such as `&amp;` at its `&`), other events at
-//! the markup that makes them. Its progress counts the bytes of the file.
+//! placed at the first byte of its word (a reference such as `&amp;` at its `&`, a word of a CDATA
+//! section at its own bytes), other events at the markup that makes them; a word that markup
+//! splits is placed no earlier than the events that markup made, so positions never go back. Its progress counts the bytes of the file.
 //!
 //! [`Fb2Source`] keeps the file open between batches, as the filler before it did: an archive
 //! entry cannot be sought in, so reopening it would inflate the book from its start every
@@ -38,8 +40,9 @@
 //! stopped in. A read error, or markup that cannot be read, leaves the source where it was: the
 //! next pull opens the book again and skips to the end of the last markup read (an error in the
 //! markup then comes again). `should_abort` ([`EventSource::next_event_or_abort`]) is polled once
-//! per [`EVENTS_PER_ABORT_CHECK`] elements and texts, and before and after a picture is
-//! converted; a stop there is an error of kind `Interrupted`, after which the next pull goes on.
+//! per [`EVENTS_PER_ABORT_CHECK`] elements and texts, once per 64 KiB of a skipped element, and
+//! before, during and after a picture is converted; a stop there is an error of kind
+//! `Interrupted`, after which the next pull goes on.
 
 use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
