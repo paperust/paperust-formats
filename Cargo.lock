@@ -41,7 +41,6 @@ dependencies = [
  "miniz_oxide",
  "paperust-doc",
  "paperust-fonts",
- "paperust-hyphen",
  "paperust-image",
  "paperust-layout",
  "paperust-text",
