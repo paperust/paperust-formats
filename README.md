@@ -12,8 +12,7 @@ lays the events out with the `Paginator` of
 [paperust-layout](https://github.com/paperust/paperust-layout) and converts the pictures and
 covers with [paperust-image](https://github.com/paperust/paperust-image). The crate also reads
 zip archives, finds the cover of a book and reads its title and author, and
-[paperust-net](https://github.com/paperust/paperust-net) uses `FileKind` to tell which uploaded
-files are books.
+[paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web) uses `FileKind` to tell which uploaded files are books.
 
 ## Features
 
@@ -271,7 +270,7 @@ Not on paperust-layout, paperust-fonts, paperust-hyphen or paperust-image: the l
 conversion of pictures and covers are the caller's. The fuzz workspace also uses paperust-doc.
 
 Used by [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) and
-[paperust-net](https://github.com/paperust/paperust-net).
+[paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
 
 ## Documentation
 

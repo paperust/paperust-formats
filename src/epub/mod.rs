@@ -4,10 +4,10 @@
 //! each from a new page, as the C++ firmware does; pages are numbered through the book. The table
 //! of contents gives the chapters ([`EpubBook::toc`], [`crate::Chapters::Toc`]): an entry points
 //! at a document of the spine, and an entry with a fragment at the element with that id, for
-//! which the source emits an `Anchor`. The language of the book selects the hyphenation patterns. The style sheets of the
-//! manifest style every document; as in the C++ firmware, a book with a style sheet that is
-//! missing or larger than 64 KiB is read without any. With an image sink pictures are shown on
-//! the pages.
+//! which the source emits an `Anchor`. The language of the book is a `Language` event, which
+//! selects the hyphenation patterns of the layout. The style sheets of the manifest style every
+//! document; as in the C++ firmware, a book with a style sheet that is missing or larger than
+//! 64 KiB is read without any. With an image sink pictures are shown on the pages.
 
 mod package;
 mod toc;

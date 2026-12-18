@@ -4,6 +4,9 @@
 // which include this file through `PAPERUST_FORMATS_DIR`, so that the events and the pages of a
 // format are checked on the same books. Plain `//` comments: an included file has no inner
 // documentation.
+//
+// Changing a book here, or adding one, changes the event digests of this repository and the page
+// digests of paperust-app (`crates/paperust-app/tests`) alike: update both tables together.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
