@@ -6,8 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use paperust_fonts::Style;
-use paperust_formats::html::HtmlChapterParser;
-use paperust_hyphen::Hyphenator;
+use paperust_formats::html::HtmlBook;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig, TextMeasure};
 use paperust_text::Codepoints;
 
@@ -30,11 +29,11 @@ fn config() -> RenderConfig {
     }
 }
 
-fn parser(path: &Path) -> HtmlChapterParser {
-    HtmlChapterParser::new(path, None, config(), Hyphenator::new()).with_header_sections()
+fn parser(path: &Path) -> HtmlBook {
+    HtmlBook::html(path, None, config())
 }
 
-fn paginate_with(mut parser: HtmlChapterParser, first_batch: u32) -> (Vec<Page>, HtmlChapterParser) {
+fn paginate_with(mut parser: HtmlBook, first_batch: u32) -> (Vec<Page>, HtmlBook) {
     let measure = FontMeasure::new(common::reader_family());
     let mut pages = Vec::new();
     let mut batch = first_batch;
@@ -49,7 +48,7 @@ fn paginate_with(mut parser: HtmlChapterParser, first_batch: u32) -> (Vec<Page>,
     (pages, parser)
 }
 
-fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, HtmlChapterParser) {
+fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, HtmlBook) {
     paginate_with(parser(path), first_batch)
 }
 
@@ -248,30 +247,61 @@ fn html_books_open_from_files_and_archives() {
 }
 
 #[test]
-fn anchors_take_the_page_of_their_first_content() {
+fn table_of_contents_fragments_take_the_page_of_their_first_content() {
     let dir = std::env::temp_dir().join(format!("paperust-html-anchors-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let paragraph = "<p>Text of the paragraph, long enough to fill a few lines of the page when repeated.</p>";
     let html = format!(
-        "<body><h1 id=\"top\">Top</h1>{}<div id=\"middle\"></div>{}<h2 id=\"end\">End</h2><span id=\"last\"></span></body>",
+        "<html><body><h1 id=\"top\">Top</h1>{}<div id=\"middle\"></div>{}<h2 id=\"end\">End</h2><span \
+         id=\"last\"></span></body></html>",
         paragraph.repeat(40),
         paragraph.repeat(40)
     );
-    std::fs::write(dir.join("doc.html"), html).unwrap();
-    let ids = ["top", "middle", "end", "last", "absent"].map(String::from).to_vec();
-    let parser = HtmlChapterParser::new(dir.join("doc.html"), None, config(), Hyphenator::new()).with_anchors(ids);
-    let (pages, parser) = paginate_with(parser, 2);
+    let toc: String = ["top", "middle", "end", "last", "absent"]
+        .map(|id| format!("<li><a href=\"doc.xhtml#{id}\">{id}</a></li>"))
+        .concat();
+    let files: [(&str, String); 5] = [
+        ("mimetype", "application/epub+zip".into()),
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="content.opf"/></rootfiles></container>"#.into(),
+        ),
+        (
+            "content.opf",
+            "<package><metadata><dc:language>en</dc:language></metadata><manifest><item id=\"d\" \
+             href=\"doc.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"nav\" href=\"nav.xhtml\" \
+             media-type=\"application/xhtml+xml\" properties=\"nav\"/></manifest><spine><itemref \
+             idref=\"d\"/></spine></package>"
+                .into(),
+        ),
+        ("nav.xhtml", format!("<html><body><nav epub:type=\"toc\"><ol>{toc}</ol></nav></body></html>")),
+        ("doc.xhtml", html),
+    ];
+    let stored: Vec<(&str, &[u8])> = files.iter().map(|(name, text)| (*name, text.as_bytes())).collect();
+    std::fs::write(dir.join("book.epub"), common::zip_stored(&stored)).unwrap();
+    let (pages, parser) = paginate_with(HtmlBook::epub(dir.join("book.epub"), config(), None), 2);
     let page_of = |text: &str| {
         pages.iter().position(|page| {
             page.lines().any(|(line, ..)| line.words.iter().any(|word| String::from_utf8_lossy(&word.text) == text))
         })
     };
-    assert_eq!(parser.anchor_page(0), Some(0));
-    let middle = parser.anchor_page(1).unwrap();
+    let sections: Vec<(&str, u32)> =
+        parser.sections().iter().map(|section| (section.title.as_str(), section.page)).collect();
+    let middle = sections[1].1;
     assert!(middle > 0 && middle < pages.len() as u32 - 1, "{middle} of {}", pages.len());
-    assert_eq!(parser.anchor_page(2).map(|page| page as usize), page_of("End"));
-    assert_eq!(parser.anchor_page(3), Some(pages.len() as u32 - 1), "an id with nothing after it");
-    assert_eq!(parser.anchor_page(4), None, "an id that is not in the document");
+    let end = page_of("End").unwrap() as u32;
+    assert_eq!(
+        sections,
+        [
+            ("top", 0),
+            ("middle", middle),
+            ("end", end),
+            // An id with nothing after it takes the last page of its document.
+            ("last", pages.len() as u32 - 1),
+            // One that is not in the document takes its first page.
+            ("absent", 0),
+        ]
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

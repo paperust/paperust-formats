@@ -9,15 +9,12 @@
 //! missing or larger than 64 KiB is read without any. With an image sink pictures are shown on
 //! the pages.
 
-mod legacy;
 mod package;
 mod toc;
 
 use std::path::Path;
 use std::sync::Arc;
 
-#[doc(hidden)]
-pub use legacy::LegacyEpubParser;
 pub use package::{EpubPackage, read_package};
 pub(crate) use package::{append_bounded, attribute, find_entry, folder_of, local_name, read_entry, resolve};
 pub use toc::{TocEntry, read_toc};

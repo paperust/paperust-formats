@@ -259,16 +259,26 @@ configuration and runs `nix develop -c just check`.
   let a section take the rest of the last paragraph) or the old filler gave a batch more pages
   than asked for, which the paginator does not copy. The digest tests of plain text, Markdown and
   FB2 also check that the positions of the events of every input never go back.
-- `tests/html_differential.rs` compares `HtmlSource` and the paginator with the old HTML/EPUB
-  filler (`LegacyEpubParser`, `HtmlChapterParser`, kept for it) on every HTML and EPUB file of
-  the test books (also inside archives) and generated documents and books, in six layouts and
-  four batch sizes (`cargo test --release`; a debug build compares one layout and two).
+- `tests/html_digests.rs` does the same for every HTML file and EPUB book of the test books (HTML
+  also inside archives) and generated documents (every element, paragraphs around the 512-word
+  window, long words and lines, pictures, CSS insets, right-to-left text, broken markup, random
+  mixtures), each also as a one-document EPUB, and books of many documents (missing documents,
+  table of contents fragments, footnotes, style sheets, pictures of every kind, random books), in six layouts (three with pictures) and two batch sizes, the pages of
+  which must agree; its digests cover the chapters and the pictures. They are those of
+  `HtmlSource` and the paginator when they replaced `HtmlChapterParser` and the `EpubParser`
+  around it, the old HTML/EPUB filler, after a differential test of 3984 runs (383891 pages, 8832
+  pictures) in four batch sizes: without a page limit the two agreed byte for byte on every
+  batch. With one they agreed too, except where the old pages depended on the batch size (after
+  the limit it broke the rest of a block anew, and a word its line breaking had split went back
+  together) and in the progress after some batches, as the source reads ahead in other steps.
+  The digest tests also check that the positions of the events of every input never go back, and
+  this one that runs and markers are at most `MAX_RUN_BYTES`.
 
 There are no snapshots of the zipped books; the tests compare them with the plain ones. The
 snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that
 alters the pages rewrites them on purpose with `just bless` (`PAPERUST_BLESS=1 cargo test`);
-review the diff before committing it. The plain text, Markdown and FB2 digests are not blessed: a
-change that alters them updates them by hand, with the reason.
+review the diff before committing it. The plain text, Markdown, FB2 and HTML/EPUB digests are not
+blessed: a change that alters them updates them by hand, with the reason.
 
 ## Fuzzing
 
