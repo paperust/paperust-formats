@@ -6,13 +6,15 @@
 //! `has_more_content` and `progress`.
 
 mod common;
+#[allow(dead_code)]
+mod corpus;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{READER_SMALL, reader_family};
 use paperust_fonts::{FontFamily, Style};
-use paperust_formats::{BookSource, ZipArchive};
+use paperust_formats::BookSource;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig};
 use paperust_text::Codepoints;
 
@@ -130,8 +132,12 @@ fn digest(path: &Path) -> (usize, u64) {
     (pages, fnv(&all))
 }
 
+fn testdata() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata"))
+}
+
 fn books() -> PathBuf {
-    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/books"))
+    testdata().join("books")
 }
 
 fn scratch() -> PathBuf {
@@ -140,144 +146,14 @@ fn scratch() -> PathBuf {
     dir
 }
 
-/// The text files of the test books, with the `.txt` entries of their archives unpacked.
-fn sample_files(dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut files = Vec::new();
-    let mut pending = vec![books()];
-    while let Some(folder) = pending.pop() {
-        let mut entries: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()).collect();
-        entries.sort();
-        for path in entries {
-            let name = path.strip_prefix(books()).unwrap().display().to_string();
-            if path.is_dir() {
-                pending.push(path);
-            } else if name.ends_with(".txt") {
-                files.push((name, path));
-            } else if let Some(archive) = name.ends_with(".zip").then(|| ZipArchive::open(&path).ok()).flatten() {
-                for (index, entry) in archive.entries().iter().enumerate() {
-                    if !entry.name.ends_with(".txt") || entry.uncompressed_size > 1 << 20 {
-                        continue;
-                    }
-                    let mut bytes = Vec::new();
-                    let Ok(mut reader) = archive.read(entry) else { continue };
-                    if std::io::Read::read_to_end(&mut reader, &mut bytes).is_err() {
-                        continue;
-                    }
-                    let unpacked = dir.join(format!("{}-{index}.txt", name.replace('/', "_")));
-                    std::fs::write(&unpacked, bytes).unwrap();
-                    files.push((format!("{name}:{}", entry.name), unpacked));
-                }
-            }
-        }
-    }
-    files
-}
-
-/// A small deterministic generator.
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self, below: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        ((self.0 >> 33) as usize) % below
-    }
-}
-
-/// Texts that reach the corners of the page filling: paragraphs around the 512-word window, a
-/// window that ends exactly at a blank line, the first Arabic word right after a window, CJK,
-/// legacy encodings, long runs cut into words, white space of every kind, and random mixtures.
-fn generated() -> Vec<(String, Vec<u8>)> {
-    let words = |count: usize, word: &str| vec![word; count].join(" ");
-    let mut texts: Vec<(String, Vec<u8>)> = vec![
-        ("empty".into(), Vec::new()),
-        ("blank".into(), b" \r\n\t\n\n  \n".to_vec()),
-        ("one word".into(), b"word".to_vec()),
-        ("window 1500".into(), words(1500, "lorem").into_bytes()),
-        ("window 511".into(), format!("{}\n\nnext paragraph", words(511, "ipsum")).into_bytes()),
-        ("window 512".into(), format!("{}\n\nnext paragraph", words(512, "ipsum")).into_bytes()),
-        ("window 513".into(), format!("{}\n\nnext paragraph", words(513, "ipsum")).into_bytes()),
-        ("window 1024 end".into(), words(1024, "dolor").into_bytes()),
-        ("window 512 line".into(), format!("{}\nnext line\n\nlast", words(512, "sit")).into_bytes()),
-        ("arabic after window".into(), format!("{} مرحبا بالعالم\n\nlatin after", words(512, "amet")).into_bytes()),
-        ("arabic first".into(), "مرحبا بالعالم and more\n\nسلام second paragraph".as_bytes().to_vec()),
-        ("cjk".into(), "日本語の文章です。これは長い段落です。".repeat(80).into_bytes()),
-        ("cjk window".into(), format!("{} 日本語の文章です。{}", words(500, "a"), words(30, "b")).into_bytes()),
-        ("crlf".into(), "Line one\r\nline two\r\n\r\nParagraph two\r\n".repeat(200).into_bytes()),
-        ("long runs".into(), format!("{} {} end", "x".repeat(450), "ж".repeat(333)).into_bytes()),
-        ("long run at the end".into(), "y".repeat(101).into_bytes()),
-        ("bom only".into(), b"\xEF\xBB\xBF".to_vec()),
-        ("broken utf-8".into(), b"caf\xC3 \xFF\xFE word \xE2\x82 end\n\n\xC3\xA9t\xC3\xA9".repeat(300)),
-    ];
-    // "Лорем ипсум долор сит амет" in Windows-1251 and KOI8-R, with a long run of letters.
-    let cp1251: &[u8] = b"\xCB\xEE\xF0\xE5\xEC \xE8\xEF\xF1\xF3\xEC \xE4\xEE\xEB\xEE\xF0 \xF1\xE8\xF2 \xE0\xEC\xE5\xF2";
-    let koi8: &[u8] = b"\xEC\xCF\xD2\xC5\xCD \xC9\xD0\xD3\xD5\xCD \xC4\xCF\xCC\xCF\xD2 \xD3\xC9\xD4 \xC1\xCD\xC5\xD4";
-    for (name, sentence, letter) in [("cp1251", cp1251, 0xE6u8), ("koi8-r", koi8, 0xD6u8)] {
-        let mut text = Vec::new();
-        for paragraph in 0..120 {
-            for _ in 0..paragraph % 9 + 1 {
-                text.extend_from_slice(sentence);
-                text.extend_from_slice(b". ");
-            }
-            if paragraph % 17 == 0 {
-                text.extend(std::iter::repeat_n(letter, 130));
-            }
-            text.extend_from_slice(b"\n\n");
-        }
-        texts.push((name.into(), text));
-    }
-    texts.push(("windows-1252".into(), b"\x93Quoted\x94 \x96 dash \x85\n\n".repeat(200)));
-    // Random mixtures of every kind of piece.
-    let pieces: [&[u8]; 16] = [
-        b"lorem",
-        b"ipsum",
-        b"consectetur-adipiscing",
-        b"aspernatur",
-        b".",
-        b",",
-        "\u{201D}".as_bytes(),
-        " ".as_bytes(),
-        b"\n",
-        b"\n\n",
-        b"\r\n",
-        b"\t",
-        "Привет".as_bytes(),
-        "e\u{301}".as_bytes(),
-        "日本".as_bytes(),
-        "\u{00AD}".as_bytes(),
-    ];
-    let mut random = Lcg(0x5eed);
-    for index in 0..24 {
-        let mut text = Vec::new();
-        let length = 200 + random.next(6000);
-        while text.len() < length {
-            match random.next(40) {
-                0 => text.extend(std::iter::repeat_n(b'z', 90 + random.next(30))),
-                1 => text.extend_from_slice("مرحبا".as_bytes()),
-                2 => text.extend(std::iter::repeat_n(b' ', random.next(5))),
-                _ => text.extend_from_slice(pieces[random.next(pieces.len())]),
-            }
-            if random.next(3) > 0 {
-                text.push(b' ');
-            }
-        }
-        texts.push((format!("random {index}"), text));
-    }
-    texts
-}
-
 /// The digests were taken from `PlainTextParser` while it and the paginator were compared batch
 /// by batch (paperust-formats e307af0, `tests/txt_differential.rs`); they show that plain text
 /// kept its pages when it moved onto the document events.
 #[test]
 fn text_pages_are_those_of_the_old_parser() {
     let dir = scratch();
-    let mut files = sample_files(&dir);
-    assert!(files.len() >= 9, "only {} text books found", files.len());
-    for (name, bytes) in generated() {
-        let path = dir.join(format!("{}.txt", name.replace(' ', "-")));
-        std::fs::write(&path, bytes).unwrap();
-        files.push((name, path));
-    }
+    let files = corpus::txt(&testdata(), &dir);
+    assert!(files.len() >= 9 + 45, "only {} texts found", files.len());
     let mut pages = 0;
     let mut digests = String::new();
     for (name, path) in files {
