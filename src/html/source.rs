@@ -5,7 +5,7 @@
 //!
 //! - `p`, `div`, `li`, `blockquote`, `pre`, `br` and a few more start a new block; a block ends
 //!   only when the next one starts, so text after `</p>` joins the paragraph before it. A block
-//!   that has no words yet takes the style of the next instead ([`Paginator::with_html_blocks`]);
+//!   that has no words yet takes the style of the next instead ([`Rules::html_blocks`]);
 //! - headings are bold and centred; `b`, `strong` are bold; `i`, `em`, `code`, `tt`, `kbd`,
 //!   `samp` are italic; list items get `•` or `1.` in front ([`Event::Marker`]);
 //! - `head`, tables, hidden elements, page-break markers and hidden anchors are left out; a
@@ -54,7 +54,7 @@
 //! before, during and after a picture is converted; a stop there is an error of kind
 //! `Interrupted`, after which the next pull goes on.
 //!
-//! [`Paginator::with_html_blocks`]: crate::Rules::html_blocks
+//! [`Rules::html_blocks`]: crate::Rules::html_blocks
 //! [`LongBlocks::MarkAtSoftBreak`]: crate::LongBlocks::MarkAtSoftBreak
 
 use std::io::{self, BufRead, BufReader, Read};
