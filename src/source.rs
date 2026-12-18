@@ -150,6 +150,12 @@ impl Read for Utf8Source {
 }
 
 /// Opens a book file, or the file `entry` of the zip archive at `path`, as UTF-8 text.
+/// The error of a source whose picture could not be converted now ([`paperust_doc::Picture::Unavailable`]):
+/// the next pull asks for it again.
+pub(crate) fn unavailable() -> io::Error {
+    io::Error::from(io::ErrorKind::Other)
+}
+
 pub(crate) fn open_book_source(path: &Path, entry: Option<&str>) -> io::Result<Utf8Source> {
     let Some(name) = entry else {
         return Utf8Source::open(path);
