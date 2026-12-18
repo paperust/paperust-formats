@@ -6,9 +6,10 @@ The book parsers of [Paperust](https://github.com/paperust/paperust), an indepen
 [Xteink](https://www.xteink.com) e-paper readers. Each format is a streaming parser that
 implements the `ContentParser` trait of
 [paperust-layout](https://github.com/paperust/paperust-layout) and turns a book into pages in
-batches, in bounded memory. Plain text and Markdown only emit the document events of
-[paperust-doc](https://github.com/paperust/paperust-doc) and leave the pages to the `Paginator`
-of paperust-layout; the others follow (`docs/DOC_IR.md` of the paperust repository). Pictures are converted for the panel with
+batches, in bounded memory. Every format only emits the document events of
+[paperust-doc](https://github.com/paperust/paperust-doc) and leaves the pages to the `Paginator`
+of paperust-layout (`docs/DOC_IR.md` of the paperust repository). Pictures are converted for the
+panel with
 [paperust-image](https://github.com/paperust/paperust-image). The crate also reads zip archives,
 finds covers and makes home-screen thumbnails. [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app)
 opens books, covers and metadata through it, and [paperust-net](https://github.com/paperust/paperust-net)
@@ -24,12 +25,19 @@ uses `FileKind` to tell which uploaded files are books.
   exactly one file of that format in it), or any other zip, browsed as a folder.
 - `PARSER_VERSION` changes whenever a parser gives different pages for the same book and
   settings; a page cache keys on it together with `RenderConfig::cache_key`.
-- EPUB 2 and 3 (`epub::EpubParser`): container, OPF package (`read_package`), spine, NCX and
-  nav tables of contents (`read_toc`). Spine documents are laid out one after the other, each
-  from a new page, with pages numbered through the book; a table of contents entry with a
-  fragment starts on the page of the element with that id. The book language selects the
+- EPUB 2 and 3 (`HtmlSource::epub`, laid out by `HtmlBook::epub`): container, OPF package
+  (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read
+  one after the other, each from a new page (`PageBreak` between them; every document is a part
+  of the paginator's HTML rules and ends with a page of its own), with pages numbered through the
+  book; the position of an event is its document's index in the spine and its offset in it. The
+  source emits an `Anchor` for each id the table of contents points at, and an entry with a
+  fragment starts on the page the paginator binds it to. The book language selects the
   hyphenation patterns. The manifest's style sheets apply to every document; a book with a
-  style sheet that is missing or larger than 64 KiB is read without any.
+  style sheet that is missing or larger than 64 KiB is read without any. With `show_images` the
+  pictures go to the image sink of `open` (the book's `images` folder, converted for the page),
+  which reads the zip entry in 4 KiB pieces, polling `should_abort`. A document missing from the
+  archive or damaged has no events; a read error leaves the source where it was, and the next
+  batch opens the document again and skips to the last markup read.
 - FB2 (`Fb2Source`), also from a zip archive: emits the document events, and `open` pairs it
   with the `Paginator` (`LongBlocks::MovingMark`: a paragraph of more than 512 words is laid out
   by its complete lines as its words come). Read once, front to back, with continuous page
@@ -44,10 +52,13 @@ uses `FileKind` to tell which uploaded files are books.
   be sought in) and frees its markup buffer. A read error, or markup that cannot be read, leaves
   the source where it was: the next batch opens the book again and skips to the last markup
   read. `should_abort` is polled every 256 elements and texts, and around each picture.
-- HTML and XHTML (`html::HtmlChapterParser`, also the chapter parser of EPUB): block and inline
-  elements, lists, `pre`, hidden elements and tables left out (a table becomes
-  `[Table omitted]`), pictures between blocks; a whole `.html` file takes its headings as
-  chapters. `Html5Normalizer` makes real-world HTML acceptable to the XML parser on the fly;
+- HTML and XHTML (`HtmlSource`, also the source of the documents of EPUB; `HtmlBook` pairs it
+  with the `Paginator`'s HTML rules and `LongBlocks::MarkAtSoftBreak`): block and inline elements,
+  lists, `pre`, hidden elements and tables left out (a table becomes the `Marker`
+  `[Table omitted]`, a picture that cannot be shown `[Image]`), pictures between blocks, margins
+  and paddings as block `Insets` and `SpaceBelow`, `<br>` as `LineBreak`; a whole `.html` file
+  takes its headings as chapters. `should_abort` is polled every 256 elements and texts, after
+  each 4 KiB of skipped text, and around each picture. `Html5Normalizer` makes real-world HTML acceptable to the XML parser on the fly;
   `lookup_entity` holds the named entities, a table generated once from PapyriX and kept as code.
 - CSS (`html::css`): `tag`, `.class` and `tag.class` selectors and the `style` attribute;
   `text-align`, `font-style`, `font-weight`, `direction`, `margin*`, `padding*` and `display`.
@@ -248,6 +259,10 @@ configuration and runs `nix develop -c just check`.
   let a section take the rest of the last paragraph) or the old filler gave a batch more pages
   than asked for, which the paginator does not copy. The digest tests of plain text, Markdown and
   FB2 also check that the positions of the events of every input never go back.
+- `tests/html_differential.rs` compares `HtmlSource` and the paginator with the old HTML/EPUB
+  filler (`LegacyEpubParser`, `HtmlChapterParser`, kept for it) on every HTML and EPUB file of
+  the test books (also inside archives) and generated documents and books, in six layouts and
+  four batch sizes (`cargo test --release`; a debug build compares one layout and two).
 
 There are no snapshots of the zipped books; the tests compare them with the plain ones. The
 snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that

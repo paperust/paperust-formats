@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use paperust_fonts::Style;
-use paperust_formats::epub::EpubParser;
+use paperust_formats::html::HtmlBook;
 use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig};
 use paperust_text::Codepoints;
 
@@ -30,11 +30,11 @@ fn config() -> RenderConfig {
     }
 }
 
-fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, EpubParser) {
-    paginate_parser(EpubParser::new(path, config()), first_batch)
+fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, HtmlBook) {
+    paginate_parser(HtmlBook::epub(path, config(), None), first_batch)
 }
 
-fn paginate_parser(mut parser: EpubParser, first_batch: u32) -> (Vec<Page>, EpubParser) {
+fn paginate_parser(mut parser: HtmlBook, first_batch: u32) -> (Vec<Page>, HtmlBook) {
     let measure = FontMeasure::new(common::reader_family());
     let mut pages = Vec::new();
     let mut batch = first_batch;
@@ -117,7 +117,7 @@ fn files_named(dir: &Path, extension: &str) -> usize {
 fn pictures_are_placed_as_in_the_snapshot() {
     let book = testdata("books/images.epub");
     let images = temp_dir("pictures");
-    let (pages, parser) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), 5);
+    let (pages, parser) = paginate_parser(HtmlBook::epub(&book, config(), Some(&images)), 5);
     common::assert_snapshot("images.epub.txt", &dump(&pages));
     // The palette picture is the target of a table of contents entry; the thin rule is left out
     // and its id goes to the next word.
@@ -139,7 +139,7 @@ fn pictures_are_placed_as_in_the_snapshot() {
     assert_eq!(std::fs::read_dir(&images).unwrap().count(), 8);
 
     // A second layout takes the pictures from the folder and gives the same pages.
-    let (again, _) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), 0);
+    let (again, _) = paginate_parser(HtmlBook::epub(&book, config(), Some(&images)), 0);
     assert!(again == pages, "pages from the image cache differ");
     std::fs::remove_dir_all(&images).unwrap();
 }
@@ -148,9 +148,9 @@ fn pictures_are_placed_as_in_the_snapshot() {
 fn batch_size_does_not_change_pictures() {
     let book = testdata("books/images.epub");
     let images = temp_dir("picture-batches");
-    let (unlimited, whole) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), 0);
+    let (unlimited, whole) = paginate_parser(HtmlBook::epub(&book, config(), Some(&images)), 0);
     for batch in [1, 2, 3, 5] {
-        let (batched, parser) = paginate_parser(EpubParser::new(&book, config()).with_images(images.clone()), batch);
+        let (batched, parser) = paginate_parser(HtmlBook::epub(&book, config(), Some(&images)), batch);
         assert!(batched == unlimited, "batch size {batch} gives different pages");
         assert_eq!(parser.sections(), whole.sections(), "batch size {batch}");
     }
@@ -170,7 +170,7 @@ fn pictures_without_a_folder_are_placeholders() {
 fn a_request_to_stop_ends_the_batch_at_a_picture() {
     let book = testdata("books/images.epub");
     let images = temp_dir("picture-abort");
-    let mut parser = EpubParser::new(&book, config()).with_images(images.clone());
+    let mut parser = HtmlBook::epub(&book, config(), Some(&images));
     let measure = FontMeasure::new(common::reader_family());
     // The first picture comes on the first page: stop as soon as it is being converted.
     let mut calls = 0;
@@ -286,7 +286,7 @@ fn broken_books_fail_without_panicking() {
     let dir = std::env::temp_dir().join(format!("paperust-epub-broken-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("text.epub"), "not a zip").unwrap();
-    let mut parser = EpubParser::new(dir.join("text.epub"), config());
+    let mut parser = HtmlBook::epub(dir.join("text.epub"), config(), None);
     assert!(!parser.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
     assert!(!parser.has_more_content());
     std::fs::remove_dir_all(&dir).unwrap();

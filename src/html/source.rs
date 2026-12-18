@@ -1,0 +1,2092 @@
+//! HTML documents as document events: a `.html` file, or the documents of an EPUB book's spine.
+//!
+//! The element handling is a port of `ChapterHtmlSlimParser` of the C++ firmware, as the filler
+//! before the events had it, and its quirks are kept so that the pages stay those of that filler:
+//!
+//! - `p`, `div`, `li`, `blockquote`, `pre`, `br` and a few more start a new block; a block ends
+//!   only when the next one starts, so text after `</p>` joins the paragraph before it. A block
+//!   that has no words yet takes the style of the next instead ([`Paginator::with_html_blocks`]);
+//! - headings are bold and centred; `b`, `strong` are bold; `i`, `em`, `code`, `tt`, `kbd`,
+//!   `samp` are italic; list items get `•` or `1.` in front ([`Event::Marker`]);
+//! - `head`, tables, hidden elements, page-break markers and hidden anchors are left out; a
+//!   table becomes `[Table omitted]`;
+//! - pictures of an EPUB document, with an [`ImageSink`], become [`Event::Image`]: the paragraph
+//!   before the picture is laid out to its end and goes on after it. Pictures smaller than 20
+//!   pixels and of unknown types are left out; one that cannot be read shows as `[Image]` or
+//!   `[Image: alt text]`, as do all pictures without a sink (a single HTML file);
+//! - `pre` keeps line breaks ([`Event::LineBreak`]) and spaces (no-break spaces);
+//! - the five XML entities, numeric references and the HTML entities of `htmlEntities.cpp`;
+//! - CSS from the book's style sheets and `style` attributes ([`super::css`]): alignment, bold
+//!   and italic, direction, `display: none`, and margins and paddings, which become the insets
+//!   of the blocks ([`Insets`]) and the space below them ([`Event::SpaceBelow`]), in pixels of
+//!   the size of 1em that [`HtmlSource::set_em`] gives. Horizontal insets add up through nested
+//!   blocks, at most two line heights per block; vertical ones are at most four line heights;
+//! - a paragraph longer than the layout window is laid out by complete lines where the filler
+//!   checked its size ([`LongBlocks::MarkAtSoftBreak`]): after a word that white space ends and
+//!   at the end of each text of the markup, where the source emits [`Event::SoftBreak`];
+//! - with [`HtmlSource::with_header_sections`], a heading is a chapter ([`Event::Chapter`] at its
+//!   first word, named by its words between [`Event::TitleStart`] and [`Event::TitleEnd`]); a
+//!   heading whose block ends without a word has none;
+//! - elements nested deeper than 100 levels are read as plain text; broken markup ends the
+//!   document with the text read so far.
+//!
+//! Every document starts in a block of its own and ends with [`Event::BlockEnd`], and with an
+//! [`Event::PageBreak`] if documents follow in the spine. The paginator's HTML rules make both the
+//! end of a part: its last page is emitted even when empty, as the C++ firmware does, so an empty
+//! chapter takes a page. A document missing from the archive, or that cannot be read at all, has
+//! no events.
+//!
+//! The position of an event is an offset in the document as the XML reader reads it: the file
+//! or archive entry transcoded to UTF-8 (without the byte order mark) and made acceptable to XML
+//! by [`super::Html5Normalizer`]; `spine` is the document's index in the spine of an EPUB book, 0
+//! for an HTML file. A run is placed at the first byte of its word (the character of a reference
+//! at its `&`), other events at their markup, or at the first byte of a word that markup splits,
+//! if they come within it, so positions never go back. [`Event::Anchor`] is emitted
+//! for the ids that the book's table of contents points at.
+//!
+//! The document is kept open between batches, as an archive entry cannot be sought in; a pause
+//! frees the buffer of the markup, keeping only the rest of a text that a batch stopped in. A read
+//! error leaves the source where it was: the next pull opens the document again and skips to the
+//! end of the last markup read. A document that cannot be read at all (a damaged entry) is left
+//! out of an EPUB book, as before; for an HTML file it is an error. A document that got shorter
+//! ends where it was read. `should_abort` is polled once
+//! per [`EVENTS_PER_ABORT_CHECK`] elements and texts, after each long text of a skipped element, and
+//! before, during and after a picture is converted; a stop there is an error of kind
+//! `Interrupted`, after which the next pull goes on.
+//!
+//! [`Paginator::with_html_blocks`]: paperust_layout::Paginator::with_html_blocks
+//! [`LongBlocks::MarkAtSoftBreak`]: paperust_layout::LongBlocks::MarkAtSoftBreak
+
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use paperust_doc::{
+    Align, Block, Direction, Event, EventSource, Image, ImageSink, InlineStyle, Insets, Located, Picture, PictureBytes,
+    Progress, Role, SourcePos,
+};
+use paperust_text::normalize_nfc;
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event as Xml};
+
+use super::Html5Normalizer;
+use super::css::{CssLength, CssStyle, Emphasis, StyleSheet, TextAlign};
+use super::images::{MAX_IMAGE_FILE_BYTES, is_supported_image};
+use super::{attribute_text, reference_text};
+use crate::epub::{EpubBook, find_entry, folder_of, resolve};
+use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
+use crate::zip::ZipArchive;
+
+/// A run of this many bytes without whitespace is cut into separate words.
+const MAX_WORD_BYTES: usize = 200;
+/// Elements nested deeper than this are read as plain text.
+const MAX_DEPTH: i32 = 100;
+/// `should_abort` is polled once per this many XML events.
+pub const EVENTS_PER_ABORT_CHECK: u32 = 256;
+const NO_DEPTH: i32 = i32::MAX;
+/// Largest XML event (a tag or a run of text between tags) the parser accepts.
+const MAX_EVENT_BYTES: usize = 128 * 1024;
+/// Longest alternative text of an image kept for its placeholder.
+const MAX_ALT_BYTES: usize = 160;
+/// Longest element id looked at.
+const MAX_ID_BYTES: usize = 256;
+/// Longest `class` and `style` attribute looked at.
+const MAX_CLASS_BYTES: usize = 1024;
+const MAX_STYLE_BYTES: usize = 4096;
+/// Largest horizontal inset of one block, and largest vertical one, in line heights.
+const MAX_HORIZONTAL_INSET_EM: f32 = 2.0;
+const MAX_VERTICAL_INSET_EM: f32 = 4.0;
+/// Most spaces of `pre` text kept in front of a word; more than a line's worth only makes a
+/// longer run of no-break spaces.
+const MAX_PRE_SPACES: usize = MAX_WORD_BYTES / 2;
+/// Skipped text of at least this size is followed by a poll of `should_abort`.
+const SKIP_POLL_BYTES: u64 = 4096;
+/// Bytes copied at once from a picture of the archive, between polls of `should_abort`.
+const COPY_CHUNK: usize = 4096;
+
+// A word (and the at most three bytes that a cut moves on), and a placeholder of `[Image: `, an
+// alt text and `]`, are one run; `normalize_nfc` never lengthens a word.
+const _: () = assert!(MAX_WORD_BYTES + 3 <= paperust_doc::MAX_RUN_BYTES);
+const _: () = assert!(MAX_ALT_BYTES + 9 <= paperust_doc::MAX_RUN_BYTES);
+
+const HEADER_TAGS: [&[u8]; 6] = [b"h1", b"h2", b"h3", b"h4", b"h5", b"h6"];
+const BLOCK_TAGS: [&[u8]; 9] =
+    [b"p", b"li", b"div", b"br", b"blockquote", b"question", b"answer", b"quotation", b"pre"];
+const BOLD_TAGS: [&[u8]; 2] = [b"b", b"strong"];
+/// Monospace tags are italic: there is no monospace font.
+const ITALIC_TAGS: [&[u8]; 6] = [b"i", b"em", b"code", b"tt", b"kbd", b"samp"];
+
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\r' | b'\n' | b'\t')
+}
+
+fn interrupted() -> io::Error {
+    io::Error::from(io::ErrorKind::Interrupted)
+}
+
+/// An error that reading the document again would only repeat: a damaged archive entry or
+/// markup the XML reader cannot read (an event past its size limit included). Other errors, of
+/// the card, are worth another try.
+fn is_damage(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Unsupported)
+}
+
+/// A document of an EPUB book that cannot be read for good: damaged, or gone from the archive.
+fn is_lost(kind: io::ErrorKind) -> bool {
+    is_damage(kind) || kind == io::ErrorKind::NotFound
+}
+
+/// The error of the XML reader as an I/O error: a read error keeps its kind, broken markup is
+/// `InvalidData`.
+fn xml_error(error: quick_xml::Error) -> io::Error {
+    match error {
+        quick_xml::Error::Io(error) => io::Error::from(error.kind()),
+        _ => io::Error::from(io::ErrorKind::InvalidData),
+    }
+}
+
+/// The attributes the parser looks at.
+#[derive(Default)]
+struct Attributes {
+    hidden: bool,
+    src: Vec<u8>,
+    alt: Vec<u8>,
+    dir: Vec<u8>,
+    page_break: bool,
+    aria_hidden: bool,
+    id: Vec<u8>,
+    class: String,
+    style: String,
+}
+
+fn read_attributes(element: &BytesStart) -> Attributes {
+    let mut found = Attributes::default();
+    for attribute in element.attributes().with_checks(false).flatten() {
+        let value: &[u8] = attribute.value.as_bytes();
+        match attribute.key.as_ref().as_bytes() {
+            b"hidden" => found.hidden = true,
+            b"src" => found.src = value.to_vec(),
+            b"alt" => found.alt = attribute_text(value, MAX_ALT_BYTES),
+            b"dir" => found.dir = value.to_vec(),
+            b"role" if value == b"doc-pagebreak" => found.page_break = true,
+            b"epub:type" if value == b"pagebreak" => found.page_break = true,
+            b"aria-hidden" if value == b"true" => found.aria_hidden = true,
+            b"id" if value.len() <= MAX_ID_BYTES => found.id = value.to_vec(),
+            b"class" => found.class = String::from_utf8_lossy(&value[..value.len().min(MAX_CLASS_BYTES)]).into_owned(),
+            b"style" => found.style = String::from_utf8_lossy(&attribute_text(value, MAX_STYLE_BYTES)).into_owned(),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Alignment and insets of a block, in pixels: `BlockStyle` of the C++ firmware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoxStyle {
+    alignment: Align,
+    /// The alignment is the element's own, not inherited.
+    alignment_defined: bool,
+    margin_top: i16,
+    margin_bottom: i16,
+    margin_left: i16,
+    margin_right: i16,
+    padding_top: i16,
+    padding_bottom: i16,
+    padding_left: i16,
+    padding_right: i16,
+}
+
+impl Default for BoxStyle {
+    fn default() -> Self {
+        Self {
+            alignment: Align::Justify,
+            alignment_defined: false,
+            margin_top: 0,
+            margin_bottom: 0,
+            margin_left: 0,
+            margin_right: 0,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_left: 0,
+            padding_right: 0,
+        }
+    }
+}
+
+impl BoxStyle {
+    /// The block style of an element's CSS. Without `text-align` the block takes the reader's
+    /// paragraph alignment, which the block around it may override.
+    fn from_css(css: &CssStyle, em_size: f32, viewport_width: f32) -> Self {
+        let horizontal = (em_size * MAX_HORIZONTAL_INSET_EM) as i16;
+        let vertical = (em_size * MAX_VERTICAL_INSET_EM) as i16;
+        let px = |length: Option<CssLength>, limit: i16| {
+            length.map_or(0, |length| length.to_pixels_i16(em_size, viewport_width)).clamp(0, limit.max(0))
+        };
+        Self {
+            alignment: match css.text_align {
+                Some(TextAlign::Left) => Align::Left,
+                Some(TextAlign::Right) => Align::Right,
+                Some(TextAlign::Center) => Align::Center,
+                Some(TextAlign::Justify) => Align::Justify,
+                None => Align::Default,
+            },
+            alignment_defined: css.text_align.is_some(),
+            margin_top: px(css.margin_top, vertical),
+            margin_bottom: px(css.margin_bottom, vertical),
+            margin_left: px(css.margin_left, horizontal),
+            margin_right: px(css.margin_right, horizontal),
+            padding_top: px(css.padding_top, vertical),
+            padding_bottom: px(css.padding_bottom, vertical),
+            padding_left: px(css.padding_left, horizontal),
+            padding_right: px(css.padding_right, horizontal),
+        }
+    }
+
+    fn bottom_inset(&self) -> u16 {
+        // Both are clamped to zero or more.
+        (i32::from(self.margin_bottom) + i32::from(self.padding_bottom)) as u16
+    }
+
+    /// The insets of a block with this style, as the paginator takes them.
+    fn insets(&self) -> Insets {
+        let sum = |a: i16, b: i16| (i32::from(a) + i32::from(b)) as u16;
+        Insets {
+            top: sum(self.margin_top, self.padding_top),
+            bottom: self.bottom_inset(),
+            left: sum(self.margin_left, self.padding_left),
+            right: sum(self.margin_right, self.padding_right),
+        }
+    }
+
+    fn without_bottom(self) -> Self {
+        Self { margin_bottom: 0, padding_bottom: 0, ..self }
+    }
+
+    fn without_vertical(self) -> Self {
+        Self { margin_top: 0, padding_top: 0, margin_bottom: 0, padding_bottom: 0, ..self }
+    }
+
+    /// Adds the bottom space of a block that ends to this block's.
+    fn add_bottom(self, source: &Self) -> Self {
+        Self {
+            margin_bottom: self.margin_bottom.max(source.margin_bottom),
+            padding_bottom: self.padding_bottom.saturating_add(source.padding_bottom),
+            ..self
+        }
+    }
+
+    /// A child block inside this one. `horizontal`: insets add up and an undefined alignment is
+    /// inherited; otherwise the vertical margins collapse and paddings add up.
+    fn combined(&self, child: &Self, horizontal: bool) -> Self {
+        let mut result = *child;
+        if horizontal {
+            result.margin_left = child.margin_left.saturating_add(self.margin_left);
+            result.margin_right = child.margin_right.saturating_add(self.margin_right);
+            result.padding_left = child.padding_left.saturating_add(self.padding_left);
+            result.padding_right = child.padding_right.saturating_add(self.padding_right);
+            if !child.alignment_defined && self.alignment_defined {
+                result.alignment = self.alignment;
+                result.alignment_defined = true;
+            }
+        } else {
+            result.margin_top = child.margin_top.max(self.margin_top);
+            result.margin_bottom = child.margin_bottom.max(self.margin_bottom);
+            result.padding_top = child.padding_top.saturating_add(self.padding_top);
+            result.padding_bottom = child.padding_bottom.saturating_add(self.padding_bottom);
+        }
+        result
+    }
+}
+
+/// The chapter of a heading ([`HtmlSource::with_header_sections`]), as the filler before the
+/// events kept its title. A heading's chapter is announced with the first word that joins the
+/// block after the heading starts (its first line is the chapter's page); a block that starts
+/// before such a word drops it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Title {
+    None,
+    /// No word yet; `naming` while the heading is open, so that its words name the chapter.
+    Waiting {
+        naming: bool,
+    },
+    /// Announced; `naming` while the words name it ([`Event::TitleEnd`] ends that).
+    Announced {
+        naming: bool,
+    },
+}
+
+/// An event waiting to be pulled.
+#[derive(Debug, Clone, Copy)]
+enum Ready {
+    /// The tag in the EPUB book's package.
+    Language,
+    Direction(Direction),
+    /// The block in `Queue::block`.
+    BlockStart,
+    BlockEnd,
+    /// The word in `HtmlSource::run`.
+    Run(InlineStyle),
+    SoftBreak,
+    LineBreak,
+    SpaceBelow(u16),
+    /// The word in `HtmlSource::marker`.
+    Marker(InlineStyle),
+    /// The picture in `Queue::image`.
+    Image,
+    /// The id `HtmlSource::wanted[index]`.
+    Anchor(u16),
+    Chapter,
+    TitleStart,
+    TitleEnd,
+    PageBreak,
+}
+
+/// The most events one step makes: a picture's placeholder after the first word of a heading
+/// ends the word (its chapter, its title, its run), opens the placeholder's block with its
+/// direction, and adds its anchor and its placeholder: seven.
+const READY_SIZE: usize = 10;
+
+/// Events made by a step and not pulled yet, with their positions, in arrays that need no heap.
+/// A step comes only once the events of the one before are pulled, and makes at most one block
+/// and one picture, which wait beside the queue.
+#[derive(Debug, Clone, Copy)]
+struct Queue {
+    items: [Ready; READY_SIZE],
+    positions: [u32; READY_SIZE],
+    next: u8,
+    len: u8,
+    block: Block,
+    image: Image,
+}
+
+impl Queue {
+    const EMPTY: Self = Self {
+        items: [Ready::BlockEnd; READY_SIZE],
+        positions: [0; READY_SIZE],
+        next: 0,
+        len: 0,
+        block: Block::PARAGRAPH,
+        image: Image { handle: paperust_doc::ImageHandle(0), width: 0, height: 0 },
+    };
+
+    fn push(&mut self, ready: Ready, at: u64) {
+        debug_assert!(usize::from(self.len) < READY_SIZE, "more events for one step than the queue holds");
+        let index = usize::from(self.len).min(READY_SIZE - 1);
+        (self.items[index], self.positions[index]) = (ready, SourcePos::at_offset(0, at).byte);
+        self.len = (self.len + 1).min(READY_SIZE as u8);
+    }
+
+    fn push_block(&mut self, block: Block, at: u64) {
+        debug_assert!(
+            !self.items[usize::from(self.next)..usize::from(self.len)]
+                .iter()
+                .any(|ready| matches!(ready, Ready::BlockStart))
+        );
+        self.block = block;
+        self.push(Ready::BlockStart, at);
+    }
+
+    fn push_image(&mut self, image: Image, at: u64) {
+        self.image = image;
+        self.push(Ready::Image, at);
+    }
+
+    fn pop(&mut self) -> Option<(Ready, u32)> {
+        if self.next >= self.len {
+            (self.next, self.len) = (0, 0);
+            return None;
+        }
+        let index = usize::from(self.next);
+        self.next += 1;
+        Some((self.items[index], self.positions[index]))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.next >= self.len
+    }
+
+    /// The `BlockStart` waiting, to give it the insets that its element sets right after.
+    fn waiting_block(&mut self) -> Option<&mut Block> {
+        let waiting = &self.items[usize::from(self.next)..usize::from(self.len)];
+        waiting.iter().any(|ready| matches!(ready, Ready::BlockStart)).then_some(&mut self.block)
+    }
+
+    /// The `Run` waiting, if any.
+    fn has_run(&self) -> bool {
+        self.items[usize::from(self.next)..usize::from(self.len)].iter().any(|ready| matches!(ready, Ready::Run(_)))
+    }
+}
+
+/// A text being read byte by byte: `HtmlSource::buffer[start..end]`. Its byte `i` is at `at + i`
+/// of the document, or, for the character of a reference, all of it at `at`.
+#[derive(Debug, Clone, Copy)]
+struct TextCursor {
+    // A text is at most `MAX_EVENT_BYTES` long.
+    start: u32,
+    end: u32,
+    at: u64,
+    reference: bool,
+}
+
+/// A picture met, waiting for the next step, or for the next pull after a request to stop came
+/// before or after its conversion. The sink keeps what it converted, so a picture converted again
+/// is quickly done.
+struct PendingPicture {
+    src: Vec<u8>,
+    alt: Vec<u8>,
+    id: Vec<u8>,
+    at: u64,
+}
+
+/// The end of an element that is empty (`<br/>`), which comes in the step after its start.
+#[derive(Debug, Clone, Copy)]
+struct End {
+    block: bool,
+}
+
+impl End {
+    fn of(name: &[u8]) -> Self {
+        Self { block: HEADER_TAGS.contains(&name) || BLOCK_TAGS.contains(&name) }
+    }
+}
+
+/// Where the source is in the book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The EPUB package is not read yet.
+    Package,
+    /// Between documents: the next one opens.
+    Next,
+    /// In the document `HtmlSource::spine`.
+    Document,
+    /// The end of the book.
+    Done,
+}
+
+type HtmlReader = Reader<EventLimit<BufReader<Html5Normalizer<Utf8Source>>>>;
+
+/// The events of an HTML file or of the documents of an EPUB book.
+pub struct HtmlSource {
+    path: PathBuf,
+    /// Name of the HTML file inside the zip archive at `path`, if it is in an archive.
+    entry: Option<String>,
+    /// The package of an EPUB book, once read; `None` for an HTML file.
+    epub: Option<Box<EpubBook>>,
+    is_epub: bool,
+    /// The package cannot be read: an error at every pull.
+    broken: bool,
+    phase: Phase,
+    /// Index in the spine of the document being read, or of the next one between documents.
+    spine: u16,
+    /// Headings are chapters.
+    header_sections: bool,
+    /// The size of 1em and the width of the page, in pixels, for CSS lengths.
+    em: f32,
+    page_width: f32,
+    images: Option<Box<dyn ImageSink>>,
+    /// The paginator's direction, as the events left it.
+    rtl: bool,
+
+    // The document being read.
+    reader: Option<HtmlReader>,
+    open_elements: OpenElements,
+    /// The document was opened once: after an error it is opened again and read up to `done`.
+    started: bool,
+    /// The offset at which the reader started, and the end of the last markup read.
+    base: u64,
+    done: u64,
+    /// Bytes of the document read and its size, and the bytes of the documents before it.
+    consumed: u64,
+    size: u64,
+    consumed_before: u64,
+    xml_events: u32,
+    /// The markup being read; while `text` is set, the text being read.
+    buffer: Vec<u8>,
+    text: Option<TextCursor>,
+    /// The ids of the document that the table of contents points at.
+    wanted: Vec<String>,
+    style_sheet: Option<Arc<StyleSheet>>,
+    picture: Option<Box<PendingPicture>>,
+    end: Option<End>,
+
+    // Position in the document, as the filler before the events kept it.
+    depth: i32,
+    skip_until_depth: i32,
+    preformatted_until_depth: i32,
+    rtl_until_depth: i32,
+    /// Direction of the next block.
+    pending_rtl: bool,
+    /// Bold and italic of the elements open at each depth, one bit per depth; bit zero is the
+    /// document.
+    bold_at: u128,
+    italic_at: u128,
+    /// Spaces of `pre` text waiting to be put in front of the next word.
+    pre_spaces: u8,
+    /// Styles of the open blocks with the depth of their element; the first entry is the
+    /// document's. Entries end with their depth, whatever the closing tag says, so mismatched
+    /// tags cannot make the list grow.
+    box_stack: Vec<(i32, BoxStyle)>,
+    /// Style of the open block, as its insets stand.
+    current_box: BoxStyle,
+    /// Open lists: their depth, whether they are numbered, and the last number.
+    lists: Vec<(i32, bool, u32)>,
+    /// Depth of the heading being read.
+    header_depth: i32,
+    title: Title,
+
+    /// The word being collected, its style and its position.
+    word: Vec<u8>,
+    word_bold: bool,
+    word_italic: bool,
+    word_start: u64,
+    /// The open block has words not laid out to its end, and its alignment.
+    block_words: bool,
+    block_align: Align,
+    /// The word of a `Run` and the text of a `Marker` waiting in the queue.
+    run: Vec<u8>,
+    marker: Vec<u8>,
+    ready: Queue,
+}
+
+impl HtmlSource {
+    fn new(path: PathBuf, entry: Option<String>, is_epub: bool) -> Self {
+        Self {
+            path,
+            entry,
+            epub: None,
+            is_epub,
+            broken: false,
+            phase: if is_epub { Phase::Package } else { Phase::Next },
+            spine: 0,
+            header_sections: false,
+            em: 0.0,
+            page_width: 0.0,
+            images: None,
+            rtl: false,
+            reader: None,
+            open_elements: OpenElements::default(),
+            started: false,
+            base: 0,
+            done: 0,
+            consumed: 0,
+            size: 0,
+            consumed_before: 0,
+            xml_events: 0,
+            buffer: Vec::new(),
+            text: None,
+            wanted: Vec::new(),
+            style_sheet: None,
+            picture: None,
+            end: None,
+            depth: 0,
+            skip_until_depth: NO_DEPTH,
+            preformatted_until_depth: NO_DEPTH,
+            rtl_until_depth: NO_DEPTH,
+            pending_rtl: false,
+            bold_at: 0,
+            italic_at: 0,
+            pre_spaces: 0,
+            box_stack: Vec::new(),
+            current_box: BoxStyle::default(),
+            lists: Vec::new(),
+            header_depth: NO_DEPTH,
+            title: Title::None,
+            word: Vec::new(),
+            word_bold: false,
+            word_italic: false,
+            word_start: 0,
+            block_words: false,
+            block_align: Align::Default,
+            run: Vec::new(),
+            marker: Vec::new(),
+            ready: Queue::EMPTY,
+        }
+    }
+
+    /// The events of the HTML file at `path`, or of the file `entry` of the zip archive at `path`.
+    pub fn html(path: impl Into<PathBuf>, entry: Option<String>) -> Self {
+        Self::new(path.into(), entry, false)
+    }
+
+    /// The events of the documents of the EPUB book at `path`, one after the other.
+    pub fn epub(path: impl Into<PathBuf>) -> Self {
+        Self::new(path.into(), None, true)
+    }
+
+    /// Hands the pictures of an EPUB book to `sink`; without one they are placeholders.
+    pub fn with_images(mut self, sink: Box<dyn ImageSink>) -> Self {
+        self.images = Some(sink);
+        self
+    }
+
+    /// Makes every heading a chapter, named by the heading's words. For a document that is a
+    /// whole book; an EPUB book takes its chapters from its table of contents.
+    pub fn with_header_sections(mut self) -> Self {
+        self.header_sections = true;
+        self
+    }
+
+    /// The size of 1em (the line height of the font) and the width of the page, in pixels, which
+    /// CSS lengths are resolved with. It should not change within a book.
+    pub fn set_em(&mut self, em: u16, page_width: u16) {
+        (self.em, self.page_width) = (f32::from(em), f32::from(page_width));
+    }
+
+    /// The source reads an EPUB book.
+    pub fn is_epub(&self) -> bool {
+        self.is_epub
+    }
+
+    /// The EPUB book, once its package is read.
+    pub(crate) fn book(&self) -> Option<&EpubBook> {
+        self.epub.as_deref()
+    }
+
+    /// The EPUB package cannot be read: the book has no events, and every pull fails.
+    pub(crate) fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    fn slot(depth: i32) -> u32 {
+        depth.clamp(0, MAX_DEPTH + 1) as u32
+    }
+
+    fn bit(bits: u128, depth: i32) -> bool {
+        bits & (1 << Self::slot(depth)) != 0
+    }
+
+    fn set_bit(bits: &mut u128, depth: i32, on: bool) {
+        let mask = 1 << Self::slot(depth);
+        if on { *bits |= mask } else { *bits &= !mask }
+    }
+
+    fn bold(&self) -> bool {
+        Self::bit(self.bold_at, self.depth)
+    }
+
+    fn italic(&self) -> bool {
+        Self::bit(self.italic_at, self.depth)
+    }
+
+    /// Queues the start of a block, placed as [`Self::push`] places events.
+    fn push_block(&mut self, block: Block, at: u64) {
+        let at = if self.word.is_empty() { at } else { at.min(self.word_start) };
+        self.ready.push_block(block, at);
+    }
+
+    /// Queues a picture, placed as [`Self::push`] places events.
+    fn push_image(&mut self, image: Image, at: u64) {
+        let at = if self.word.is_empty() { at } else { at.min(self.word_start) };
+        self.ready.push_image(image, at);
+    }
+
+    /// Queues an event other than a word. A word being collected comes after it, so the event is
+    /// placed at the word's first byte: positions never go back.
+    fn push(&mut self, ready: Ready, at: u64) {
+        let at = if self.word.is_empty() { at } else { at.min(self.word_start) };
+        self.ready.push(ready, at);
+    }
+
+    /// The first word or placeholder after a heading started announces its chapter.
+    fn announce_title(&mut self, at: u64) {
+        if let Title::Waiting { naming } = self.title {
+            self.ready.push(Ready::Chapter, at);
+            if naming {
+                self.ready.push(Ready::TitleStart, at);
+            }
+            self.title = Title::Announced { naming };
+        }
+    }
+
+    /// Moves the collected word into the open block: it waits in `run` for its event.
+    fn flush_word(&mut self) {
+        if self.word.is_empty() {
+            return;
+        }
+        debug_assert!(!self.ready.has_run(), "two words in one step");
+        self.run.clear();
+        self.run.extend_from_slice(&self.word);
+        self.word.clear();
+        normalize_nfc(&mut self.run);
+        let at = self.word_start;
+        self.announce_title(at);
+        let style = InlineStyle { bold: self.word_bold, italic: self.word_italic };
+        self.ready.push(Ready::Run(style), at);
+        self.block_words = true;
+    }
+
+    /// Like [`Self::flush_word`], and lets the paginator lay out the complete lines of the block
+    /// when it has grown to its mark, so no markup can make a block grow without bound.
+    fn flush_word_bounded(&mut self, at: u64) {
+        self.flush_word();
+        self.push(Ready::SoftBreak, at);
+    }
+
+    /// Adds a word that does not come from the text (a list marker, a placeholder).
+    fn add_whole_word(&mut self, word: &[u8], style: InlineStyle, at: u64) {
+        self.marker.clear();
+        self.marker.extend_from_slice(word);
+        self.announce_title(at);
+        self.push(Ready::Marker(style), at);
+        self.block_words = true;
+    }
+
+    /// Ends the open block and starts one aligned by `align`: the paginator lays out the open
+    /// block if it has words, and otherwise gives it the new style. `line_break`: the open block
+    /// ends a line, not a paragraph (`<br>`, a new line of `pre`), so no paragraph spacing
+    /// follows it. The insets of the new block are those of the open one, until the element
+    /// sets its own ([`Self::set_box`]).
+    fn start_new_block(&mut self, align: Align, role: Role, line_break: bool, at: u64) {
+        self.flush_word();
+        if self.block_words {
+            if line_break {
+                self.push(Ready::LineBreak, at);
+            }
+            // The block is laid out to its end: the next has no insets of its own yet.
+            self.current_box = BoxStyle::default();
+            self.block_words = false;
+        } else if matches!(self.title, Title::Waiting { .. }) {
+            // A heading whose block ended without a word has no chapter.
+            self.title = Title::None;
+        }
+        self.block_align = align;
+        let block = Block::new(role, align).with_insets(self.current_box.insets());
+        self.push_block(block, at);
+        self.set_direction(at);
+    }
+
+    /// The direction of the block just started.
+    fn set_direction(&mut self, at: u64) {
+        if self.rtl != self.pending_rtl {
+            self.rtl = self.pending_rtl;
+            let direction = if self.rtl { Direction::Rtl } else { Direction::Ltr };
+            self.push(Ready::Direction(direction), at);
+        }
+    }
+
+    /// Gives the block just started the style of its element; an empty block before it
+    /// (`collapse_vertical`) collapses its vertical margins with this one's.
+    fn apply_box(&mut self, accumulated: BoxStyle, collapse_vertical: bool) {
+        let mut style = accumulated.without_bottom();
+        if collapse_vertical {
+            style = self.current_box.combined(&style, false);
+        }
+        self.set_box(style);
+    }
+
+    /// The insets of the open block, given to its `BlockStart` waiting in the queue.
+    fn set_box(&mut self, style: BoxStyle) {
+        self.current_box = style;
+        let insets = style.insets();
+        if let Some(block) = self.ready.waiting_block() {
+            block.insets = insets;
+        }
+    }
+
+    /// After a line break inside a block (`br`, a new line of `pre`), the next line keeps the
+    /// block's indent; its vertical space was spent.
+    fn continue_insets(&mut self) {
+        let Some((_, open)) = self.box_stack.last() else { return };
+        self.set_box(open.without_vertical());
+    }
+
+    /// Notes an element id that the table of contents points at.
+    fn defer_anchor(&mut self, id: &[u8], at: u64) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(index) = self.wanted.iter().position(|wanted| wanted.as_bytes() == id) {
+            self.push(Ready::Anchor(index as u16), at);
+        }
+    }
+
+    fn on_start(&mut self, element: &BytesStart, at: u64) {
+        let depth = self.depth;
+        // Too deep: the element is read as plain text.
+        if depth >= MAX_DEPTH {
+            self.depth += 1;
+            return;
+        }
+        let (bold, italic) = (Self::bit(self.bold_at, depth), Self::bit(self.italic_at, depth));
+        Self::set_bit(&mut self.bold_at, depth + 1, bold);
+        Self::set_bit(&mut self.italic_at, depth + 1, italic);
+        if self.skip_until_depth < depth {
+            self.depth += 1;
+            return;
+        }
+        let name = element.name();
+        let name = name.as_ref().as_bytes();
+        let attributes = read_attributes(element);
+
+        let skip = attributes.hidden
+            || name == b"head"
+            || attributes.page_break
+            || (name == b"a" && attributes.aria_hidden)
+            || (name == b"img" && !attributes.src.is_empty() && !is_supported_image(&attributes.src));
+        if name == b"img" && !skip {
+            if !attributes.src.is_empty() && self.images.is_some() && self.is_epub {
+                // Converted in a step of its own, which a request to stop can interrupt.
+                let Attributes { src, alt, id, .. } = attributes;
+                self.picture = Some(Box::new(PendingPicture { src, alt, id, at }));
+            } else {
+                self.placeholder(&attributes.alt, &attributes.id, at);
+            }
+            self.depth += 1;
+            return;
+        }
+        if name == b"table" && !attributes.hidden {
+            self.flush_word();
+            self.defer_anchor(&attributes.id, at);
+            self.start_new_block(Align::Center, Role::Paragraph, false, at);
+            self.add_whole_word(b"[Table omitted]", InlineStyle::ITALIC, at);
+            self.skip_until_depth = depth;
+            self.depth += 1;
+            return;
+        }
+        if skip {
+            if name == b"img" {
+                // An image that is left out gives its id to the next visible word.
+                self.defer_anchor(&attributes.id, at);
+            } else {
+                self.skip_until_depth = depth;
+            }
+            self.depth += 1;
+            return;
+        }
+
+        // The tag's rule and its classes' rules, then the `style` attribute, then `dir`.
+        let tag = String::from_utf8_lossy(name);
+        let mut css =
+            self.style_sheet.as_ref().map(|sheet| sheet.style_of(&tag, &attributes.class)).unwrap_or_default();
+        if !attributes.style.is_empty() {
+            css.apply_over(&CssStyle::parse_inline(&attributes.style));
+        }
+        if attributes.dir.eq_ignore_ascii_case(b"rtl") {
+            css.rtl = Some(true);
+        } else if attributes.dir.eq_ignore_ascii_case(b"ltr") {
+            css.rtl = Some(false);
+        }
+        if css.display_none == Some(true) {
+            self.skip_until_depth = depth;
+            self.depth += 1;
+            return;
+        }
+
+        // Emphasis: the parent's, then the tag's, then what the CSS says.
+        let is_header = HEADER_TAGS.contains(&name);
+        let (parent_bold, parent_italic) = (Self::bit(self.bold_at, depth), Self::bit(self.italic_at, depth));
+        let resolve = |tag_default: bool, parent: bool, css: Option<Emphasis>| match css {
+            Some(Emphasis::On) => true,
+            Some(Emphasis::Off) => false,
+            Some(Emphasis::Inherit) => parent,
+            None => parent || tag_default,
+        };
+        let bold = resolve(BOLD_TAGS.contains(&name) || is_header, parent_bold, css.bold);
+        let italic = resolve(ITALIC_TAGS.contains(&name), parent_italic, css.italic);
+        Self::set_bit(&mut self.bold_at, depth + 1, bold);
+        Self::set_bit(&mut self.italic_at, depth + 1, italic);
+
+        if let Some(rtl) = css.rtl {
+            self.pending_rtl = rtl;
+            self.rtl_until_depth = self.rtl_until_depth.min(depth);
+        }
+
+        // An empty block before this one collapses its vertical margins with this one's.
+        let collapse_vertical = self.word.is_empty() && !self.block_words;
+        let own_box = BoxStyle::from_css(&css, self.em, self.page_width);
+        let parent_box = self.box_stack.last().map_or_else(BoxStyle::default, |(_, style)| *style);
+
+        if is_header {
+            let mut header_box = own_box;
+            header_box.alignment_defined = true;
+            if css.text_align.is_none() {
+                header_box.alignment = Align::Center;
+            }
+            let accumulated = parent_box.combined(&header_box, true);
+            self.box_stack.push((depth, accumulated));
+            let level = name.get(1).map_or(1, |digit| digit - b'0');
+            self.start_new_block(accumulated.alignment, Role::Heading(level), false, at);
+            self.apply_box(accumulated, collapse_vertical);
+            if self.header_sections && self.header_depth == NO_DEPTH {
+                self.header_depth = depth;
+                self.title = Title::Waiting { naming: true };
+            }
+        } else if name == b"br" {
+            self.flush_word();
+            let had_content = self.block_words;
+            self.start_new_block(self.block_align, Role::Paragraph, had_content, at);
+            if had_content {
+                self.continue_insets();
+            }
+        } else if name == b"pre" {
+            self.preformatted_until_depth = self.preformatted_until_depth.min(depth);
+            self.pre_spaces = 0;
+            let pre_box = BoxStyle { alignment: Align::Left, alignment_defined: true, ..own_box };
+            let accumulated = parent_box.combined(&pre_box, true);
+            self.box_stack.push((depth, accumulated));
+            self.start_new_block(Align::Left, Role::Preformatted, false, at);
+            self.apply_box(accumulated, collapse_vertical);
+        } else if BLOCK_TAGS.contains(&name) {
+            let accumulated = parent_box.combined(&own_box, true);
+            self.box_stack.push((depth, accumulated));
+            let role = match name {
+                b"li" => Role::ListItem,
+                b"blockquote" | b"quotation" => Role::Quote,
+                _ => Role::Paragraph,
+            };
+            self.start_new_block(accumulated.alignment, role, false, at);
+            self.apply_box(accumulated, collapse_vertical);
+            if name == b"li"
+                && let Some((_, ordered, counter)) = self.lists.last_mut()
+            {
+                *counter += 1;
+                let marker = if *ordered { format!("{counter}.").into_bytes() } else { "\u{2022}".as_bytes().to_vec() };
+                self.add_whole_word(&marker, InlineStyle::REGULAR, at);
+            }
+        } else if name == b"ul" || name == b"ol" {
+            self.lists.push((depth, name == b"ol", 0));
+        }
+        // The id takes the page of the element's first content, which can come after a page break.
+        self.defer_anchor(&attributes.id, at);
+        self.depth += 1;
+    }
+
+    /// A picture that cannot be shown: a placeholder in a block of its own.
+    fn placeholder(&mut self, alt: &[u8], id: &[u8], at: u64) {
+        self.start_new_block(Align::Center, Role::Paragraph, false, at);
+        self.defer_anchor(id, at);
+        let mut placeholder = b"[Image".to_vec();
+        if !alt.is_empty() {
+            placeholder.extend_from_slice(b": ");
+            placeholder.extend_from_slice(alt);
+        }
+        placeholder.push(b']');
+        self.add_whole_word(&placeholder, InlineStyle::ITALIC, at);
+    }
+
+    fn on_end(&mut self, end: End, at: u64) {
+        // A closing tag with nothing open is ignored: depth never goes below the document.
+        if self.depth == 0 {
+            return;
+        }
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return;
+        }
+        // A skipped element never opened a style, so ending it does not end the word around it.
+        let closing_skipped = self.skip_until_depth < self.depth;
+        if !closing_skipped && !self.word.is_empty() && (end.block || self.depth == 1) {
+            self.flush_word_bounded(at);
+        }
+        self.depth -= 1;
+        if self.skip_until_depth <= self.depth {
+            if self.skip_until_depth == self.depth {
+                self.skip_until_depth = NO_DEPTH;
+            }
+            return;
+        }
+        if end.block && !self.block_words && self.block_align != Align::Default {
+            // An empty block takes the reader's alignment again; its insets stay.
+            self.block_align = Align::Default;
+            let block = Block::new(Role::Paragraph, Align::Default).with_insets(self.current_box.insets());
+            self.push_block(block, at);
+        }
+        if self.preformatted_until_depth == self.depth {
+            self.preformatted_until_depth = NO_DEPTH;
+            self.pre_spaces = 0;
+        }
+        if self.rtl_until_depth == self.depth {
+            self.rtl_until_depth = NO_DEPTH;
+            self.pending_rtl = false;
+        }
+        let bottom = self.current_box.bottom_inset();
+        while self.box_stack.len() > 1 && self.box_stack.last().is_some_and(|(depth, _)| *depth >= self.depth) {
+            if let Some((_, ended)) = self.box_stack.pop() {
+                // The space below a block that ends comes after the text collected so far.
+                self.current_box = self.current_box.add_bottom(&ended);
+            }
+        }
+        if self.current_box.bottom_inset() != bottom {
+            self.push(Ready::SpaceBelow(self.current_box.bottom_inset()), at);
+        }
+        while self.lists.last().is_some_and(|(depth, ..)| *depth >= self.depth) {
+            self.lists.pop();
+        }
+        if self.header_depth == self.depth {
+            // The last word, while it still counts as part of the title.
+            self.flush_word();
+            self.header_depth = NO_DEPTH;
+            match self.title {
+                Title::Waiting { .. } => self.title = Title::Waiting { naming: false },
+                Title::Announced { naming: true } => {
+                    self.push(Ready::TitleEnd, at);
+                    self.title = Title::Announced { naming: false };
+                }
+                Title::None | Title::Announced { naming: false } => {}
+            }
+        }
+    }
+
+    /// A text of the markup: `buffer[start..end]`, at `at` (see [`TextCursor`]).
+    fn on_text(&mut self, start: usize, end: usize, at: u64, reference: bool) {
+        if self.skip_until_depth < self.depth {
+            return;
+        }
+        self.text = Some(TextCursor { start: start as u32, end: end as u32, at, reference });
+    }
+
+    /// Reads the bytes of the text until an event is ready or the text ends. At its end the
+    /// paginator may lay out the complete lines of a long block.
+    fn text_step(&mut self) {
+        let Some(mut text) = self.text else { return };
+        let preformatted = self.depth > self.preformatted_until_depth;
+        while text.start < text.end && self.ready.is_empty() {
+            let index = text.start as usize;
+            let byte = self.buffer[index];
+            let at = if text.reference { text.at } else { text.at + index as u64 };
+            text.start += 1;
+            if preformatted {
+                match byte {
+                    b'\r' => continue,
+                    b'\n' => {
+                        self.flush_word();
+                        self.pre_spaces = 0;
+                        let had_content = self.block_words;
+                        self.start_new_block(Align::Left, Role::Preformatted, had_content, at);
+                        if had_content {
+                            self.continue_insets();
+                        }
+                        continue;
+                    }
+                    b' ' | b'\t' => {
+                        let expansion = if byte == b'\t' { 4 } else { 1 };
+                        if self.word.is_empty() {
+                            self.pre_spaces = (usize::from(self.pre_spaces) + expansion).min(MAX_PRE_SPACES) as u8;
+                        } else {
+                            // One breakable space separates the words; the rest are kept as
+                            // no-break spaces in front of the next word.
+                            self.flush_word_bounded(at);
+                            self.pre_spaces = (expansion - 1) as u8;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        if self.pre_spaces > 0 {
+                            self.word_bold = self.bold();
+                            self.word_italic = self.italic();
+                        }
+                        while self.pre_spaces > 0 {
+                            if self.word.len() > MAX_WORD_BYTES - 2 {
+                                self.flush_word();
+                            }
+                            if self.word.is_empty() {
+                                self.word_start = at;
+                            }
+                            self.word.extend_from_slice("\u{A0}".as_bytes());
+                            self.pre_spaces -= 1;
+                        }
+                    }
+                }
+            } else if is_space(byte) {
+                if !self.word.is_empty() {
+                    self.flush_word_bounded(at);
+                }
+                continue;
+            }
+
+            // A byte order mark inside the text (seen before dashes) is dropped.
+            if self.buffer[index..text.end as usize].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                text.start += 2;
+                continue;
+            }
+            // A change of emphasis ends the word; an empty element does not.
+            if !self.word.is_empty() && (self.bold() != self.word_bold || self.italic() != self.word_italic) {
+                self.flush_word();
+            }
+            if self.word.len() >= MAX_WORD_BYTES {
+                // Cut at the last character boundary; the started character goes to the next part.
+                let mut cut = self.word.len();
+                while cut > 0 && self.word[cut - 1] & 0xC0 == 0x80 {
+                    cut -= 1;
+                }
+                if cut > 0 && self.word[cut - 1] >= 0xC0 {
+                    cut -= 1;
+                }
+                if cut > 0 {
+                    let overflow_at = (self.word_start + cut as u64).min(at);
+                    let overflow = self.word.split_off(cut);
+                    self.flush_word();
+                    self.word.extend_from_slice(&overflow);
+                    self.word_start = overflow_at;
+                } else {
+                    self.flush_word();
+                }
+            }
+            if self.word.is_empty() {
+                self.word_start = at;
+            }
+            self.word.push(byte);
+            self.word_bold = self.bold();
+            self.word_italic = self.italic();
+        }
+        if text.start < text.end {
+            self.text = Some(text);
+        } else {
+            // Text without spaces still must not make a block grow without bound.
+            self.text = None;
+            let end = if text.reference { text.at } else { text.at + u64::from(text.end) };
+            self.push(Ready::SoftBreak, end);
+        }
+    }
+
+    /// Opens the document `entry`; after an error, again, and skips to the end of the last
+    /// markup read.
+    fn open(&mut self, entry: Option<&str>) -> io::Result<()> {
+        let source = open_book_source(&self.path, entry)?;
+        let size = source.progress().1;
+        let mut input = BufReader::new(Html5Normalizer::new(source));
+        if self.started {
+            let mut left = self.done;
+            while left > 0 {
+                let available = input.fill_buf()?.len();
+                if available == 0 {
+                    // The document got shorter since it was read.
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
+                let skip = usize::try_from(left).map_or(available, |left| left.min(available));
+                input.consume(skip);
+                left -= skip as u64;
+            }
+        }
+        (self.size, self.consumed) = (size, input.get_ref().get_ref().progress().0);
+        self.reader = Some(document_reader(EventLimit::new(input, MAX_EVENT_BYTES)));
+        self.open_elements = OpenElements::default();
+        self.base = self.done;
+        self.started = true;
+        Ok(())
+    }
+
+    fn update_progress(&mut self) {
+        if let Some(reader) = &self.reader {
+            self.consumed = reader.get_ref().inner().get_ref().get_ref().progress().0;
+        }
+    }
+
+    /// The name of the document `spine` in the archive, if it is there; for an HTML file, its
+    /// entry.
+    fn document_entry(&self, spine: u16) -> Option<Option<String>> {
+        match self.epub.as_deref() {
+            Some(book) => book.entries.get(usize::from(spine)).cloned().flatten().map(Some),
+            None => (spine == 0).then(|| self.entry.clone()),
+        }
+    }
+
+    /// Starts the document `spine`: a fresh state, and the block it starts in.
+    fn start_document(&mut self, spine: u16) {
+        let book = self.epub.as_deref();
+        self.wanted = book.map_or_else(Vec::new, |book| book.anchor_ids(spine));
+        self.style_sheet = book.and_then(|book| book.style_sheet.clone());
+        let root = BoxStyle { alignment: Align::Default, alignment_defined: true, ..BoxStyle::default() };
+        self.box_stack = Vec::with_capacity(8);
+        self.box_stack.push((-1, root));
+        (self.depth, self.skip_until_depth) = (0, NO_DEPTH);
+        (self.preformatted_until_depth, self.rtl_until_depth) = (NO_DEPTH, NO_DEPTH);
+        (self.pending_rtl, self.bold_at, self.italic_at, self.pre_spaces) = (false, 0, 0, 0);
+        self.current_box = BoxStyle::default();
+        self.lists = Vec::new();
+        (self.header_depth, self.title) = (NO_DEPTH, Title::None);
+        (self.word_bold, self.word_italic) = (false, false);
+        self.word.clear();
+        (self.block_words, self.block_align) = (false, Align::Default);
+        self.spine = spine;
+        if let Some(images) = self.images.as_mut() {
+            images.start_part();
+        }
+        self.phase = Phase::Document;
+        // The document starts in a block of its own.
+        self.push_block(Block::PARAGRAPH, 0);
+        self.set_direction(0);
+    }
+
+    /// The end of the document, or of what could be read of it: its last block and its last
+    /// page.
+    fn end_document(&mut self) {
+        let at = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
+        let at = at.max(self.done);
+        self.flush_word();
+        if let Title::Announced { naming: true } = self.title {
+            self.push(Ready::TitleEnd, at);
+        }
+        self.title = Title::None;
+        self.push(Ready::BlockEnd, at);
+        // The next document starts on a new page; the last one ends with the book.
+        let count = self.epub.as_deref().map_or(1, |book| book.entries.len());
+        if usize::from(self.spine) + 1 < count {
+            self.push(Ready::PageBreak, at);
+        }
+        self.update_progress();
+        self.reader = None;
+        self.text = None;
+        self.close_document();
+    }
+
+    /// Ends the book: what was kept for reading is given back.
+    fn finish(&mut self) {
+        self.phase = Phase::Done;
+        self.buffer = Vec::new();
+        self.wanted = Vec::new();
+        self.style_sheet = None;
+    }
+
+    /// Moves on to the next document.
+    fn close_document(&mut self) {
+        let Some(book) = self.epub.as_deref() else {
+            self.finish();
+            return;
+        };
+        self.consumed_before += book.size(self.spine);
+        self.consumed = 0;
+        self.box_stack = Vec::new();
+        self.lists = Vec::new();
+        self.open_elements = OpenElements::default();
+        self.wanted = Vec::new();
+        self.style_sheet = None;
+        self.spine = self.spine.saturating_add(1);
+        self.phase = Phase::Next;
+    }
+
+    /// One step of reading: a word of a text, a picture, an element, or a document that starts
+    /// or ends. Queues the events it makes.
+    fn step(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        if self.picture.is_some() {
+            return self.picture_step(should_abort);
+        }
+        if let Some(end) = self.end.take() {
+            let at = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
+            self.on_end(end, at);
+            return Ok(());
+        }
+        if self.text.is_some() {
+            self.text_step();
+            return Ok(());
+        }
+        match self.phase {
+            Phase::Done => Ok(()),
+            Phase::Package => {
+                match EpubBook::open(&self.path) {
+                    Ok(book) => {
+                        self.epub = Some(Box::new(book));
+                        self.phase = Phase::Next;
+                        self.ready.push(Ready::Language, 0);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        // A book that is not an EPUB book stays one.
+                        self.broken |= is_damage(error.kind());
+                        Err(error)
+                    }
+                }
+            }
+            Phase::Next => {
+                let count = self.epub.as_deref().map_or(1, |book| book.entries.len());
+                while usize::from(self.spine) < count {
+                    // A document missing from the archive has no pages.
+                    if let Some(entry) = self.document_entry(self.spine) {
+                        self.started = false;
+                        self.done = 0;
+                        match self.open(entry.as_deref()) {
+                            Ok(()) => {
+                                self.start_document(self.spine);
+                                return Ok(());
+                            }
+                            // A document that cannot be read has no pages either.
+                            Err(error) if self.is_epub && is_lost(error.kind()) => self.close_document(),
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        self.spine = self.spine.saturating_add(1);
+                    }
+                    if usize::from(self.spine) >= u16::MAX as usize {
+                        break;
+                    }
+                }
+                self.finish();
+                Ok(())
+            }
+            Phase::Document => {
+                if self.reader.is_none() {
+                    let entry = self.document_entry(self.spine).flatten();
+                    if let Err(error) = self.open(entry.as_deref()) {
+                        if !(is_damage(error.kind()) || (self.is_epub && error.kind() == io::ErrorKind::NotFound)) {
+                            return Err(error);
+                        }
+                        // The document changed for the worse: it ends where it was read.
+                        self.end_document();
+                        return Ok(());
+                    }
+                }
+                self.xml_events = self.xml_events.wrapping_add(1);
+                if self.xml_events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && should_abort() {
+                    return Err(interrupted());
+                }
+                let read = self.read_markup(should_abort);
+                self.update_progress();
+                match read {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
+                    // Broken markup ends the document with what was read.
+                    Err(error) if is_damage(error.kind()) => {
+                        self.end_document();
+                        Ok(())
+                    }
+                    Err(error) => {
+                        // The reader is not to be trusted after an error: the next pull opens
+                        // the document again.
+                        self.reader = None;
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_markup(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        let Some(reader) = self.reader.as_mut() else { return Ok(()) };
+        // The content of skipped elements is discarded straight from the input, polling for a stop
+        // after each long piece: the normalizer cuts long texts into pieces of 32 KiB.
+        if self.skip_until_depth < self.depth {
+            loop {
+                let (skipped, found) = skip_text(reader.get_mut().inner_mut())?;
+                self.base += skipped;
+                if (skipped >= SKIP_POLL_BYTES || !found) && should_abort() {
+                    return Err(interrupted());
+                }
+                if found {
+                    break;
+                }
+            }
+        }
+        reader.get_mut().refill(MAX_EVENT_BYTES);
+        let at = self.base + reader.buffer_position();
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.clear();
+        let (mut text, mut reference) = (None, None);
+        let mut eof = false;
+        let read = reader.read_event_into(&mut buffer).map_err(xml_error).map(|event| {
+            self.done = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
+            if !self.open_elements.track(&event) {
+                // Frees the reader's stack of open names; see `restart`.
+                if let Some(reader) = self.reader.take() {
+                    self.base = self.done;
+                    self.reader = Some(restart(reader));
+                }
+                self.open_elements = OpenElements::default();
+            }
+            let range = |bytes: &[u8]| (bytes.as_ptr() as usize, bytes.len());
+            match event {
+                Xml::Eof => eof = true,
+                Xml::Start(element) => self.on_start(&element, at),
+                Xml::End(element) => self.on_end(End::of(element.name().as_ref().as_bytes()), at),
+                Xml::Empty(element) => {
+                    self.on_start(&element, at);
+                    // The end comes in the next step, after a picture if there is one.
+                    self.end = Some(End::of(element.name().as_ref().as_bytes()));
+                }
+                Xml::Text(content) => text = Some((range(content.as_bytes()), at)),
+                Xml::CData(content) => text = Some((range(content.as_bytes()), at)),
+                Xml::GeneralRef(name) => reference = reference_text(name.as_bytes()),
+                _ => {}
+            }
+        });
+        self.buffer = buffer;
+        read?;
+        if eof {
+            self.end_document();
+            return Ok(());
+        }
+        // The text is a slice of the buffer: `read_event_into` appends the event to it.
+        let text = text.and_then(|((address, len), at)| {
+            let start = address.checked_sub(self.buffer.as_ptr() as usize)?;
+            (start + len <= self.buffer.len()).then_some((start, start + len, at))
+        });
+        if let Some((start, end, at)) = text {
+            self.on_text(start, end, at, false);
+        }
+        if let Some(expanded) = reference {
+            self.buffer.clear();
+            self.buffer.extend_from_slice(expanded.as_bytes());
+            self.on_text(0, self.buffer.len(), at, true);
+        }
+        Ok(())
+    }
+
+    /// Converts the waiting picture and makes its events. A request to stop before, during or after
+    /// the conversion keeps it waiting.
+    fn picture_step(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        let Some(picture) = self.picture.as_ref() else { return Ok(()) };
+        // Conversion can take seconds: a request to stop is honoured before and after.
+        if should_abort() {
+            return Err(interrupted());
+        }
+        let mut stopped = false;
+        let mut watched = || {
+            stopped = stopped || should_abort();
+            stopped
+        };
+        let src = &picture.src;
+        // Embedded `data:` images would have to be decoded from the markup; they are skipped.
+        let outcome = if src.len() >= 5 && src[..5].eq_ignore_ascii_case(b"data:") {
+            Picture::Missing
+        } else {
+            let document = self.document_entry(self.spine).flatten().unwrap_or_default();
+            let resolved = resolve(folder_of(&document), &String::from_utf8_lossy(src));
+            let mut bytes = EntryBytes { archive: &self.path, name: &resolved };
+            match self.images.as_mut() {
+                Some(images) => images.picture(resolved.as_bytes(), &mut bytes, &mut watched),
+                None => Picture::Missing,
+            }
+        };
+        // A conversion that a stop cut short may have failed for it.
+        if watched() {
+            return Err(interrupted());
+        }
+        let Some(picture) = self.picture.take() else { return Ok(()) };
+        let at = picture.at;
+        match outcome {
+            Picture::Shown(image) => {
+                // The text before the picture is laid out first; the id names the picture.
+                self.flush_word();
+                self.defer_anchor(&picture.id, at);
+                self.push_image(image, at);
+                if self.block_words {
+                    self.block_words = false;
+                    self.current_box = BoxStyle::default();
+                }
+            }
+            // A picture left out gives its id to the next visible word.
+            Picture::TooSmall => self.defer_anchor(&picture.id, at),
+            Picture::Missing => self.placeholder(&picture.alt, &picture.id, at),
+        }
+        Ok(())
+    }
+
+    fn lend(&self, ready: Ready, at: u32) -> Located<'_> {
+        let event = match ready {
+            Ready::Language => Event::Language(self.epub.as_deref().map_or("", |book| book.package.language.as_str())),
+            Ready::Direction(direction) => Event::Direction(direction),
+            Ready::BlockStart => Event::BlockStart(self.ready.block),
+            Ready::BlockEnd => Event::BlockEnd,
+            Ready::Run(style) => Event::Run { text: &self.run, style, glue: false },
+            Ready::SoftBreak => Event::SoftBreak,
+            Ready::LineBreak => Event::LineBreak,
+            Ready::SpaceBelow(bottom) => Event::SpaceBelow(bottom),
+            Ready::Marker(style) => Event::Marker { text: &self.marker, style },
+            Ready::Image => Event::Image(self.ready.image),
+            Ready::Anchor(index) => Event::Anchor(self.wanted.get(usize::from(index)).map_or("", String::as_str)),
+            Ready::Chapter => Event::Chapter(""),
+            Ready::TitleStart => Event::TitleStart,
+            Ready::TitleEnd => Event::TitleEnd,
+            Ready::PageBreak => Event::PageBreak,
+        };
+        // The book's language comes before its first document.
+        let spine = if matches!(ready, Ready::Language) { 0 } else { self.spine_of_events() };
+        Located { pos: SourcePos::new(spine, at), event }
+    }
+
+    /// The spine of the events in the queue: the document being read, or the one that just
+    /// ended.
+    fn spine_of_events(&self) -> u16 {
+        match self.phase {
+            Phase::Document => self.spine,
+            _ => self.spine.saturating_sub(1),
+        }
+    }
+}
+
+/// The bytes of a picture of an EPUB book: an entry of its archive, read only when the image
+/// sink needs them.
+struct EntryBytes<'a> {
+    archive: &'a Path,
+    name: &'a str,
+}
+
+impl PictureBytes for EntryBytes<'_> {
+    fn write_to(
+        &mut self,
+        out: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> io::Result<()> {
+        // The card, not the picture, when the archive cannot be opened.
+        let archive = ZipArchive::open(self.archive).map_err(|error| io::Error::from(error.kind()))?;
+        let broken = || io::Error::from(io::ErrorKind::InvalidData);
+        let Some(entry) = find_entry(&archive, self.name) else { return Err(broken()) };
+        if entry.uncompressed_size > MAX_IMAGE_FILE_BYTES {
+            return Err(broken());
+        }
+        // An unknown compression method or a damaged entry will not read any better next time.
+        let failure = |error: io::Error| if is_damage(error.kind()) { broken() } else { io::Error::from(error.kind()) };
+        let mut input = archive.read(entry).map_err(failure)?;
+        let mut buffer = vec![0; COPY_CHUNK];
+        loop {
+            if should_abort() {
+                return Err(interrupted());
+            }
+            let count = input.read(&mut buffer).map_err(failure)?;
+            if count == 0 {
+                return Ok(());
+            }
+            out(&buffer[..count])?;
+        }
+    }
+}
+
+impl EventSource for HtmlSource {
+    fn next_event(&mut self) -> io::Result<Option<Located<'_>>> {
+        self.next_event_or_abort(&mut || false)
+    }
+
+    fn next_event_or_abort(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<Option<Located<'_>>> {
+        if self.broken {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        loop {
+            if let Some((ready, at)) = self.ready.pop() {
+                return Ok(Some(self.lend(ready, at)));
+            }
+            if self.phase == Phase::Done {
+                // The last word is pulled: its buffers are given back.
+                (self.word, self.run, self.marker) = (Vec::new(), Vec::new(), Vec::new());
+                return Ok(None);
+            }
+            self.step(should_abort)?;
+        }
+    }
+
+    fn pause(&mut self) {
+        match self.text {
+            // The rest of a text a batch stopped in waits, as small as it is.
+            Some(text) if !text.reference && text.start > 0 => {
+                self.buffer.drain(..text.start as usize);
+                self.buffer.shrink_to_fit();
+                self.text = Some(TextCursor {
+                    start: 0,
+                    end: text.end - text.start,
+                    at: text.at + u64::from(text.start),
+                    ..text
+                });
+            }
+            None => self.buffer = Vec::new(),
+            Some(_) => self.buffer.shrink_to_fit(),
+        }
+        if self.ready.is_empty() {
+            (self.run, self.marker) = (Vec::new(), Vec::new());
+        }
+        if self.word.is_empty() {
+            self.word = Vec::new();
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        let total = self.epub.as_deref().map_or(self.size, EpubBook::total_size);
+        Progress { done: self.consumed_before + self.consumed, total }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use paperust_doc::ImageHandle;
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("paperust-html-source-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An event as text, with its position.
+    fn show(located: &Located) -> String {
+        let shown = match located.event {
+            Event::Language(tag) => format!("lang {tag}"),
+            Event::Direction(direction) => format!("{direction:?}"),
+            Event::BlockStart(block) => {
+                let insets = block.insets;
+                let insets = if insets == Insets::ZERO {
+                    String::new()
+                } else {
+                    format!(" {} {} {} {}", insets.top, insets.right, insets.bottom, insets.left)
+                };
+                format!("<{:?} {:?}{insets}>", block.role, block.align)
+            }
+            Event::Run { text, style, glue } => {
+                let marks = match (style.bold, style.italic) {
+                    (true, true) => "***",
+                    (true, false) => "**",
+                    (false, true) => "*",
+                    (false, false) => "",
+                };
+                format!("{}{marks}{}{marks}", if glue { "+" } else { "" }, String::from_utf8_lossy(text))
+            }
+            Event::Marker { text, .. } => format!("marker {}", String::from_utf8_lossy(text)),
+            Event::Image(image) => format!("image {:x} {}x{}", image.handle.0, image.width, image.height),
+            Event::BlockEnd => "</>".to_string(),
+            Event::SoftBreak => "~".to_string(),
+            other => format!("{other:?}"),
+        };
+        if located.pos.spine == 0 {
+            format!("{}:{shown}", located.pos.byte)
+        } else {
+            format!("{}.{}:{shown}", located.pos.spine, located.pos.byte)
+        }
+    }
+
+    /// The events of `source` to its end, pausing after every `pause_every` of them, with the
+    /// checks every pull must pass: positions go forward, runs fit.
+    fn drain(source: &mut HtmlSource, pause_every: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut last = SourcePos::new(0, 0);
+        while let Some(located) = source.next_event().unwrap() {
+            assert!(located.pos >= last, "{:?} after {last:?}", located.pos);
+            last = located.pos;
+            if let Event::Run { text, .. } | Event::Marker { text, .. } = located.event {
+                assert!(text.len() <= paperust_doc::MAX_RUN_BYTES);
+            }
+            out.push(show(&located));
+            if out.len().is_multiple_of(pause_every) {
+                source.pause();
+            }
+        }
+        out
+    }
+
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn html_source(path: &Path) -> HtmlSource {
+        let mut source = HtmlSource::html(path, None).with_header_sections();
+        source.set_em(20, 400);
+        source
+    }
+
+    fn events(name: &str, html: &str, pause_every: usize) -> Vec<String> {
+        let dir = scratch(name);
+        let mut source = html_source(&write(&dir, "doc.html", html.as_bytes()));
+        let out = drain(&mut source, pause_every);
+        assert_eq!(source.progress(), Progress { done: html.len() as u64, total: html.len() as u64 });
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
+    }
+
+    /// Pulls events until one ends with `until`.
+    fn pull_until(source: &mut HtmlSource, until: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(located) = source.next_event().unwrap() {
+            out.push(show(&located));
+            if out.last().is_some_and(|shown| shown.ends_with(until)) {
+                break;
+            }
+        }
+        out
+    }
+
+    const DOC: &str = "<html><head><title>t</title></head><body><h1>One <i>two</i></h1>\
+        <p style=\"margin-left:1em\">a&amp;b <b>c</b>d</p>text<br/>after\
+        <ul><li>x</li></ul><pre>p  q\nr</pre><table><tr><td>t</td></tr></table>\
+        <img src=\"x.png\" alt=\"alt\"/><p dir=\"rtl\">r</p><p>l</p></body></html>";
+
+    #[test]
+    fn events_and_positions() {
+        let expected = [
+            // The document starts in a block; the heading is a chapter, named by its words.
+            "0:<Paragraph Default>",
+            "41:<Heading(1) Center>",
+            "45:Chapter(\"\")",
+            "45:TitleStart",
+            "45:**One**",
+            // Soft breaks after a word that white space ends and at the end of each text, where
+            // the paginator may lay out a long block; a word goes on across markup.
+            "48:~",
+            "49:~",
+            "52:~",
+            "52:***two***",
+            "59:~",
+            "59:TitleEnd",
+            // Insets of CSS, in pixels of the em given.
+            "64:<Paragraph Default 0 0 0 20>",
+            // A reference is placed at its word.
+            "91:~",
+            "91:~",
+            "91:a&b",
+            "98:~",
+            "99:~",
+            "102:~",
+            "102:**c**",
+            "107:~",
+            "107:d",
+            "108:~",
+            // Text after a paragraph joins it; a line break goes on in a block of the same style.
+            "112:~",
+            "112:text",
+            "116:LineBreak",
+            "116:<Paragraph Default>",
+            "121:~",
+            "121:after",
+            "130:<ListItem Default>",
+            "130:marker •",
+            "134:~",
+            "134:x",
+            "135:~",
+            // Spaces of `pre` are kept as no-break spaces, its new lines are line breaks.
+            "145:<Preformatted Left>",
+            "150:p",
+            "151:~",
+            "153:\u{a0}q",
+            "154:LineBreak",
+            "154:<Preformatted Left>",
+            "155:~",
+            "155:r",
+            "156:~",
+            "162:<Paragraph Center>",
+            "162:marker [Table omitted]",
+            // Without an image sink a picture is its placeholder.
+            "196:<Paragraph Center>",
+            "196:marker [Image: alt]",
+            // The direction of a block comes right after its start.
+            "224:<Paragraph Default>",
+            "224:Rtl",
+            "237:~",
+            "237:r",
+            "238:~",
+            "242:<Paragraph Default>",
+            "242:Ltr",
+            "245:~",
+            "245:l",
+            "246:~",
+            // One document: no page break after it.
+            "264:</>",
+        ];
+        assert_eq!(events("events", DOC, usize::MAX), expected);
+        // Pausing after every event changes nothing.
+        assert_eq!(events("paused", DOC, 1), expected);
+    }
+
+    #[test]
+    fn long_words_are_cut_at_character_boundaries() {
+        let doc = format!("<p>{}x {}</p>", "ж".repeat(150), "y".repeat(450));
+        let events = events("cut", &doc, 3);
+        let words: Vec<&String> =
+            events.iter().filter(|event| !event.ends_with('~') && !event.ends_with('>')).collect();
+        // A word is cut once it has 200 bytes; a cut moves the last whole character of more than
+        // one byte to the next part too, as the filler before the events did.
+        assert_eq!(*words[0], format!("3:{}", "ж".repeat(99)));
+        assert_eq!(*words[1], format!("201:{}x", "ж".repeat(51)));
+        assert_eq!(*words[2], format!("305:{}", "y".repeat(200)));
+        assert_eq!(*words[3], format!("505:{}", "y".repeat(200)));
+        assert_eq!(*words[4], format!("705:{}", "y".repeat(50)));
+    }
+
+    /// A folder at the document's path: it opens, but cannot be read.
+    fn unreadable(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+    }
+
+    #[test]
+    fn a_read_error_leaves_the_source_where_it_was() {
+        let expected = events("unbroken", DOC, usize::MAX);
+        let dir = scratch("unreadable");
+        let path = write(&dir, "doc.html", DOC.as_bytes());
+        let mut source = html_source(&path);
+        let mut got = Vec::new();
+        // Before the first byte is read, in the middle of a text, after markup and in `pre`.
+        for until in ["", "59:TitleEnd", "91:a&b", "130:marker •", "153:\u{a0}q"] {
+            if !until.is_empty() {
+                got.extend(pull_until(&mut source, until));
+            }
+            source.pause();
+            unreadable(&path);
+            // The open document reads on: an error comes only once it is opened again, after the
+            // events that wait.
+            source.reader = None;
+            let mut errors = 0;
+            while errors < 2 {
+                match source.next_event() {
+                    Ok(Some(located)) => got.push(show(&located)),
+                    Ok(None) => panic!("{until}: the end"),
+                    Err(_) => errors += 1,
+                }
+            }
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, DOC).unwrap();
+        }
+        got.extend(drain(&mut source, usize::MAX));
+        assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_document_that_got_shorter_ends_where_it_was_read() {
+        let dir = scratch("shorter");
+        let path = write(&dir, "doc.html", DOC.as_bytes());
+        let mut source = html_source(&path);
+        let mut got = pull_until(&mut source, "130:marker •");
+        source.pause();
+        std::fs::write(&path, &DOC[..100]).unwrap();
+        source.reader = None;
+        got.extend(drain(&mut source, usize::MAX));
+        assert_eq!(got.last().map(String::as_str), Some("134:</>"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn broken_markup_ends_the_document() {
+        let got = events("broken", "<p>one two</p><p a=\"b>x</p>", usize::MAX);
+        assert_eq!(
+            got,
+            [
+                "0:<Paragraph Default>",
+                "0:<Paragraph Default>",
+                "3:one",
+                "6:~",
+                "7:~",
+                "7:two",
+                "10:~",
+                "14:<Paragraph Default>",
+                "32:</>"
+            ]
+        );
+    }
+
+    #[test]
+    fn skipped_markup_is_stopped_as_often_as_it_is_read() {
+        // Thousands of elements in the head, and four megabytes of hidden text.
+        let doc = format!(
+            "<html><head>{}</head><body><p hidden=\"\">{}</p><p>last</p></body></html>",
+            "<a>b</a>".repeat(5_000),
+            "QUJD".repeat(1 << 20)
+        );
+        let dir = scratch("skipped");
+        let path = write(&dir, "doc.html", doc.as_bytes());
+        let expected = drain(&mut html_source(&path), usize::MAX);
+        let mut source = html_source(&path);
+        let (mut polls, mut stops) = (0u32, 0);
+        let mut got = Vec::new();
+        loop {
+            // Every fourth poll stops the pull; the next pull goes on.
+            let result = source.next_event_or_abort(&mut || {
+                polls += 1;
+                polls.is_multiple_of(4)
+            });
+            match result {
+                Ok(Some(located)) => got.push(show(&located)),
+                Ok(None) => break,
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                    stops += 1;
+                }
+            }
+        }
+        // The hidden text is skipped in pieces of 32 KiB, each followed by a poll.
+        assert!(polls >= (4 << 20) / (32 << 10), "{polls} polls");
+        assert!(stops > 0);
+        assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Bytes for the sink: everything the picture had, or the error it gave.
+    struct Sink {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl ImageSink for Sink {
+        fn picture(
+            &mut self,
+            key: &[u8],
+            bytes: &mut dyn PictureBytes,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Picture {
+            let mut data = Vec::new();
+            let result = bytes.write_to(
+                &mut |piece| {
+                    data.extend_from_slice(piece);
+                    Ok(())
+                },
+                should_abort,
+            );
+            let key = String::from_utf8_lossy(key).into_owned();
+            self.log.borrow_mut().push(format!("{key} {:?} {}", result.as_ref().map_err(io::Error::kind), data.len()));
+            match (key.as_str(), result) {
+                ("OPS/tiny.png", Ok(())) => Picture::TooSmall,
+                (_, Ok(())) => Picture::Shown(Image { handle: ImageHandle(data.len() as u64), width: 10, height: 20 }),
+                (_, Err(_)) => Picture::Missing,
+            }
+        }
+
+        fn start_part(&mut self) {
+            self.log.borrow_mut().push("part".into());
+        }
+    }
+
+    /// An EPUB book of the documents `OPS/<name>.xhtml` and the pictures `OPS/pic.png` (six bytes)
+    /// and `OPS/tiny.png`, with a table of contents of `toc`. Documents named `gone` are in the
+    /// spine only.
+    fn epub(dir: &Path, docs: &[(&str, &str)], toc: &[&str]) -> PathBuf {
+        let manifest: String = docs
+            .iter()
+            .map(|(name, _)| {
+                format!("<item id=\"{name}\" href=\"{name}.xhtml\" media-type=\"application/xhtml+xml\"/>")
+            })
+            .collect();
+        let spine: String = docs.iter().map(|(name, _)| format!("<itemref idref=\"{name}\"/>")).collect();
+        let opf = format!(
+            "<package><metadata><dc:language>de</dc:language></metadata><manifest>{manifest}\
+             <item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\
+             </manifest><spine>{spine}</spine></package>"
+        );
+        let nav: String = toc.iter().map(|href| format!("<li><a href=\"{href}\">t</a></li>")).collect();
+        let nav = format!("<html><body><nav epub:type=\"toc\"><ol>{nav}</ol></nav></body></html>");
+        let container = r#"<container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>"#;
+        let mut entries: Vec<(String, Vec<u8>)> = vec![
+            ("META-INF/container.xml".into(), container.into()),
+            ("OPS/content.opf".into(), opf.into()),
+            ("OPS/nav.xhtml".into(), nav.into()),
+            ("OPS/pic.png".into(), b"ABCDEF".to_vec()),
+            ("OPS/tiny.png".into(), b"ABC".to_vec()),
+        ];
+        for (name, text) in docs.iter().filter(|(name, _)| *name != "gone") {
+            entries.push((format!("OPS/{name}.xhtml"), text.as_bytes().to_vec()));
+        }
+        let entries: Vec<(&str, &[u8], bool)> =
+            entries.iter().map(|(name, data)| (name.as_str(), data.as_slice(), true)).collect();
+        write(dir, "book.epub", &crate::zip::tests::build_zip(&entries))
+    }
+
+    #[test]
+    fn the_documents_of_a_book_follow_each_other() {
+        let dir = scratch("epub");
+        let path = epub(
+            &dir,
+            &[("a", "<p id=\"x\">one</p><p id=\"y\">two</p>"), ("gone", ""), ("b", "<h1 id=\"y\">three</h1>")],
+            &["a.xhtml", "a.xhtml#y", "b.xhtml#y", "gone.xhtml#z"],
+        );
+        let log = std::rc::Rc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let events = drain(&mut source, 2);
+        assert_eq!(
+            events,
+            [
+                "0:lang de",
+                "0:<Paragraph Default>",
+                "0:<Paragraph Default>",
+                "10:~",
+                "10:one",
+                "13:~",
+                // Only the ids the table of contents points at.
+                "17:<Paragraph Default>",
+                "17:Anchor(\"y\")",
+                "27:~",
+                "27:two",
+                "30:~",
+                // The next document starts on a new page; a missing one has no events.
+                "34:</>",
+                "34:PageBreak",
+                "2.0:<Paragraph Default>",
+                "2.0:<Heading(1) Center>",
+                "2.0:Anchor(\"y\")",
+                "2.11:~",
+                "2.11:**three**",
+                "2.16:~",
+                "2.21:</>",
+            ]
+        );
+        assert_eq!(*log.borrow(), ["part", "part"]);
+        let book_size = 34 + 21;
+        assert_eq!(source.progress(), Progress { done: book_size, total: book_size });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pictures_go_to_the_sink() {
+        let doc = "<p>before <img src=\"pic.png\" id=\"p\"/>after</p><img src=\"tiny.png\"/>\
+            <img src=\"lost.png\" alt=\"lost one\"/><img src=\"x.svg\"/><img src=\"data:image/png;base64,AAAA\"/>";
+        let dir = scratch("pictures");
+        let path = epub(&dir, &[("a", doc)], &["a.xhtml#p"]);
+        let log = std::rc::Rc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let events = drain(&mut source, 1);
+        assert_eq!(
+            events,
+            [
+                "0:lang de",
+                "0:<Paragraph Default>",
+                "0:<Paragraph Default>",
+                "3:before",
+                "9:~",
+                "10:~",
+                // The picture's id names it.
+                "10:Anchor(\"p\")",
+                "10:image 6 10x20",
+                "37:~",
+                "37:after",
+                "42:~",
+                // Too small: nothing; unreadable: the placeholder; unknown types and data: nothing.
+                "67:<Paragraph Center>",
+                "67:marker [Image: lost one]",
+                "160:</>",
+            ]
+        );
+        assert_eq!(
+            *log.borrow(),
+            ["part", "OPS/pic.png Ok(()) 6", "OPS/tiny.png Ok(()) 3", "OPS/lost.png Err(InvalidData) 0"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stop_around_a_picture_keeps_it_for_the_next_pull() {
+        let dir = scratch("stopped");
+        let path = epub(&dir, &[("a", "<p>a <img src=\"pic.png\"/>b</p>")], &[]);
+        let log = std::rc::Rc::default();
+        let expected = drain(
+            &mut HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) })),
+            usize::MAX,
+        );
+        // Stopped before the conversion and during it, then let go.
+        for stop_at in [1, 2] {
+            log.borrow_mut().clear();
+            let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+            let mut got = pull_until(&mut source, "5:~");
+            let mut polls = 0;
+            // Asked to stop once only: the source must remember it, also when the sink took the
+            // stop for a failure.
+            let stop = source.next_event_or_abort(&mut || {
+                polls += 1;
+                polls == stop_at
+            });
+            let stop = stop.map(|event| event.map(|located| show(&located)));
+            assert_eq!(stop.as_ref().err().map(io::Error::kind), Some(io::ErrorKind::Interrupted), "{stop:?}");
+            source.pause();
+            got.extend(drain(&mut source, usize::MAX));
+            assert_eq!(got, expected);
+            // The part, and the conversion, again after a stop that came after it began.
+            assert_eq!(log.borrow().len(), stop_at + 1, "{:?}", log.borrow());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_book_that_is_no_epub_fails_at_every_pull() {
+        let dir = scratch("no-epub");
+        let mut source = HtmlSource::epub(write(&dir, "book.epub", b"not a zip"));
+        for _ in 0..2 {
+            assert_eq!(source.next_event().err().map(|error| error.kind()), Some(io::ErrorKind::InvalidData));
+        }
+        assert!(source.is_broken());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
