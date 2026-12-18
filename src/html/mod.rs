@@ -2,7 +2,6 @@
 //! real-world HTML into something an XML parser accepts, and the layout of a document.
 
 mod book;
-mod chapter;
 pub mod css;
 mod entities;
 mod entity_table;
@@ -12,9 +11,7 @@ mod normalizer;
 mod source;
 
 pub use book::HtmlBook;
-#[doc(hidden)]
-pub use chapter::HtmlChapterParser;
-pub(crate) use chapter::{attribute_text, reference_text};
 pub use entities::lookup_entity;
+pub(crate) use entities::{attribute_text, reference_text};
 pub use normalizer::Html5Normalizer;
 pub use source::HtmlSource;

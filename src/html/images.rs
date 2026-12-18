@@ -7,14 +7,11 @@
 //! again; a failure of the card itself leaves none.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use paperust_doc::{Image, ImageHandle, ImageSink, Picture, PictureBytes};
 use paperust_image::{BmpReader, ConvertConfig, ConvertError, convert_image, detect_format};
-
-use crate::epub::{find_entry, folder_of, resolve};
-use crate::zip::ZipArchive;
 
 /// After this many failed conversions in a row, further images of the document are not tried:
 /// a book whose images all fail should not spend seconds on each.
@@ -25,8 +22,6 @@ pub(crate) const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Pictures smaller than this in either direction (rules, spacers) are not shown: on e-paper
 /// they are invisible.
 const MIN_SHOWN_SIZE: i32 = 20;
-/// `should_abort` is polled once per this many bytes copied.
-const COPY_CHUNK: usize = 4096;
 
 /// Image types the reader can convert, by the extension of the file name.
 pub(crate) fn is_supported_image(src: &[u8]) -> bool {
@@ -42,7 +37,6 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 /// A converted picture, ready for a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CachedImage {
-    pub path: String,
     pub width: u16,
     pub height: u16,
 }
@@ -59,7 +53,6 @@ pub(crate) enum Outcome {
 /// The image folder of a book and what the conversions of one document have learned.
 pub(crate) struct ImageCache {
     dir: PathBuf,
-    archive: Option<ZipArchive>,
     consecutive_failures: u8,
 }
 
@@ -80,38 +73,7 @@ pub(crate) fn bmp_path(dir: &Path, hash: u64) -> PathBuf {
 
 impl ImageCache {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, archive: None, consecutive_failures: 0 }
-    }
-
-    /// Finds or makes the BMP of the image `src` of the document `entry` of the archive at
-    /// `archive_path`, scaled to fit `max_width` × `max_height`, and reads its size.
-    pub fn image(
-        &mut self,
-        archive_path: &Path,
-        entry: &str,
-        src: &[u8],
-        size: (u16, u16),
-        should_abort: &mut dyn FnMut() -> bool,
-    ) -> Outcome {
-        // Embedded `data:` images would have to be decoded from the markup; they are skipped.
-        if src.len() >= 5 && src[..5].eq_ignore_ascii_case(b"data:") {
-            let _ = should_abort();
-            return Outcome::Missing;
-        }
-        let resolved = resolve(folder_of(entry), &String::from_utf8_lossy(src));
-        let extension = if src.to_ascii_lowercase().ends_with(b".png") { "png" } else { "jpg" };
-        let supported = is_supported_image(src);
-        let mut archive = self.archive.take();
-        let path = self.cached_bmp(
-            resolved.as_bytes(),
-            extension,
-            supported,
-            size,
-            should_abort,
-            &mut |target, should_abort| extract_entry(&mut archive, archive_path, &resolved, target, should_abort),
-        );
-        self.archive = archive;
-        self.outcome(path)
+        Self { dir, consecutive_failures: 0 }
     }
 
     /// Starts a new part of the book (a section of an FB2 book): earlier failures no longer stop
@@ -120,8 +82,8 @@ impl ImageCache {
         self.consecutive_failures = 0;
     }
 
-    /// Like [`ImageCache::image`] for a picture that `extract` writes into the file it is given;
-    /// `key` names the picture in the book.
+    /// Finds or makes the BMP of the picture that `extract` writes into the file it is given,
+    /// scaled to fit `size`; `key` names the picture in the book.
     pub fn image_with(
         &mut self,
         key: &[u8],
@@ -131,7 +93,7 @@ impl ImageCache {
     ) -> Outcome {
         // The type is known only from the bytes: `extract` checks it (`PageImages` does), and the
         // converter reads it from them too, so the extension names the temporary file only.
-        let path = self.cached_bmp(key, "img", true, size, should_abort, extract);
+        let path = self.cached_bmp(key, size, should_abort, extract);
         self.outcome(path)
     }
 
@@ -150,14 +112,12 @@ impl ImageCache {
             return Outcome::Tiny;
         }
         let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else { return Outcome::Missing };
-        Outcome::Shown(CachedImage { path: path.to_string_lossy().into_owned(), width, height })
+        Outcome::Shown(CachedImage { width, height })
     }
 
     fn cached_bmp(
         &mut self,
         key: &[u8],
-        extension: &str,
-        supported: bool,
         size: (u16, u16),
         should_abort: &mut dyn FnMut() -> bool,
         extract: &mut Extract,
@@ -182,7 +142,7 @@ impl ImageCache {
         if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
             return None;
         }
-        match self.convert(hash, extension, supported, size, should_abort, extract) {
+        match self.convert(hash, size, should_abort, extract) {
             Ok(()) => {
                 self.consecutive_failures = 0;
                 Some(bmp)
@@ -204,16 +164,11 @@ impl ImageCache {
     fn convert(
         &mut self,
         hash: u64,
-        extension: &str,
-        supported: bool,
         (max_width, max_height): (u16, u16),
         should_abort: &mut dyn FnMut() -> bool,
         extract: &mut Extract,
     ) -> Result<(), Failure> {
-        if !supported {
-            return Err(Failure::Permanent);
-        }
-        let temp = self.dir.join(format!(".tmp_{hash:016x}.{extension}"));
+        let temp = self.dir.join(format!(".tmp_{hash:016x}.img"));
         let copied =
             fs::create_dir_all(&self.dir).map_err(|_| Failure::Transient).and_then(|()| extract(&temp, should_abort));
         if let Err(failure) = copied {
@@ -313,44 +268,6 @@ impl ImageSink for PageImages {
     fn start_part(&mut self) {
         self.cache.start_part();
     }
-}
-
-/// Copies the image `resolved` out of the archive at `archive_path` (opened once, into
-/// `archive`) into `target`.
-fn extract_entry(
-    archive: &mut Option<ZipArchive>,
-    archive_path: &Path,
-    resolved: &str,
-    target: &Path,
-    should_abort: &mut dyn FnMut() -> bool,
-) -> Result<(), Failure> {
-    if archive.is_none() {
-        *archive = Some(ZipArchive::open(archive_path).map_err(|_| Failure::Transient)?);
-    }
-    let Some(archive) = archive.as_ref() else { return Err(Failure::Transient) };
-    let Some(entry) = find_entry(archive, resolved) else { return Err(Failure::Permanent) };
-    if entry.uncompressed_size > MAX_IMAGE_FILE_BYTES {
-        return Err(Failure::Permanent);
-    }
-    // An unknown compression method or a damaged entry will not read any better next time.
-    let failure = |error: io::Error| match error.kind() {
-        io::ErrorKind::InvalidData | io::ErrorKind::Unsupported | io::ErrorKind::UnexpectedEof => Failure::Permanent,
-        _ => Failure::Transient,
-    };
-    let mut input = archive.read(entry).map_err(failure)?;
-    let mut output = BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
-    let mut buffer = vec![0; COPY_CHUNK];
-    loop {
-        if should_abort() {
-            return Err(Failure::Transient);
-        }
-        let count = input.read(&mut buffer).map_err(failure)?;
-        if count == 0 {
-            break;
-        }
-        output.write_all(&buffer[..count]).map_err(|_| Failure::Transient)?;
-    }
-    output.flush().map_err(|_| Failure::Transient)
 }
 
 #[cfg(test)]
