@@ -47,12 +47,16 @@ uses `FileKind` to tell which uploaded files are books.
   their words as titles), bold, italic, lists, block quotes and inline code (italic); code
   fences and images become markers, link targets are dropped. As in the C++ firmware, every line
   is tokenized on its own, so styles end with the line, and the lines right after a header, a
-  quote line, a code fence or a rule are dropped until a blank line. The encoding comes from the
+  quote line, a code fence or a rule are dropped until a blank line or the next block opens.
+  Every line ends with a soft break, also a dropped one, so the paginator polls for an abort as
+  it goes. The encoding comes from the
   first 512 bytes and the language from the first 4 KiB, the first Arabic word turns the rest
   right-to-left, a word is cut after `MAX_WORD_BYTES` (200) bytes, and a line of more than
   `MAX_LINE_BYTES` (64 KiB) at its last white space. Each event carries its offset in the
   decoded text (UTF-8, without the byte order mark and carriage returns); between batches the
-  source closes the file and frees its line, and reads the line again if it stopped inside it.
+  source closes the file and frees its line, and reads the line again if it stopped inside it
+  (a line that is not the same then is an error). A read error leaves the source where it was,
+  so a later batch goes on.
 - Plain text (`TextSource`): the first parser that only emits the document events of
   [paperust-doc](https://github.com/paperust/paperust-doc); `open` pairs it with the `Paginator`
   of paperust-layout (`Paginated`). A blank line ends a paragraph, a line break inside one is a
