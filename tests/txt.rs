@@ -99,6 +99,22 @@ fn fnv(text: &str) -> u64 {
 
 /// Lays out one file in every layout and batch size; returns the pages and a digest of all
 /// batches.
+/// The positions of the events of the file never go back, also when the source is paused.
+fn assert_positions_go_forward(name: &str, path: &Path) {
+    use paperust_doc::EventSource;
+    let mut source = paperust_formats::TextSource::new(path);
+    let mut last = paperust_doc::SourcePos::default();
+    let mut events = 0;
+    while let Ok(Some(located)) = source.next_event() {
+        assert!(located.pos >= last, "{name}: {:?} at {:?} after {last:?}", located.event, located.pos);
+        last = located.pos;
+        events += 1;
+        if events % 97 == 0 {
+            source.pause();
+        }
+    }
+}
+
 fn digest(path: &Path) -> (usize, u64) {
     let mut pages = 0;
     let mut all = String::new();
@@ -265,6 +281,7 @@ fn text_pages_are_those_of_the_old_parser() {
     let mut pages = 0;
     let mut digests = String::new();
     for (name, path) in files {
+        assert_positions_go_forward(&name, &path);
         let (count, digest) = digest(&path);
         pages += count;
         writeln!(digests, "    ({name:?}, 0x{digest:016x}),").unwrap();
