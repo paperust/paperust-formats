@@ -877,6 +877,42 @@ fn fnv(text: &str) -> u64 {
 
 /// Lays out one book in every layout and batch size; returns the pages, the pictures and a
 /// digest of all batches.
+/// A sink that shows no picture, so that every picture of the book makes its placeholder.
+struct NoPictures;
+
+impl paperust_doc::ImageSink for NoPictures {
+    fn picture(
+        &mut self,
+        _key: &[u8],
+        _bytes: &mut dyn paperust_doc::PictureBytes,
+        _should_abort: &mut dyn FnMut() -> bool,
+    ) -> paperust_doc::Picture {
+        paperust_doc::Picture::Missing
+    }
+}
+
+/// The positions of the events of `book` never go back, with and without placeholders.
+fn assert_positions_go_forward(book: &Book) {
+    use paperust_doc::EventSource;
+    for placeholders in [false, true] {
+        let source = match &book.entry {
+            Some(entry) => Fb2Source::new_zip_entry(&book.path, entry.clone()),
+            None => Fb2Source::new(&book.path),
+        };
+        let mut source = if placeholders { source.with_images(Box::new(NoPictures)) } else { source };
+        let mut last = paperust_doc::SourcePos::default();
+        let mut events = 0;
+        while let Ok(Some(located)) = source.next_event() {
+            assert!(located.pos >= last, "{}: {:?} at {:?} after {last:?}", book.name, located.event, located.pos);
+            last = located.pos;
+            events += 1;
+            if events % 97 == 0 {
+                source.pause();
+            }
+        }
+    }
+}
+
 fn digest(book: &Book, work: &Path) -> (usize, usize, u64) {
     let (mut pages, mut pictures) = (0, 0);
     let mut all = String::new();
@@ -920,6 +956,7 @@ fn fb2_pages_keep_their_digests() {
     let (mut pages, mut pictures) = (0, 0);
     let mut digests = String::new();
     for book in &all {
+        assert_positions_go_forward(book);
         let (count, shown, digest) = digest(book, &work);
         (pages, pictures) = (pages + count, pictures + shown);
         writeln!(digests, "    ({:?}, 0x{digest:016x}),", book.name).unwrap();

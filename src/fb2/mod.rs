@@ -473,7 +473,7 @@ impl Fb2Source {
         self.finish_block(at);
         // An empty block that is still open ends with the book.
         if self.open.take().is_some() {
-            self.ready.push(Ready::BlockEnd, at);
+            self.push(Ready::BlockEnd, at);
         }
         self.ended = true;
         self.update_progress();
@@ -483,6 +483,15 @@ impl Fb2Source {
     /// A word is being collected (and not lent as the run of this step).
     fn has_word(&self) -> bool {
         !self.word_lent && !self.word.is_empty()
+    }
+
+    /// Queues an event other than a word. A word being read comes after it, so it is placed at
+    /// the event's position if it began before: positions never go back.
+    fn push(&mut self, ready: Ready, at: u64) {
+        if self.has_word() {
+            self.word_start = self.word_start.max(at);
+        }
+        self.ready.push(ready, at);
     }
 
     /// Moves the collected word into the open block: the word is lent as a run from where it was
@@ -521,8 +530,8 @@ impl Fb2Source {
         match self.open {
             Some(open) if !open.words => {
                 if open.block != block {
-                    self.ready.push(Ready::BlockEnd, at);
-                    self.ready.push(Ready::BlockStart(block), at);
+                    self.push(Ready::BlockEnd, at);
+                    self.push(Ready::BlockStart(block), at);
                 }
                 self.open = Some(Open { block, words: false });
                 return;
@@ -530,7 +539,7 @@ impl Fb2Source {
             Some(_) => self.make_pages(at),
             None => {}
         }
-        self.ready.push(Ready::BlockStart(block), at);
+        self.push(Ready::BlockStart(block), at);
         self.open = Some(Open { block, words: false });
     }
 
@@ -540,7 +549,7 @@ impl Fb2Source {
             return;
         }
         self.flush_word();
-        self.ready.push(Ready::BlockEnd, at);
+        self.push(Ready::BlockEnd, at);
         self.open = None;
     }
 
@@ -595,10 +604,10 @@ impl Fb2Source {
             b"section" => {
                 if !self.first_section {
                     self.finish_block(at);
-                    self.ready.push(Ready::ChapterStart, at);
-                    self.ready.push(Ready::PageBreak, at);
+                    self.push(Ready::ChapterStart, at);
+                    self.push(Ready::PageBreak, at);
                 } else {
-                    self.ready.push(Ready::ChapterStart, at);
+                    self.push(Ready::ChapterStart, at);
                 }
                 self.first_section = false;
                 if let Some(images) = self.images.as_mut() {
@@ -611,7 +620,7 @@ impl Fb2Source {
                     // The first title after a section start names the section; a word that
                     // comes right before the title, without white space, is a word of it.
                     let word = self.has_word() && self.open.is_some();
-                    self.ready.push(Ready::TitleStart, if word { self.word_start } else { at });
+                    self.push(Ready::TitleStart, if word { self.word_start } else { at });
                 } else {
                     self.in_subtitle = true;
                 }
@@ -636,7 +645,7 @@ impl Fb2Source {
             b"image" => picture = self.on_image(element, at, empty),
             b"empty-line" => {
                 self.finish_block(at);
-                self.ready.push(Ready::EmptyLine, at);
+                self.push(Ready::EmptyLine, at);
             }
             _ if PARAGRAPH_TAGS.contains(&name) => {
                 if self.open.is_none() {
@@ -645,7 +654,7 @@ impl Fb2Source {
             }
             _ if BLOCK_TAGS.contains(&name) => {
                 self.finish_block(at);
-                self.ready.push(Ready::EmptyLine, at);
+                self.push(Ready::EmptyLine, at);
             }
             _ => {}
         }
@@ -672,7 +681,7 @@ impl Fb2Source {
         if !self.in_body {
             if name == b"lang" && std::mem::take(&mut self.in_language) {
                 self.language = String::from_utf8_lossy(&self.language).trim().as_bytes().to_vec();
-                self.ready.push(Ready::Language, at);
+                self.push(Ready::Language, at);
             }
             return;
         }
@@ -684,18 +693,18 @@ impl Fb2Source {
                     // The last word, while it still counts as part of the title.
                     self.flush_word();
                     self.in_title = false;
-                    self.ready.push(Ready::TitleEnd, at);
+                    self.push(Ready::TitleEnd, at);
                 } else {
                     self.in_subtitle = false;
                 }
                 self.finish_block(at);
-                self.ready.push(Ready::EmptyLine, at);
+                self.push(Ready::EmptyLine, at);
             }
             b"p" => self.finish_block(at),
             _ if PARAGRAPH_TAGS.contains(&name) => self.finish_block(at),
             _ if BLOCK_TAGS.contains(&name) => {
                 self.finish_block(at);
-                self.ready.push(Ready::EmptyLine, at);
+                self.push(Ready::EmptyLine, at);
             }
             _ => {}
         }
@@ -820,12 +829,12 @@ impl Fb2Source {
         let resume = self.open.take();
         if resume.is_some() {
             // A block with words is laid out with its spacing; an empty one goes without trace.
-            self.ready.push(Ready::BlockEnd, at);
+            self.push(Ready::BlockEnd, at);
         }
         match shown {
             Some(Image { handle, width, height }) => {
                 self.image = handle;
-                self.ready.push(Ready::Image(width, height), at);
+                self.push(Ready::Image(width, height), at);
             }
             None => {
                 // The markup of the picture is read: the buffer lends its placeholder.
@@ -836,13 +845,13 @@ impl Fb2Source {
                     self.buffer.extend_from_slice(&picture.alt);
                 }
                 self.buffer.push(b']');
-                self.ready.push(Ready::BlockStart(Block { role: Role::Paragraph, align: Align::Center }), at);
-                self.ready.push(Ready::Marker, at);
-                self.ready.push(Ready::BlockEnd, at);
+                self.push(Ready::BlockStart(Block { role: Role::Paragraph, align: Align::Center }), at);
+                self.push(Ready::Marker, at);
+                self.push(Ready::BlockEnd, at);
             }
         }
         if let Some(open) = resume {
-            self.ready.push(Ready::BlockStart(open.block), at);
+            self.push(Ready::BlockStart(open.block), at);
             self.open = Some(Open { block: open.block, words: false });
         }
     }
