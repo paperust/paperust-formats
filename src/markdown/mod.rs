@@ -26,10 +26,13 @@
 //!
 //! [`MarkdownSource`] reads a line at a time and tokenizes it as the events are pulled. When
 //! paused it closes the file and frees the line; a line left in the middle is read again at the
-//! next pull. The positions of its events are offsets in the decoded text: the file transcoded
-//! to UTF-8, without its byte order mark and carriage returns. A run is placed at the first byte
-//! of its word as the file gives it (before NFC), a marker at the markup that makes it, a block
-//! end at the blank line or the markup that ends it. Its progress counts the bytes of the file.
+//! next pull. A read error leaves the source where it was, so that a later pull goes on; a line
+//! that is not the same when read again is an error. Every line of the file makes at least one
+//! event, if only a soft break. The positions of its events are offsets in the decoded text: the
+//! file transcoded to UTF-8, without its byte order mark and carriage returns. A run is placed
+//! at the first byte of its word as the file gives it (before NFC), a marker at the markup that
+//! makes it, a block end at the blank line or the markup that ends it. Its progress counts the
+//! bytes of the file.
 
 mod tokenizer;
 
@@ -277,19 +280,20 @@ impl MarkdownSource {
         let mut file = File::open(&self.path)?;
         self.size = file.metadata().map_or(0, |meta| meta.len());
         if !self.started {
-            self.started = true;
             if self.size == 0 {
-                self.ended = true;
+                (self.started, self.ended) = (true, true);
                 return Ok(());
             }
+            // A read error leaves the source unstarted: the next pull tries again.
             let mut head = vec![0; PEEK_SIZE];
-            let peeked = file.read(&mut head).unwrap_or(0);
+            let peeked = file.read(&mut head)?;
             let (encoding, bom_bytes) = detect_encoding(&head[..peeked]);
+            let mut sample = vec![0; LANGUAGE_SAMPLE_BYTES];
+            file.seek(SeekFrom::Start(bom_bytes as u64))?;
+            let sampled = read_up_to(&mut file, &mut sample)?;
+            self.started = true;
             self.encoding = encoding;
             self.offset = bom_bytes as u64;
-            let mut sample = vec![0; LANGUAGE_SAMPLE_BYTES];
-            let sampled =
-                file.seek(SeekFrom::Start(self.offset)).and_then(|_| read_up_to(&mut file, &mut sample)).unwrap_or(0);
             self.language = sample_language(encoding, &sample[..sampled]);
             if self.language.is_some() {
                 self.ready.push(Ready::Language, 0);
@@ -303,15 +307,24 @@ impl MarkdownSource {
     }
 
     /// Reads the next line into `line`, without its line break, as UTF-8. Returns `None` at the
-    /// end of the file (a read error ends it too: the text read so far is the book) and the
-    /// bytes of the file it took otherwise, and whether it ended with a line feed.
-    fn read_line(&mut self) -> Option<(u64, bool)> {
-        let reader = self.reader.as_mut()?;
+    /// end of the file, and the bytes of the file it took otherwise, and whether it ended with a
+    /// line feed. After an error the file is closed, so that the next pull opens it again at the
+    /// same place.
+    fn read_line(&mut self) -> io::Result<Option<(u64, bool)>> {
+        let read = self.read_line_from_file();
+        if read.is_err() {
+            self.reader = None;
+        }
+        read
+    }
+
+    fn read_line_from_file(&mut self) -> io::Result<Option<(u64, bool)>> {
+        let Some(reader) = self.reader.as_mut() else { return Ok(None) };
         let line = &mut self.line;
         line.clear();
-        let mut consumed = reader.by_ref().take(MAX_LINE_BYTES).read_until(b'\n', line).ok()?;
+        let mut consumed = reader.by_ref().take(MAX_LINE_BYTES).read_until(b'\n', line)?;
         if consumed == 0 {
-            return None;
+            return Ok(None);
         }
         let feed = line.ends_with(b"\n");
         // A line cut by the size limit ends at its last space, so that no word is split; the
@@ -321,7 +334,7 @@ impl MarkdownSource {
             && let Some(space) = line.iter().rposition(|byte| is_whitespace(*byte))
         {
             let tail = line.len() - (space + 1);
-            reader.seek_relative(-(tail as i64)).ok()?;
+            reader.seek_relative(-(tail as i64))?;
             line.truncate(space + 1);
             consumed = line.len();
         }
@@ -337,7 +350,24 @@ impl MarkdownSource {
             }
             *line = decoded;
         }
-        Some((consumed as u64, feed))
+        Ok(Some((consumed as u64, feed)))
+    }
+
+    /// Reads again the line left in the middle at a pause. It must be the same line: the
+    /// tokenizer and the text being read keep offsets into it. A file that changed under the
+    /// reader is an error, at every pull, rather than other text at those offsets.
+    fn reload_line(&mut self) -> io::Result<()> {
+        let (bytes, decoded) = (self.offset - self.line_offset, self.decoded - self.line_decoded);
+        match self.read_line()? {
+            Some((consumed, feed)) if consumed == bytes && self.line.len() as u64 + u64::from(feed) == decoded => {
+                self.line_loaded = true;
+                Ok(())
+            }
+            _ => {
+                (self.reader, self.line) = (None, Vec::new());
+                Err(io::Error::new(io::ErrorKind::InvalidData, "the book changed while it was read"))
+            }
+        }
     }
 
     /// One step of reading: a byte of a text token, a token, or a line. Queues the events it
@@ -350,9 +380,7 @@ impl MarkdownSource {
             }
         }
         if self.in_line && !self.line_loaded {
-            // The line left in the middle at a pause: the same bytes again.
-            self.read_line();
-            self.line_loaded = true;
+            self.reload_line()?;
         }
         if let Some(text) = self.text {
             self.text_step(text);
@@ -362,41 +390,45 @@ impl MarkdownSource {
                 None => self.end_line(),
             }
         } else {
-            self.next_line();
+            self.next_line()?;
         }
         Ok(())
     }
 
-    fn next_line(&mut self) {
-        let Some((consumed, feed)) = self.read_line() else {
+    /// Reads the next line. A read error leaves the source where it was.
+    fn next_line(&mut self) -> io::Result<()> {
+        let Some((consumed, feed)) = self.read_line()? else {
             self.end_of_file();
-            return;
+            return Ok(());
         };
         (self.line_offset, self.line_decoded) = (self.offset, self.decoded);
         self.offset += consumed;
         self.decoded += self.line.len() as u64 + u64::from(feed);
         if self.line.iter().all(|byte| is_whitespace(*byte)) {
-            if !self.previous_blank {
+            if self.previous_blank {
+                // Nothing else happens here; see `end_line`.
+                self.ready.push(Ready::SoftBreak, self.line_decoded + self.line.len() as u64);
+            } else {
                 self.end_block(self.line_decoded);
                 self.start_block(Block::PARAGRAPH, self.line_decoded);
             }
             self.previous_blank = true;
-            return;
+            return Ok(());
         }
         (self.in_line, self.line_loaded, self.tokenizer) = (true, true, Tokenizer::new());
+        Ok(())
     }
 
-    /// The end of a line that is not blank: it separates words, and a block that goes on gets a
-    /// soft break.
+    /// The end of a line that is not blank: it separates words and is a soft break. Outside a
+    /// block with words the soft break changes nothing, but every line makes an event, so that
+    /// the paginator can poll for an abort while the words of many lines are dropped.
     fn end_line(&mut self) {
         let end = self.line_decoded + self.line.len() as u64;
         self.end_word(WordEnd::Space);
         self.after_style = false;
         self.previous_blank = false;
         self.in_line = false;
-        if self.open == Open::Words {
-            self.ready.push(Ready::SoftBreak, end);
-        }
+        self.ready.push(Ready::SoftBreak, end);
     }
 
     fn end_of_file(&mut self) {
@@ -655,36 +687,17 @@ mod tests {
 
     /// The events of a file as text: one item per event, with its position.
     fn events(name: &str, bytes: &[u8], pause_every: usize) -> Vec<String> {
-        let dir = std::env::temp_dir().join(format!("paperust-markdown-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch(name);
         let path = dir.join("book.md");
         std::fs::write(&path, bytes).unwrap();
         let mut source = MarkdownSource::new(&path);
         let mut out = Vec::new();
         let mut pulls = 0usize;
         let mut last = 0;
-        while let Some(Located { pos, event }) = source.next_event().unwrap() {
-            assert!(pos.byte >= last, "positions go forward");
-            last = pos.byte;
-            let shown = match event {
-                Event::Language(tag) => format!("lang {tag}"),
-                Event::Direction(direction) => format!("{direction:?}"),
-                Event::BlockStart(block) => format!("<{:?} {:?}>", block.role, block.align),
-                Event::Run { text, style, glue } => {
-                    let marks = match (style.bold, style.italic) {
-                        (true, true) => "***",
-                        (true, false) => "**",
-                        (false, true) => "*",
-                        (false, false) => "",
-                    };
-                    format!("{}{marks}{}{marks}", if glue { "+" } else { "" }, String::from_utf8_lossy(text))
-                }
-                Event::BlockEnd => "</>".to_string(),
-                Event::SoftBreak => "/".to_string(),
-                Event::Chapter(title) => format!("chapter {title}"),
-                other => format!("{other:?}"),
-            };
-            out.push(format!("{}:{shown}", pos.byte));
+        while let Some(located) = source.next_event().unwrap() {
+            assert!(located.pos.byte >= last, "positions go forward");
+            last = located.pos.byte;
+            out.push(show(&located));
             pulls += 1;
             if pulls.is_multiple_of(pause_every) {
                 source.pause();
@@ -693,6 +706,117 @@ mod tests {
         assert_eq!(source.progress(), Progress { done: bytes.len() as u64, total: bytes.len() as u64 });
         std::fs::remove_dir_all(&dir).unwrap();
         out
+    }
+
+    /// An event as text, with its position.
+    fn show(located: &Located) -> String {
+        let shown = match located.event {
+            Event::Language(tag) => format!("lang {tag}"),
+            Event::Direction(direction) => format!("{direction:?}"),
+            Event::BlockStart(block) => format!("<{:?} {:?}>", block.role, block.align),
+            Event::Run { text, style, glue } => {
+                let marks = match (style.bold, style.italic) {
+                    (true, true) => "***",
+                    (true, false) => "**",
+                    (false, true) => "*",
+                    (false, false) => "",
+                };
+                format!("{}{marks}{}{marks}", if glue { "+" } else { "" }, String::from_utf8_lossy(text))
+            }
+            Event::BlockEnd => "</>".to_string(),
+            Event::SoftBreak => "/".to_string(),
+            Event::Chapter(title) => format!("chapter {title}"),
+            other => format!("{other:?}"),
+        };
+        format!("{}:{shown}", located.pos.byte)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("paperust-markdown-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Pulls events until one shows as `until`, or to the end.
+    fn pull_until(source: &mut MarkdownSource, until: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(located) = source.next_event().unwrap() {
+            out.push(show(&located));
+            if out.last().is_some_and(|shown| shown.ends_with(until)) {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_line_that_changed_before_it_is_read_again_is_an_error() {
+        let dir = scratch("changed");
+        let path = dir.join("book.md");
+        std::fs::write(
+            &path,
+            "alpha beta gamma delta
+second line
+",
+        )
+        .unwrap();
+        let mut source = MarkdownSource::new(&path);
+        pull_until(&mut source, ":alpha");
+        // Paused in the middle of the first line, which is then cut short.
+        source.pause();
+        std::fs::write(
+            &path, "alpha
+",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let Err(error) = source.next_event() else { panic!("an error, at every pull") };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        // The same with a file that ends before the line.
+        std::fs::write(&path, "").unwrap();
+        assert!(source.next_event().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_error_leaves_the_source_where_it_was() {
+        let text = "# Title
+
+alpha beta gamma
+second line
+
+third
+";
+        let expected = events("unbroken", text.as_bytes(), usize::MAX);
+        let dir = scratch("unreadable");
+        let path = dir.join("book.md");
+        let unreadable = |path: &std::path::Path| {
+            std::fs::remove_file(path).unwrap();
+            // A folder opens, but cannot be read.
+            std::fs::create_dir(path).unwrap();
+        };
+        let readable = |path: &std::path::Path| {
+            std::fs::remove_dir(path).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        std::fs::write(&path, text).unwrap();
+        let mut source = MarkdownSource::new(&path);
+        let mut got = Vec::new();
+        // Before the first byte is read, in the middle of a line and between lines.
+        for until in ["", ":beta", ":second"] {
+            if !until.is_empty() {
+                got.extend(pull_until(&mut source, until));
+            }
+            source.pause();
+            unreadable(&path);
+            assert!(source.next_event().is_err());
+            assert!(source.next_event().is_err());
+            readable(&path);
+        }
+        got.extend(pull_until(&mut source, "\u{0}"));
+        assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -707,6 +831,8 @@ mod tests {
             "9:***ipsum***",
             "15:chapter Lorem ipsum",
             "15:</>",
+            // A soft break at every line end, even outside a block with words.
+            "15:/",
             "16:<Paragraph Default>",
             "17:</>",
             "17:<ListItem Left>",
@@ -723,6 +849,7 @@ mod tests {
             "37:<Quote Left>",
             "39:*quote*",
             "44:</>",
+            "44:/",
         ];
         assert_eq!(events("blocks", text.as_bytes(), usize::MAX), expected);
         // Pausing after every event changes nothing.
@@ -744,10 +871,14 @@ mod tests {
                 "*[Code:*",
                 "*...]*",
                 "</>",
+                // The dropped line and the closing fence's line end.
+                "/",
+                "/",
                 "<Paragraph Left>",
                 "*[Code:*",
                 "*...]*",
                 "</>",
+                "/",
                 "<Paragraph Default>",
                 "after",
                 "/",

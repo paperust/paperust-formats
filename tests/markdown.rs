@@ -126,8 +126,8 @@ fn books() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/books"))
 }
 
-fn scratch() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("paperust-md-differential-{}", std::process::id()));
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("paperust-md-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -312,7 +312,7 @@ fn generated() -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn markdown_pages_keep_their_digests() {
-    let dir = scratch();
+    let dir = scratch("digests");
     let mut files = sample_files(&dir);
     assert!(files.len() >= 5, "only {} Markdown books found", files.len());
     for (name, bytes) in generated() {
@@ -574,4 +574,29 @@ fn detected_language_hyphenates_without_adding_pages() {
     for batch in [1, 5] {
         assert!(paginate_with_config(&book, batch, hyphenated.clone()).0 == with_patterns, "batch size {batch}");
     }
+}
+
+#[test]
+fn an_abort_is_seen_while_the_words_of_many_lines_are_dropped() {
+    // After a header the words of the lines are dropped until a blank line: 4 MB of them.
+    let dir = scratch("dropped");
+    let path = dir.join("dropped.md");
+    let lines = 400_000;
+    std::fs::write(&path, format!("# Title\n{}", "dropped words\n".repeat(lines))).unwrap();
+    let measure = FontMeasure::new(reader_family());
+    let work = path.with_extension("work");
+
+    let mut parser = paperust_formats::open(&BookSource::file(&path), config(), &work).unwrap();
+    assert!(!parser.parse_pages(&measure, &mut |_| {}, 0, &mut || true));
+    let (done, total) = parser.progress();
+    assert!(done < 1024, "stopped after {done} of {total} bytes");
+
+    let mut parser = paperust_formats::open(&BookSource::file(&path), config(), &work).unwrap();
+    let mut polls = 0;
+    assert!(parser.parse_pages(&measure, &mut |_| {}, 0, &mut || {
+        polls += 1;
+        false
+    }));
+    assert!(polls >= lines / 20, "{polls} polls for {lines} lines");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
