@@ -23,8 +23,9 @@
 //! that the pages stay those of the filler before the events: words outside a block are
 //! dropped; an empty block stays open and takes the words that come, in its style, also those
 //! outside a `<p>`; a word right before `</title>`, without white space, loses the bold of the
-//! title; a word right before a `<title>` is a word of that title. Unlike the C++ firmware, which cuts a book into one file per section first, this
-//! source reads the whole book, so pages are numbered through the book.
+//! title; a word right before a `<title>` is a word of that title. Unlike the C++ firmware, which
+//! cuts a book into one file per section first, this source reads the whole book, so pages are
+//! numbered through the book.
 //!
 //! The positions of the events are offsets in the decoded text: the file (or the entry of the
 //! archive) transcoded to UTF-8 without its byte order mark, as the XML reader reads it. A run is
@@ -40,7 +41,7 @@
 //! per [`EVENTS_PER_ABORT_CHECK`] elements and texts, and before and after a picture is
 //! converted; a stop there is an error of kind `Interrupted`, after which the next pull goes on.
 
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 
 use paperust_doc::{
@@ -91,6 +92,15 @@ fn is_arabic_word(word: &[u8]) -> bool {
     Codepoints::new(word)
         .find(|cp| *cp >= 0x80)
         .is_some_and(|cp| matches!(cp, 0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE))
+}
+
+/// The error of the XML reader as an I/O error: a read error keeps its kind, broken markup is
+/// `InvalidData`. Their messages are left out, so the firmware carries none of them.
+fn xml_error(error: quick_xml::Error) -> io::Error {
+    match error {
+        quick_xml::Error::Io(error) => io::Error::new(error.kind(), "the book cannot be read"),
+        _ => io::Error::new(io::ErrorKind::InvalidData, "the markup of the book is broken"),
+    }
 }
 
 fn interrupted() -> io::Error {
@@ -334,9 +344,15 @@ impl Fb2Source {
         let (encoding, size) = (source.encoding(), source.progress().1);
         let mut input = BufReader::new(source);
         if self.started {
-            let skipped = io::copy(&mut (&mut input).take(self.done), &mut io::sink())?;
-            if skipped != self.done {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "the book changed while it was read"));
+            let mut left = self.done;
+            while left > 0 {
+                let available = input.fill_buf()?.len();
+                if available == 0 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "the book changed while it was read"));
+                }
+                let skip = usize::try_from(left).map_or(available, |left| left.min(available));
+                input.consume(skip);
+                left -= skip as u64;
             }
         }
         (self.encoding, self.size, self.consumed) = (encoding, size, input.get_ref().progress().0);
@@ -400,7 +416,7 @@ impl Fb2Source {
         // A text, as the address and length of its bytes in the buffer and its position, or the
         // character of a reference.
         let (mut text, mut reference) = (None, None);
-        let read = reader.read_event_into(&mut buffer).map_err(io::Error::other).map(|event| {
+        let read = reader.read_event_into(&mut buffer).map_err(xml_error).map(|event| {
             self.done = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
             if !self.open_elements.track(&event) {
                 // Frees the reader's stack of open names; see `restart`.
@@ -877,7 +893,7 @@ impl PictureBytes for Binary<'_> {
                 Err(error) => {
                     // A stop is not a failure: the next layout builds the index.
                     *self.failed = error.kind() != io::ErrorKind::Interrupted;
-                    return Err(io::Error::other(error));
+                    return Err(io::Error::new(error.kind(), "the pictures of the book cannot be found"));
                 }
             }
         }
