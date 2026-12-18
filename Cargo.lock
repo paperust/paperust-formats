@@ -28,45 +28,19 @@ name = "paperust-doc"
 version = "0.0.0"
 
 [[package]]
-name = "paperust-fonts"
-version = "0.0.0"
-dependencies = [
- "paperust-text",
-]
-
-[[package]]
 name = "paperust-formats"
 version = "0.0.0"
 dependencies = [
  "miniz_oxide",
  "paperust-doc",
- "paperust-fonts",
  "paperust-image",
- "paperust-layout",
  "paperust-text",
  "quick-xml",
 ]
 
 [[package]]
-name = "paperust-hyphen"
-version = "0.0.0"
-dependencies = [
- "paperust-text",
-]
-
-[[package]]
 name = "paperust-image"
 version = "0.0.0"
-
-[[package]]
-name = "paperust-layout"
-version = "0.0.0"
-dependencies = [
- "paperust-doc",
- "paperust-fonts",
- "paperust-hyphen",
- "paperust-text",
-]
 
 [[package]]
 name = "paperust-text"
@@ -82,7 +56,19 @@ dependencies = [
 ]
 
 [[patch.unused]]
+name = "paperust-fonts"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-hyphen"
+version = "0.0.0"
+
+[[patch.unused]]
 name = "paperust-drivers"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-layout"
 version = "0.0.0"
 
 [[patch.unused]]

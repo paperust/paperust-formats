@@ -4,7 +4,7 @@
 //! code italic; a code fence and an image are replaced by a marker; link targets are dropped.
 //! A blank line ends a paragraph; a single line break inside a paragraph separates words and
 //! is a [`Event::SoftBreak`], where the paginator lays out a long paragraph by its complete
-//! lines ([`LongBlocks::KeepLastLine`](paperust_layout::LongBlocks)). A header with words starts
+//! lines ([`LongBlocks::KeepLastLine`](crate::LongBlocks)). A header with words starts
 //! a chapter ([`Event::Chapter`]) titled with them.
 //!
 //! The blocks follow the C++ firmware's parser, whose rules are kept so that the pages stay the

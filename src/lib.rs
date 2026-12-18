@@ -1,8 +1,10 @@
-//! Book formats: parsers that turn files into pages.
+//! Book formats: parsers that turn files into the document events of `paperust-doc`.
 //!
-//! Every parser implements [`paperust_layout::ContentParser`], so the reader treats all formats
-//! alike. A book is a file, or a file inside a zip archive ([`BookSource`]); [`open`] picks the
-//! parser by the name.
+//! A book is a file, or a file inside a zip archive ([`BookSource`]); [`open`] picks the parser
+//! by the name and returns its events ([`BookEvents`]) with the rules of the page filling its
+//! format needs ([`Rules`]). Laying the events out into pages is the work of a paginator, such as
+//! the one of paperust-layout; converting pictures is the work of the [`ImageSink`] given to
+//! [`open`].
 
 mod base64;
 pub mod cover;
@@ -19,19 +21,20 @@ mod zip;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use paperust_layout::{ContentParser, LongBlocks, Paginated, RenderConfig};
+use paperust_doc::{EventSource, ImageSink};
 
 pub use encoding::{Encoding, detect_encoding};
+pub use epub::EpubBook;
 pub use fb2::Fb2Source;
 pub use markdown::MarkdownSource;
 pub use source::Utf8Source;
 pub use text::TextSource;
 pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};
 
-/// Changes whenever a parser of this crate gives different pages for the same book and
-/// [`paperust_layout::RenderConfig`]: other blocks, styles, pictures or page breaks. A page cache
-/// keys on it together with [`paperust_layout::RenderConfig::cache_key`], so that pages of an
-/// older parser are not reused.
+/// Changes whenever a parser of this crate gives different events, and so different pages, for
+/// the same book: other blocks, styles, pictures or page breaks, or other [`Rules`]. A page cache
+/// keys on it together with the version and settings of its layout, so that pages of an older
+/// parser are not reused.
 pub const PARSER_VERSION: u32 = 1;
 
 /// Formats the reader can open.
@@ -56,6 +59,11 @@ impl Format {
             "epub" => Some(Format::Epub),
             _ => None,
         }
+    }
+
+    /// Books of this format have pictures, which [`open`] hands to its image sink: FB2 and EPUB.
+    pub fn has_pictures(self) -> bool {
+        matches!(self, Format::Fb2 | Format::Epub)
     }
 }
 
@@ -115,7 +123,8 @@ impl BookSource {
         }
     }
 
-    fn format(&self) -> Option<Format> {
+    /// The format of the book, by the name of its file.
+    pub fn format(&self) -> Option<Format> {
         Format::of_name(&self.name())
     }
 }
@@ -150,70 +159,152 @@ fn extract(source: &BookSource, entry_name: &str, target: &Path) -> io::Result<(
     }
 }
 
-/// A Markdown file as a book: long paragraphs are laid out by complete lines as they grow.
-fn markdown_book(path: PathBuf, config: RenderConfig) -> Paginated<MarkdownSource> {
-    Paginated::new(MarkdownSource::new(path), config).with_long_blocks(LongBlocks::KeepLastLine)
+/// How the paginator lays out a block longer than the window of its line breaking (512 words):
+/// each format keeps the rule of the page filler it had before the events, so that its pages
+/// stay the same. The rules are those of `LongBlocks` of paperust-layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LongBlocks {
+    /// Plain text: the block is laid out with its last line, and goes on in a fresh piece, which
+    /// indents again.
+    Cut,
+    /// Markdown: at a `SoftBreak`, the complete lines are laid out; the last line waits.
+    KeepLastLine,
+    /// FB2: as the words come, at a mark that moves on after each layout, the complete lines are
+    /// laid out; the last line waits.
+    MovingMark,
+    /// HTML and EPUB: as `MovingMark`, checked at a `SoftBreak` only.
+    MarkAtSoftBreak,
 }
 
-/// An FB2 book: long paragraphs are laid out by complete lines as they grow, and its pictures,
-/// with `show_images`, are converted for the page into the `images` folder of `work_dir`.
-fn fb2_book(source: &BookSource, config: RenderConfig, work_dir: &Path) -> Paginated<Fb2Source> {
+/// The rules of the page filling that the events of a format are made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rules {
+    pub long_blocks: LongBlocks,
+    /// The HTML rules of the paginator (`Paginator::with_html_blocks` of paperust-layout): a
+    /// block that starts before any word restyles the open one, a picture lays out the block
+    /// before it to its end, every `PageBreak` ends a part of the book with a page of its own,
+    /// and the pages do not depend on the batch size.
+    pub html_blocks: bool,
+}
+
+/// Where the chapters of a book come from.
+#[derive(Clone, Copy)]
+pub enum Chapters<'a> {
+    /// Its events: `Chapter`, `ChapterStart` and the titles.
+    Events,
+    /// The table of contents of an EPUB book, `None` until the first pull read the package. Its
+    /// entries point at the documents of the spine (the parts of the paginator's HTML rules),
+    /// some with a fragment, an id for which the source emits an `Anchor`.
+    Toc(Option<&'a EpubBook>),
+}
+
+/// The events of a book, with what a reader needs besides them to lay them out.
+pub trait BookEvents: EventSource {
+    /// The size of 1em (the line height of the font) and the width of the page, in pixels, for
+    /// the lengths of CSS; to be given before the first pull. Formats without CSS ignore it.
+    fn set_em(&mut self, em: u16, page_width: u16) {
+        let _ = (em, page_width);
+    }
+
+    /// Where the chapters of the book come from.
+    fn chapters(&self) -> Chapters<'_> {
+        Chapters::Events
+    }
+
+    /// The book cannot be read (an EPUB package that cannot be read): it has no pages, and every
+    /// pull fails.
+    fn is_broken(&self) -> bool {
+        false
+    }
+}
+
+impl BookEvents for TextSource {}
+
+impl BookEvents for MarkdownSource {}
+
+impl BookEvents for Fb2Source {}
+
+/// A book opened for layout: its events and the rules of its format.
+pub struct OpenBook {
+    pub events: Box<dyn BookEvents>,
+    pub rules: Rules,
+}
+
+impl OpenBook {
+    fn new(events: impl BookEvents + 'static, rules: Rules) -> Self {
+        Self { events: Box::new(events), rules }
+    }
+}
+
+const TEXT: Rules = Rules { long_blocks: LongBlocks::Cut, html_blocks: false };
+const MARKDOWN: Rules = Rules { long_blocks: LongBlocks::KeepLastLine, html_blocks: false };
+const FB2: Rules = Rules { long_blocks: LongBlocks::MovingMark, html_blocks: false };
+const HTML: Rules = Rules { long_blocks: LongBlocks::MarkAtSoftBreak, html_blocks: true };
+
+fn fb2_book(source: &BookSource, images: Option<Box<dyn ImageSink>>) -> OpenBook {
     let fb2 = match &source.entry {
         Some(entry) => Fb2Source::new_zip_entry(&source.path, entry.clone()),
         None => Fb2Source::new(&source.path),
     };
-    let book = if config.show_images {
-        let dir = work_dir.join("images");
-        let size = (config.viewport_width, config.viewport_height);
-        let book = Paginated::new(fb2.with_images(Box::new(html::PageImages::new(dir.clone(), size))), config);
-        book.with_image_names(move |handle| html::bmp_path(&dir, handle.0).to_string_lossy().into_owned())
-    } else {
-        Paginated::new(fb2, config)
+    let fb2 = match images {
+        Some(sink) => fb2.with_images(sink),
+        None => fb2,
     };
-    book.with_long_blocks(LongBlocks::MovingMark)
+    OpenBook::new(fb2, FB2)
 }
 
-fn epub_book(path: PathBuf, config: RenderConfig, work_dir: &Path) -> html::HtmlBook {
-    let images = config.show_images.then(|| work_dir.join("images"));
-    html::HtmlBook::epub(path, config, images.as_deref())
+/// An HTML file is a book whose headings are its chapters. Like the C++ firmware, it has no
+/// hyphenation language, no style sheet and no pictures.
+fn html_book(source: &BookSource) -> OpenBook {
+    OpenBook::new(html::HtmlSource::html(&source.path, source.entry.clone()).with_header_sections(), HTML)
 }
 
-/// Creates the parser for a book.
+fn epub_book(path: PathBuf, images: Option<Box<dyn ImageSink>>) -> OpenBook {
+    let epub = html::HtmlSource::epub(path);
+    let epub = match images {
+        Some(sink) => epub.with_images(sink),
+        None => epub,
+    };
+    OpenBook::new(epub, HTML)
+}
+
+/// Opens a book: its events and the rules of its format.
 ///
-/// FB2 and HTML are read straight from an archive; an EPUB book is an archive. Text and Markdown parsers need to seek, so
-/// their archive entries are first unpacked into `work_dir`, the book's working folder on the
-/// card. With `show_images` in the configuration, the pictures of an EPUB or FB2 book are
-/// converted into its `images` folder.
-pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::Result<Box<dyn ContentParser>> {
+/// FB2 and HTML are read straight from an archive; an EPUB book is an archive. Text and Markdown
+/// sources need to seek, so their archive entries are first unpacked into `work_dir`, the book's
+/// working folder on the card, and so is an EPUB book inside another archive. The pictures of an
+/// FB2 or EPUB book ([`Format::has_pictures`]) go to `images`; without a sink they are left out
+/// (FB2) or shown as placeholders (EPUB). The other formats drop the sink.
+pub fn open(source: &BookSource, work_dir: &Path, images: Option<Box<dyn ImageSink>>) -> io::Result<OpenBook> {
     let format =
         source.format().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported book format"))?;
     let Some(entry) = &source.entry else {
         return Ok(match format {
-            Format::Text => Box::new(Paginated::new(TextSource::new(&source.path), config)),
-            Format::Markdown => Box::new(markdown_book(source.path.clone(), config)),
-            Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
-            Format::Html => Box::new(html::HtmlBook::html(&source.path, source.entry.clone(), config)),
-            Format::Epub => Box::new(epub_book(source.path.clone(), config, work_dir)),
+            Format::Text => OpenBook::new(TextSource::new(&source.path), TEXT),
+            Format::Markdown => OpenBook::new(MarkdownSource::new(&source.path), MARKDOWN),
+            Format::Fb2 => fb2_book(source, images),
+            Format::Html => html_book(source),
+            Format::Epub => epub_book(source.path.clone(), images),
         });
     };
     Ok(match format {
-        Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
-        Format::Html => Box::new(html::HtmlBook::html(&source.path, source.entry.clone(), config)),
+        Format::Fb2 => fb2_book(source, images),
+        Format::Html => html_book(source),
         Format::Epub => {
             // An EPUB book is an archive itself; one inside another archive is unpacked first.
             let unpacked = work_dir.join("content.epub");
             extract(source, entry, &unpacked)?;
-            Box::new(epub_book(unpacked, config, work_dir))
+            epub_book(unpacked, images)
         }
         Format::Text => {
             let unpacked = work_dir.join("content.txt");
             extract(source, entry, &unpacked)?;
-            Box::new(Paginated::new(TextSource::new(unpacked), config))
+            OpenBook::new(TextSource::new(unpacked), TEXT)
         }
         Format::Markdown => {
             let unpacked = work_dir.join("content.md");
             extract(source, entry, &unpacked)?;
-            Box::new(markdown_book(unpacked, config))
+            OpenBook::new(MarkdownSource::new(unpacked), MARKDOWN)
         }
     })
 }

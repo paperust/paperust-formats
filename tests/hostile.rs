@@ -1,74 +1,68 @@
 //! Damaged and malicious books (`testdata/books/hostile`, written by `tools/gen_books.py`).
 //!
-//! Every file is opened the way the reader opens it and read to the end in batches of five
-//! pages. It must end in an error or a book: no panic, no endless loop, and within a time limit.
-//! Each book is read on its own thread, so a parser stuck inside one call fails the test too.
-
-mod common;
+//! Every file is opened the way the reader opens it and its events are pulled to the end, the
+//! source paused every 97 events as between batches. It must end in an error or a book: no
+//! panic, no endless stream, and within a time limit. Each book is read on its own thread, so a
+//! source stuck inside one pull fails the test too.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use paperust_doc::Event;
 use paperust_formats::{BookSource, FileKind, ZipArchive, single_book};
-use paperust_layout::{BlockStyle, FontMeasure, RenderConfig};
 
 /// Time for one book in a debug build; the slowest takes a few seconds.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
-/// Pages one hostile book may produce; the largest makes about ten thousand.
-const MAX_PAGES: usize = 50_000;
+/// Events one hostile book may make; the largest makes a few million.
+const MAX_EVENTS: usize = 50_000_000;
 
 fn hostile_dir() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/books/hostile"))
 }
 
-fn config() -> RenderConfig {
-    RenderConfig {
-        font_id: common::READER_SMALL,
-        line_compression: 1.0,
-        indent_level: 2,
-        spacing_level: 1,
-        paragraph_alignment: BlockStyle::Justified,
-        hyphenation: true,
-        show_images: false,
-        viewport_width: 464,
-        viewport_height: 765,
-    }
-}
-
 /// What reading one file gave.
 #[derive(Debug)]
 enum Outcome {
-    /// Not opened, or the parser stopped with an error.
+    /// Not opened, or the source stopped with an error.
     Refused,
-    /// A book of this many pages.
-    Pages(usize),
+    /// A book of this many words.
+    Words(usize),
     /// An archive shown as a folder.
     Folder,
 }
 
-fn paginate(source: &BookSource, work: &Path) -> Outcome {
-    let Ok(mut parser) = paperust_formats::open(source, config(), work) else { return Outcome::Refused };
-    let measure = FontMeasure::new(common::reader_family());
-    let mut pages = 0;
-    while parser.has_more_content() {
-        if !parser.parse_pages(&measure, &mut |_| pages += 1, 5, &mut || false) {
-            return Outcome::Refused;
+fn pull(source: &BookSource, work: &Path) -> Outcome {
+    let Ok(mut book) = paperust_formats::open(source, work, None) else { return Outcome::Refused };
+    let (mut events, mut words) = (0, 0);
+    loop {
+        match book.events.next_event() {
+            Ok(Some(located)) => {
+                if let Event::Run { .. } | Event::Marker { .. } = located.event {
+                    words += 1;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return Outcome::Refused,
         }
-        assert!(pages <= MAX_PAGES, "{}: more than {MAX_PAGES} pages", source.name());
+        events += 1;
+        assert!(events <= MAX_EVENTS, "{}: more than {MAX_EVENTS} events", source.name());
+        if events % 97 == 0 {
+            book.events.pause();
+        }
     }
-    Outcome::Pages(pages)
+    Outcome::Words(words)
 }
 
 /// Opens a file as the browser does: a book by its name, an archive as a single book or a folder.
 fn read(path: &Path, work: &Path) -> Outcome {
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     match FileKind::of_name(&name) {
-        Some(FileKind::Book(_)) => paginate(&BookSource::file(path), work),
+        Some(FileKind::Book(_)) => pull(&BookSource::file(path), work),
         Some(FileKind::ZippedBook(format)) => {
             let Ok(archive) = ZipArchive::open(path) else { return Outcome::Refused };
             match single_book(&archive, format) {
-                Some(entry) => paginate(&BookSource::zip_entry(path, entry.name.clone()), work),
+                Some(entry) => pull(&BookSource::zip_entry(path, entry.name.clone()), work),
                 None => Outcome::Folder,
             }
         }
@@ -115,7 +109,7 @@ fn hostile_books_end_in_an_error_or_a_book() {
         assert!(matches!(outcome(refused), Outcome::Refused), "{refused}: {:?}", outcome(refused));
     }
     assert!(matches!(outcome("many-entries.zip"), Outcome::Refused), "the directory lies about its size");
-    // Text that survives the damage, or that limits cut short, is still shown. Elements deeper
+    // Text that survives the damage, or that limits cut short, is still read. Elements deeper
     // than 100 levels are skipped in FB2, as in C++, so nested.fb2.zip may be empty.
     for readable in [
         "bom.txt",
@@ -131,7 +125,7 @@ fn hostile_books_end_in_an_error_or_a_book() {
         "spine-self.epub",
     ] {
         assert!(
-            matches!(outcome(readable), Outcome::Pages(pages) if *pages > 0),
+            matches!(outcome(readable), Outcome::Words(words) if *words > 0),
             "{readable}: {:?}",
             outcome(readable)
         );

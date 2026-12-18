@@ -16,10 +16,6 @@ check:
 test:
     cargo test --workspace
 
-# Rewrite the page snapshots in testdata/golden/pages from the current parsers and layout.
-bless:
-    PAPERUST_BLESS=1 cargo test --workspace
-
 # Regenerate the reference books in testdata/books (byte-stable: CI can diff them). The lorem ipsum
 # generator and the sentences come from the paperust-hyphen checkout (tools/lorem.py, tools/prose.py).
 books:
@@ -39,8 +35,8 @@ fuzz seconds="300" *targets=fuzz_targets:
     mkdir -p logs
     for target in {{targets}}; do
       mkdir -p corpus/$target
-      # The test books (with hostile/, read recursively), images and fonts seed every target; new inputs go to corpus/<target>.
-      RUSTC_BOOTSTRAP=1 cargo fuzz run -s none $target corpus/$target ../testdata/books ../testdata/images ../testdata/fonts -- \
+      # The test books (with hostile/, read recursively) and images seed every target; new inputs go to corpus/<target>.
+      RUSTC_BOOTSTRAP=1 cargo fuzz run -s none $target corpus/$target ../testdata/books ../testdata/images -- \
         -max_total_time={{seconds}} -rss_limit_mb=256 -timeout=10 > logs/$target.log 2>&1 &
     done
     status=0

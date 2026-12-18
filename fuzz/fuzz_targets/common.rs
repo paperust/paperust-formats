@@ -1,54 +1,39 @@
-//! Shared by the fuzz targets: a book on disk, the reader's layout and a zip builder.
+//! Shared by the fuzz targets: a book on disk, its events pulled to the end, and a zip builder.
 
 #![allow(dead_code)]
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
-use paperust_fonts::{EpdFont, FontFamily};
+use paperust_doc::{
+    Event, EventSource, Image, ImageHandle, ImageSink, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
+};
 use paperust_formats::BookSource;
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, RenderConfig};
 
-/// Pages read from one input. A seed of a hundred kilobytes can unpack to a hundred megabytes of
-/// text, a legitimate book of many thousand pages. The costliest page (words of 200 letters,
-/// each wider than a line) takes about 3 ms in this instrumented build, so a thousand pages stay
-/// well inside `-timeout`, which then catches work per page that grows without bound.
-const MAX_PAGES: usize = 1_000;
-/// Batches one input may take; a parser that never finishes is a bug.
-const MAX_BATCHES: usize = 20_000;
+/// Events pulled from one input. A seed of a hundred kilobytes can unpack to a hundred megabytes
+/// of text, a legitimate book of millions of events; this many stay well inside `-timeout`,
+/// which then catches work per event that grows without bound.
+const MAX_EVENTS: usize = 200_000;
 
-/// The reader font of the tests: Roboto with 2 bits per pixel at the small reader size of the
-/// Paperust firmware, with bold and italic (bold stands in for bold-italic). The faces are copies
-/// in `testdata/fonts/`; the layout and the goldens depend on their metrics.
-pub fn family() -> &'static FontFamily<'static> {
-    static FAMILY: OnceLock<FontFamily<'static>> = OnceLock::new();
-    FAMILY.get_or_init(|| {
-        let face = |bytes: &'static [u8]| EpdFont::parse(bytes).expect("test font");
-        let bold = face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/fonts/reader_small_bold.epdfont")));
-        FontFamily {
-            regular: face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/fonts/reader_small.epdfont"))),
-            italic: Some(face(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../testdata/fonts/reader_small_italic.epdfont")))),
-            bold_italic: Some(bold.clone()),
-            bold: Some(bold),
+/// A sink that reads every picture to its end and shows it, so that the sources go through their
+/// picture paths.
+struct Reading;
+
+impl ImageSink for Reading {
+    fn picture(
+        &mut self,
+        _key: &[u8],
+        bytes: &mut dyn PictureBytes,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Picture {
+        let mut length = 0u64;
+        let mut count = |piece: &[u8]| {
+            length += piece.len() as u64;
+            Ok(())
+        };
+        match bytes.write_to(&mut count, should_abort) {
+            Ok(()) => Picture::Shown(Image { handle: ImageHandle(length), width: 100, height: 100 }),
+            Err(_) => Picture::Missing,
         }
-    })
-}
-
-/// The identifier of that font in the firmware; the layout records it in the cache key only.
-pub const READER_SMALL: i32 = -1_039_698_260;
-
-/// The reader's layout with every feature that changes the parse turned on.
-pub fn config() -> RenderConfig {
-    RenderConfig {
-        font_id: READER_SMALL,
-        line_compression: 1.0,
-        indent_level: 2,
-        spacing_level: 1,
-        paragraph_alignment: BlockStyle::Justified,
-        hyphenation: true,
-        show_images: false,
-        viewport_width: 464,
-        viewport_height: 765,
     }
 }
 
@@ -59,8 +44,7 @@ pub fn scratch(name: &str) -> PathBuf {
     dir.join(name)
 }
 
-/// Writes the input as a book file named `name` and reads it to the end in batches of five
-/// pages, as the page cache does.
+/// Writes the input as a book file named `name` and pulls its events to the end.
 pub fn read_book(name: &str, data: &[u8]) {
     let path = scratch(name);
     std::fs::write(&path, data).expect("scratch file");
@@ -69,27 +53,26 @@ pub fn read_book(name: &str, data: &[u8]) {
     read_source(&BookSource::file(&path), &work);
 }
 
+/// Opens the book with a sink for its pictures and pulls its events, pausing the source now and
+/// then as the paginator does between batches: the positions never go back and the runs stay
+/// within `MAX_RUN_BYTES`.
 pub fn read_source(source: &BookSource, work: &std::path::Path) {
-    let Ok(mut parser) = paperust_formats::open(source, config(), work) else { return };
-    paginate(parser.as_mut());
-}
-
-pub fn paginate(parser: &mut dyn ContentParser) {
-    let measure = FontMeasure::new(family());
-    let mut pages = 0usize;
-    let mut batches = 0usize;
-    while parser.has_more_content() {
-        if !parser.parse_pages(&measure, &mut |_| pages += 1, 5, &mut || false) {
-            return;
+    let Ok(mut book) = paperust_formats::open(source, work, Some(Box::new(Reading))) else { return };
+    book.events.set_em(20, 464);
+    let mut last = SourcePos::default();
+    for events in 1..=MAX_EVENTS {
+        let Ok(Some(located)) = book.events.next_event() else { break };
+        assert!(located.pos >= last, "{:?} at {:?} after {last:?}", located.event, located.pos);
+        if let Event::Run { text, .. } | Event::Marker { text, .. } = located.event {
+            assert!(text.len() <= MAX_RUN_BYTES, "a run of {} bytes", text.len());
         }
-        batches += 1;
-        if pages >= MAX_PAGES {
-            break;
+        last = located.pos;
+        if events % 97 == 0 {
+            book.events.pause();
         }
-        assert!(batches <= MAX_BATCHES, "the parser makes no progress");
     }
-    let _ = parser.sections();
-    let _ = parser.progress();
+    let _ = book.events.progress();
+    let _ = book.events.chapters();
 }
 
 fn crc32(data: &[u8]) -> u32 {
