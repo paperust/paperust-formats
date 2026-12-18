@@ -105,9 +105,9 @@ enum Ready {
     Rtl,
     BlockStart(Block),
     BlockEnd,
-    /// The word in `Fb2Source::run`, glued to the one before.
+    /// The word in `Fb2Source::word`, glued to the one before.
     Word(InlineStyle, bool),
-    /// The placeholder in `Fb2Source::marker`.
+    /// The placeholder in `Fb2Source::buffer`.
     Marker,
     /// A picture of this size, its handle in `Fb2Source::image`.
     Image(u16, u16),
@@ -118,26 +118,27 @@ enum Ready {
     PageBreak,
 }
 
-/// The most events one element makes: a picture in a paragraph that was laid out to its last
-/// word ends the word (its direction, its run) and the block, opens the placeholder's block,
-/// adds the placeholder, ends it, and opens the block the paragraph goes on in.
-const READY_SIZE: usize = 12;
+/// The most events one step makes: a picture in a paragraph ends the word (its direction, its
+/// run) and the block, opens the placeholder's block, adds the placeholder, ends it, and opens the
+/// block the paragraph goes on in: seven. A `<title>` makes six.
+const READY_SIZE: usize = 8;
 
 /// Events made by a step and not pulled yet, with their positions, in a ring that needs no heap.
 #[derive(Debug, Clone, Copy)]
 struct Queue {
-    items: [(Ready, u32); READY_SIZE],
+    items: [Ready; READY_SIZE],
+    positions: [u32; READY_SIZE],
     head: u8,
     len: u8,
 }
 
 impl Queue {
-    const EMPTY: Self = Self { items: [(Ready::BlockEnd, 0); READY_SIZE], head: 0, len: 0 };
+    const EMPTY: Self = Self { items: [Ready::BlockEnd; READY_SIZE], positions: [0; READY_SIZE], head: 0, len: 0 };
 
     fn push(&mut self, ready: Ready, at: u64) {
         debug_assert!(usize::from(self.len) < READY_SIZE, "more events for one step than the queue holds");
-        self.items[(usize::from(self.head) + usize::from(self.len)) % READY_SIZE] =
-            (ready, SourcePos::at_offset(0, at).byte);
+        let index = (usize::from(self.head) + usize::from(self.len)) % READY_SIZE;
+        (self.items[index], self.positions[index]) = (ready, SourcePos::at_offset(0, at).byte);
         self.len = (self.len + 1).min(READY_SIZE as u8);
     }
 
@@ -145,10 +146,10 @@ impl Queue {
         if self.len == 0 {
             return None;
         }
-        let item = self.items[usize::from(self.head)];
-        self.head = ((usize::from(self.head) + 1) % READY_SIZE) as u8;
+        let index = usize::from(self.head);
+        self.head = ((index + 1) % READY_SIZE) as u8;
         self.len -= 1;
-        Some(item)
+        Some((self.items[index], self.positions[index]))
     }
 
     fn is_empty(&self) -> bool {
@@ -157,7 +158,7 @@ impl Queue {
 
     fn has_word(&self) -> bool {
         (0..usize::from(self.len))
-            .any(|index| matches!(self.items[(usize::from(self.head) + index) % READY_SIZE].0, Ready::Word(..)))
+            .any(|index| matches!(self.items[(usize::from(self.head) + index) % READY_SIZE], Ready::Word(..)))
     }
 }
 
@@ -172,8 +173,9 @@ struct Open {
 /// the decoded text, or, for the character of a reference, all of it at `at`.
 #[derive(Debug, Clone, Copy)]
 struct TextCursor {
-    start: usize,
-    end: usize,
+    // A text is at most `MAX_EVENT_BYTES` long.
+    start: u32,
+    end: u32,
     at: u64,
     reference: bool,
 }
@@ -210,15 +212,16 @@ pub struct Fb2Source {
     size: u64,
     /// Elements and texts read, for the polls of `should_abort`.
     xml_events: u32,
-    /// The markup being read; while `text` is set, the text being read.
+    /// The markup being read; while `text` is set, the text being read; while a `Marker` event
+    /// waits, its placeholder.
     buffer: Vec<u8>,
     text: Option<TextCursor>,
 
     // Position in the document, as the filler before the events kept it.
-    /// Text of the `<lang>` element while it is being read.
-    language_text: Option<Vec<u8>>,
-    /// The tag of the last `Language` event.
-    language: String,
+    /// The bytes of the `<lang>` element while it is read (`in_language`), then the tag of the
+    /// `Language` event, in UTF-8.
+    language: Vec<u8>,
+    in_language: bool,
     rtl: bool,
     depth: i32,
     skip_until_depth: i32,
@@ -231,15 +234,15 @@ pub struct Fb2Source {
     first_section: bool,
     open: Option<Open>,
 
-    /// The word being read, its position and whether it continues the word before.
+    /// The word being read, its position and whether it continues the word before. Once it is
+    /// complete (`word_lent`), it is lent as the run of the step.
     word: Vec<u8>,
+    word_lent: bool,
     word_start: u64,
     word_glued: bool,
     /// The last word ended at a change of style, and nothing separated it from what follows.
     after_style: bool,
-    /// The word lent as a run, the placeholder lent as a marker, the handle of a picture.
-    run: Vec<u8>,
-    marker: Vec<u8>,
+    /// The handle of the picture of an `Image` event.
     image: ImageHandle,
     ready: Queue,
 
@@ -271,8 +274,8 @@ impl Fb2Source {
             xml_events: 0,
             buffer: Vec::new(),
             text: None,
-            language_text: None,
-            language: String::new(),
+            language: Vec::new(),
+            in_language: false,
             rtl: false,
             depth: 0,
             skip_until_depth: NO_DEPTH,
@@ -285,11 +288,10 @@ impl Fb2Source {
             first_section: true,
             open: None,
             word: Vec::new(),
+            word_lent: false,
             word_start: 0,
             word_glued: false,
             after_style: false,
-            run: Vec::new(),
-            marker: Vec::new(),
             image: ImageHandle(0),
             ready: Queue::EMPTY,
             images: None,
@@ -313,7 +315,13 @@ impl Fb2Source {
 
     /// The hyphenation language of the book's `<lang>`, once its description has been read.
     pub fn language(&self) -> Option<&'static str> {
-        Hyphenator::for_language(&self.language).language()
+        Hyphenator::for_language(self.tag()).language()
+    }
+
+    /// The tag of the book's `<lang>`, once it is read.
+    fn tag(&self) -> &str {
+        // Valid UTF-8 once the element ends; the text of an element still open is no tag.
+        if self.in_language { "" } else { std::str::from_utf8(&self.language).unwrap_or_default() }
     }
 
     fn style(&self) -> InlineStyle {
@@ -352,6 +360,10 @@ impl Fb2Source {
     /// One step of reading: a word of a text, a picture, or an element. Queues the events it
     /// makes. After an error the reader is dropped, so that the next pull opens the book again.
     fn step(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        // The events of the last step are pulled: the next word starts.
+        if std::mem::take(&mut self.word_lent) {
+            self.word.clear();
+        }
         if self.picture.is_some() {
             return self.picture_step(should_abort);
         }
@@ -450,25 +462,28 @@ impl Fb2Source {
         self.ended = true;
         self.update_progress();
         self.reader = None;
-        self.buffer = Vec::new();
     }
 
-    /// Moves the collected word into the open block; without a block the word is dropped.
+    /// A word is being collected (and not lent as the run of this step).
+    fn has_word(&self) -> bool {
+        !self.word_lent && !self.word.is_empty()
+    }
+
+    /// Moves the collected word into the open block: the word is lent as a run from where it was
+    /// collected, and the next step starts the next word. Without a block the word is dropped.
     fn flush_word(&mut self) {
+        if !self.has_word() {
+            return;
+        }
         let Some(open) = self.open.as_mut() else {
             self.word.clear();
             return;
         };
-        if self.word.is_empty() {
-            return;
-        }
         open.words = true;
-        // The word of a run is lent from `run`: one at a time.
         debug_assert!(!self.ready.has_word(), "two words in one step");
-        std::mem::swap(&mut self.word, &mut self.run);
-        self.word.clear();
-        normalize_nfc(&mut self.run);
-        if !self.rtl && is_arabic_word(&self.run) {
+        self.word_lent = true;
+        normalize_nfc(&mut self.word);
+        if !self.rtl && is_arabic_word(&self.word) {
             self.rtl = true;
             self.ready.push(Ready::Rtl, self.word_start);
         }
@@ -478,7 +493,7 @@ impl Fb2Source {
 
     /// Ends the word at a change of style; a word after it, without white space between, is glued.
     fn flush_word_at_style(&mut self) {
-        let had_word = !self.word.is_empty();
+        let had_word = self.has_word();
         self.flush_word();
         if had_word && self.open.is_some() {
             self.after_style = true;
@@ -552,7 +567,8 @@ impl Fb2Source {
         }
         if !self.in_body {
             if name == b"lang" && self.body_count == 0 {
-                self.language_text = Some(Vec::new());
+                self.language.clear();
+                self.in_language = true;
             }
             self.depth += 1;
             return false;
@@ -578,7 +594,7 @@ impl Fb2Source {
                     self.in_title = true;
                     // The first title after a section start names the section; a word that
                     // comes right before the title, without white space, is a word of it.
-                    let word = !self.word.is_empty() && self.open.is_some();
+                    let word = self.has_word() && self.open.is_some();
                     self.ready.push(Ready::TitleStart, if word { self.word_start } else { at });
                 } else {
                     self.in_subtitle = true;
@@ -638,10 +654,8 @@ impl Fb2Source {
             return;
         }
         if !self.in_body {
-            if name == b"lang"
-                && let Some(language) = self.language_text.take()
-            {
-                self.language = String::from_utf8_lossy(&language).trim().to_string();
+            if name == b"lang" && std::mem::take(&mut self.in_language) {
+                self.language = String::from_utf8_lossy(&self.language).trim().as_bytes().to_vec();
                 self.ready.push(Ready::Language, at);
             }
             return;
@@ -677,27 +691,31 @@ impl Fb2Source {
             return;
         }
         if !self.in_body {
-            if let Some(language) = self.language_text.as_mut() {
+            if self.in_language {
                 let text = &self.buffer[start..end];
-                let room = MAX_LANGUAGE_BYTES.saturating_sub(language.len());
-                language.extend_from_slice(&text[..text.len().min(room)]);
+                let room = MAX_LANGUAGE_BYTES.saturating_sub(self.language.len());
+                self.language.extend_from_slice(&text[..text.len().min(room)]);
             }
             return;
         }
-        self.text = Some(TextCursor { start, end, at, reference });
+        self.text = Some(TextCursor { start: start as u32, end: end as u32, at, reference });
     }
 
     /// Reads the bytes of the text until a word is ready or the text ends.
     fn text_step(&mut self) {
         let Some(mut text) = self.text else { return };
         while text.start < text.end && self.ready.is_empty() {
-            let index = text.start;
+            let index = text.start as usize;
             let byte = self.buffer[index];
-            text.start += 1;
             let is_space = matches!(byte, b' ' | b'\r' | b'\n' | b'\t');
-            if (is_space && !self.word.is_empty()) || self.word.len() >= MAX_WORD_BYTES {
+            if self.has_word() && (is_space || self.word.len() >= MAX_WORD_BYTES) {
                 self.flush_word();
+                if !self.ready.is_empty() {
+                    // The word is lent; this byte waits for the next step.
+                    break;
+                }
             }
+            text.start += 1;
             if is_space {
                 self.after_style = false;
             } else {
@@ -794,13 +812,14 @@ impl Fb2Source {
                 self.ready.push(Ready::Image(width, height), at);
             }
             None => {
-                self.marker.clear();
-                self.marker.extend_from_slice(b"[Image");
+                // The markup of the picture is read: the buffer lends its placeholder.
+                self.buffer.clear();
+                self.buffer.extend_from_slice(b"[Image");
                 if !picture.alt.is_empty() {
-                    self.marker.extend_from_slice(b": ");
-                    self.marker.extend_from_slice(&picture.alt);
+                    self.buffer.extend_from_slice(b": ");
+                    self.buffer.extend_from_slice(&picture.alt);
                 }
-                self.marker.push(b']');
+                self.buffer.push(b']');
                 self.ready.push(Ready::BlockStart(Block { role: Role::Paragraph, align: Align::Center }), at);
                 self.ready.push(Ready::Marker, at);
                 self.ready.push(Ready::BlockEnd, at);
@@ -814,12 +833,12 @@ impl Fb2Source {
 
     fn lend(&self, ready: Ready, at: u32) -> Located<'_> {
         let event = match ready {
-            Ready::Language => Event::Language(&self.language),
+            Ready::Language => Event::Language(self.tag()),
             Ready::Rtl => Event::Direction(Direction::Rtl),
             Ready::BlockStart(block) => Event::BlockStart(block),
             Ready::BlockEnd => Event::BlockEnd,
-            Ready::Word(style, glue) => Event::Run { text: &self.run, style, glue },
-            Ready::Marker => Event::Marker { text: &self.marker, style: InlineStyle::ITALIC },
+            Ready::Word(style, glue) => Event::Run { text: &self.word, style, glue },
+            Ready::Marker => Event::Marker { text: &self.buffer, style: InlineStyle::ITALIC },
             Ready::Image(width, height) => Event::Image(Image { handle: self.image, width, height }),
             Ready::EmptyLine => Event::EmptyLine,
             Ready::ChapterStart => Event::ChapterStart,
@@ -894,21 +913,24 @@ impl EventSource for Fb2Source {
         match self.text {
             // The rest of a text a batch stopped in waits, as small as it is.
             Some(text) if !text.reference && text.start > 0 => {
-                self.buffer.drain(..text.start);
+                self.buffer.drain(..text.start as usize);
                 self.buffer.shrink_to_fit();
-                self.text =
-                    Some(TextCursor { start: 0, end: text.end - text.start, at: text.at + text.start as u64, ..text });
+                self.text = Some(TextCursor {
+                    start: 0,
+                    end: text.end - text.start,
+                    at: text.at + u64::from(text.start),
+                    ..text
+                });
             }
-            Some(_) => self.buffer.shrink_to_fit(),
-            None => self.buffer = Vec::new(),
+            // A placeholder waiting in the queue is lent from the buffer.
+            None if self.ready.is_empty() => self.buffer = Vec::new(),
+            Some(_) | None => self.buffer.shrink_to_fit(),
         }
-        if self.word.is_empty() {
+        // A word waiting in the queue is lent from where it was collected.
+        if self.word_lent && self.ready.is_empty() {
+            (self.word, self.word_lent) = (Vec::new(), false);
+        } else if self.word.is_empty() {
             self.word = Vec::new();
-        }
-        // A word or a placeholder waiting in the queue is lent from its buffer.
-        if self.ready.is_empty() {
-            self.run = Vec::new();
-            self.marker = Vec::new();
         }
     }
 
