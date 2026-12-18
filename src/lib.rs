@@ -25,9 +25,6 @@ use paperust_layout::{ContentParser, LongBlocks, Paginated, RenderConfig};
 pub use encoding::{Encoding, detect_encoding};
 pub use fb2::Fb2Parser;
 pub use markdown::MarkdownSource;
-/// The Markdown page filler that `MarkdownSource` and the paginator replace, kept for the
-/// differential test of `tests/markdown_differential.rs` until it is deleted.
-pub use markdown::legacy::MarkdownParser;
 pub use source::Utf8Source;
 pub use text::TextSource;
 pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};

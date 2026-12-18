@@ -33,8 +33,6 @@
 
 mod tokenizer;
 
-pub(crate) mod legacy;
-
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
