@@ -20,11 +20,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use paperust_hyphen::Hyphenator;
-use paperust_layout::{ContentParser, Paginated, RenderConfig};
+use paperust_layout::{ContentParser, LongBlocks, Paginated, RenderConfig};
 
 pub use encoding::{Encoding, detect_encoding};
 pub use fb2::Fb2Parser;
-pub use markdown::MarkdownParser;
+pub use markdown::MarkdownSource;
+/// The Markdown page filler that `MarkdownSource` and the paginator replace, kept for the
+/// differential test of `tests/markdown_differential.rs` until it is deleted.
+pub use markdown::legacy::MarkdownParser;
 pub use source::Utf8Source;
 pub use text::TextSource;
 pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};
@@ -157,6 +160,11 @@ fn html_book(source: &BookSource, config: RenderConfig) -> html::HtmlChapterPars
     html::HtmlChapterParser::new(&source.path, source.entry.clone(), config, Hyphenator::new()).with_header_sections()
 }
 
+/// A Markdown file as a book: long paragraphs are laid out by complete lines as they grow.
+fn markdown_book(path: PathBuf, config: RenderConfig) -> Paginated<MarkdownSource> {
+    Paginated::new(MarkdownSource::new(path), config).with_long_blocks(LongBlocks::KeepLastLine)
+}
+
 fn fb2_book(source: &BookSource, config: RenderConfig, work_dir: &Path) -> Fb2Parser {
     let show_images = config.show_images;
     let parser = match &source.entry {
@@ -184,7 +192,7 @@ pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::R
     let Some(entry) = &source.entry else {
         return Ok(match format {
             Format::Text => Box::new(Paginated::new(TextSource::new(&source.path), config)),
-            Format::Markdown => Box::new(MarkdownParser::new(&source.path, config)),
+            Format::Markdown => Box::new(markdown_book(source.path.clone(), config)),
             Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
             Format::Html => Box::new(html_book(source, config)),
             Format::Epub => Box::new(epub_book(source.path.clone(), config, work_dir)),
@@ -207,7 +215,7 @@ pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::R
         Format::Markdown => {
             let unpacked = work_dir.join("content.md");
             extract(source, entry, &unpacked)?;
-            Box::new(MarkdownParser::new(unpacked, config))
+            Box::new(markdown_book(unpacked, config))
         }
     })
 }

@@ -6,8 +6,8 @@ The book parsers of [Paperust](https://github.com/paperust/paperust), an indepen
 [Xteink](https://www.xteink.com) e-paper readers. Each format is a streaming parser that
 implements the `ContentParser` trait of
 [paperust-layout](https://github.com/paperust/paperust-layout) and turns a book into pages in
-batches, in bounded memory. Plain text is the first format that only emits the document events of
-[paperust-doc](https://github.com/paperust/paperust-doc) and leaves the pages to the `Paginator`
+batches, in bounded memory. Plain text and Markdown only emit the document events of
+[paperust-doc](https://github.com/paperust/paperust-doc) and leave the pages to the `Paginator`
 of paperust-layout; the others follow (`docs/DOC_IR.md` of the paperust repository). Pictures are converted for the panel with
 [paperust-image](https://github.com/paperust/paperust-image). The crate also reads zip archives,
 finds covers and makes home-screen thumbnails. [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app)
@@ -41,8 +41,18 @@ uses `FileKind` to tell which uploaded files are books.
   `lookup_entity` holds the named entities, a table generated once from PapyriX and kept as code.
 - CSS (`html::css`): `tag`, `.class` and `tag.class` selectors and the `style` attribute;
   `text-align`, `font-style`, `font-weight`, `direction`, `margin*`, `padding*` and `display`.
-- Markdown (`MarkdownParser`): headers, bold, italic, lists, block quotes and inline code; code
-  fences and images become markers, link targets are dropped.
+- Markdown (`MarkdownSource`): emits the document events, and `open` pairs it with the
+  `Paginator` (`LongBlocks::KeepLastLine`: a paragraph of more than 512 words is laid out by its
+  complete lines at the end of each line of the file). Headers (centred, bold, and chapters with
+  their words as titles), bold, italic, lists, block quotes and inline code (italic); code
+  fences and images become markers, link targets are dropped. As in the C++ firmware, every line
+  is tokenized on its own, so styles end with the line, and the lines right after a header, a
+  quote line, a code fence or a rule are dropped until a blank line. The encoding comes from the
+  first 512 bytes and the language from the first 4 KiB, the first Arabic word turns the rest
+  right-to-left, a word is cut after `MAX_WORD_BYTES` (200) bytes, and a line of more than
+  `MAX_LINE_BYTES` (64 KiB) at its last white space. Each event carries its offset in the
+  decoded text (UTF-8, without the byte order mark and carriage returns); between batches the
+  source closes the file and frees its line, and reads the line again if it stopped inside it.
 - Plain text (`TextSource`): the first parser that only emits the document events of
   [paperust-doc](https://github.com/paperust/paperust-doc); `open` pairs it with the `Paginator`
   of paperust-layout (`Paginated`). A blank line ends a paragraph, a line break inside one is a
