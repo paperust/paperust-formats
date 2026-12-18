@@ -13,8 +13,9 @@ rust-version.workspace = true
 include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-*", "/NOTICE"]
 
 # The libraries of the other Paperust repositories. A tag or rev is pinned when they are
-# published; until then `[patch]` in the shared `../.cargo/config.toml` builds the sibling
-# checkouts (paperust/tools/siblings/config.toml, see README.md).
+# published; until then a build of this repository alone (CI) fetches their main branches, and
+# `[patch]` in the shared `../.cargo/config.toml` builds the sibling checkouts
+# (paperust/tools/siblings/config.toml, see README.md).
 [dependencies]
 miniz_oxide = "0.9"
 paperust-doc = { git = "https://github.com/paperust/paperust-doc" }

@@ -186,9 +186,12 @@ nix develop -c just books      # regenerate testdata/books
 nix develop -c just fuzz 60    # fuzz every target for 60 s
 ```
 
-The other Paperust libraries are git dependencies on `github.com/paperust/*`. To build this
-crate, check out every library repository next to this one (Cargo loads every patch, so all of
-them must be present) and run `nix develop -c just siblings` once in the
+The crate depends on two other Paperust libraries, paperust-doc and paperust-text, as git
+dependencies on `github.com/paperust/*`. On its own, Cargo fetches them from their main branches
+(the repositories are private: git needs access to them, as over SSH with
+`url."git@github.com:".insteadOf`, and `CARGO_NET_GIT_FETCH_WITH_CLI=true` lets Cargo use it).
+To work on them together, check out every library repository next to this one (Cargo loads every
+patch, so all of them must be present) and run `nix develop -c just siblings` once in the
 [paperust](https://github.com/paperust/paperust) checkout. It installs the shared Cargo
 configuration as `.cargo/config.toml` in the parent directory, which patches the git
 dependencies to the sibling checkouts and sets the test-data directories that tests read from
@@ -197,11 +200,10 @@ and [Library repositories](https://paperust-site.paperust.workers.dev/developers
 
 The tests of this crate read only its own `testdata`; they read no `PAPERUST_*_DIR` variable and
 need no fonts. paperust-app reads the books of this repository through `PAPERUST_FORMATS_DIR`,
-and includes `tests/corpus/mod.rs` in its page tests.
+and includes `tests/corpus/mod.rs` in its page and cover tests.
 
-CI (`.github/workflows/check.yaml`) checks out every library repository and the `tools/siblings`
-folder of the firmware repository next to this one, with `SIBLINGS_TOKEN`, installs the shared
-configuration and runs `nix develop -c just check`.
+CI (`.github/workflows/check.yaml`) checks out this repository alone, gives git `SIBLINGS_TOKEN`
+for the fetch of paperust-doc and paperust-text, and runs `nix develop -c just check`.
 
 ## Test data
 
