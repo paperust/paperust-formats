@@ -19,8 +19,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
 use paperust_doc::{Block, Direction, Event, EventSource, InlineStyle, Located, MAX_RUN_BYTES, Progress, SourcePos};
-use paperust_hyphen::Hyphenator;
-use paperust_layout::RenderConfig;
 use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, detect_language, normalize_nfc};
 
 use crate::encoding::{Encoding, detect_encoding};
@@ -57,16 +55,6 @@ pub(crate) fn sample_language(encoding: Encoding, sample: &[u8]) -> Option<&'sta
         }
     }
     detect_language(&utf8)
-}
-
-/// The hyphenator for a file without markup: the patterns of the language guessed from
-/// `sample` (see [`sample_language`]) when `hyphenation` is on in the config, else only
-/// explicit hyphens.
-pub(crate) fn text_hyphenator(config: &RenderConfig, encoding: Encoding, sample: &[u8]) -> Hyphenator {
-    if !config.hyphenation {
-        return Hyphenator::new();
-    }
-    sample_language(encoding, sample).map_or_else(Hyphenator::new, Hyphenator::for_language)
 }
 
 /// An event waiting to be pulled; a run's text is the word of `TextSource`.
@@ -363,44 +351,18 @@ impl EventSource for TextSource {
 
 #[cfg(test)]
 mod tests {
-    use paperust_layout::BlockStyle;
-
     use super::*;
-
-    fn config(hyphenation: bool) -> RenderConfig {
-        RenderConfig {
-            font_id: 0,
-            line_compression: 1.0,
-            indent_level: 0,
-            spacing_level: 1,
-            paragraph_alignment: BlockStyle::Justified,
-            hyphenation,
-            show_images: false,
-            viewport_width: 464,
-            viewport_height: 765,
-        }
-    }
 
     #[test]
     fn the_language_comes_from_the_decoded_sample() {
-        let on = config(true);
-        assert_eq!(
-            text_hyphenator(&on, Encoding::Utf8, "Лорем-ипсум долор сит амет".as_bytes()).language(),
-            Some("ru")
-        );
-        assert_eq!(text_hyphenator(&on, Encoding::Utf8, b"Lorem ipsum dolor").language(), Some("en"));
+        assert_eq!(sample_language(Encoding::Utf8, "Лорем-ипсум долор сит амет".as_bytes()), Some("ru"));
+        assert_eq!(sample_language(Encoding::Utf8, b"Lorem ipsum dolor"), Some("en"));
         // "Лорем-ипсум" in Windows-1251 and KOI8-R: not UTF-8, so only decoding reveals the letters.
         let cp1251 = [0xCB, 0xEE, 0xF0, 0xE5, 0xEC, b'-', 0xE8, 0xEF, 0xF1, 0xF3, 0xEC];
-        assert_eq!(text_hyphenator(&on, Encoding::Windows1251, &cp1251).language(), Some("ru"));
+        assert_eq!(sample_language(Encoding::Windows1251, &cp1251), Some("ru"));
         let koi8 = [0xEC, 0xCF, 0xD2, 0xC5, 0xCD, b'-', 0xC9, 0xD0, 0xD3, 0xD5, 0xCD];
-        assert_eq!(text_hyphenator(&on, Encoding::Koi8R, &koi8).language(), Some("ru"));
-        assert_eq!(text_hyphenator(&on, Encoding::Utf8, "1234".as_bytes()).language(), None);
-    }
-
-    #[test]
-    fn the_hyphenation_setting_turns_patterns_off() {
-        let text = "Лорем-ипсум долор сит амет".as_bytes();
-        assert_eq!(text_hyphenator(&config(false), Encoding::Utf8, text).language(), None);
+        assert_eq!(sample_language(Encoding::Koi8R, &koi8), Some("ru"));
+        assert_eq!(sample_language(Encoding::Utf8, "1234".as_bytes()), None);
     }
 
     /// The events of a file as text: one item per event, with its position.

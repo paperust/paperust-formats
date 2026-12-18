@@ -211,11 +211,20 @@ configuration and runs `nix develop -c just check`.
   progress) per file with the digests that `PlainTextParser`, the plain text parser of
   paperust-layout before the paginator, gave. The two were compared batch by batch when plain
   text moved onto the document events; a change of these pages fails here on purpose.
+- `tests/markdown.rs` does the same for every Markdown file of the test books (also inside
+  archives, the 4 MB hostile one too) and 64 generated texts (headings, lists, quotes, code,
+  rules, pictures, emphasis glued to words, paragraphs around the 512-word window, long words and
+  lines, broken UTF-8, CRLF, random mixtures); its digests also cover the chapters. They are those
+  of `MarkdownSource` and the paginator when they replaced `MarkdownParser`, the old Markdown
+  filler, after a differential test of 1400 runs: without a page limit the two agreed byte for
+  byte on every batch. With one they agreed too, except where the old pages depended on the
+  batch size (a batch that ended at a header, a quote line, a code fence or a rule kept the
+  words of the next lines, which are dropped otherwise), which the paginator does not copy.
 
 There are no snapshots of the zipped books; the tests compare them with the plain ones. The
 snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that
 alters the pages rewrites them on purpose with `just bless` (`PAPERUST_BLESS=1 cargo test`);
-review the diff before committing it. The plain text digests are not blessed: a change that
+review the diff before committing it. The plain text and Markdown digests are not blessed: a change that
 alters them updates them by hand, with the reason.
 
 ## Fuzzing
