@@ -37,7 +37,10 @@ zip archives, finds the cover of a book and reads its title and author, and
   position of an event is its document's index in the spine and its offset in it. The source emits
   an `Anchor` for each id the table of contents points at, so that an entry with a fragment can
   start on the page the paginator binds it to. The book language selects the hyphenation patterns.
-  The manifest's style sheets apply to every document; a book with a style sheet that is missing or
+  Each document starts afresh (in a block of its own, left to right), so the source starts at any
+  document of the spine (`EventSource::seek_part`, before the first pull): the book's language,
+  then the events of the whole book from that document on, as a page cache that has the documents
+  before it laid out needs them. The manifest's style sheets apply to every document; a book with a style sheet that is missing or
   larger than 64 KiB is read without any. The pictures go to the image sink of `open`, which reads
   the zip entry in 4 KiB pieces, polling `should_abort`; the archive stays open for the pictures of
   a document until the batch or the document ends. A picture that could not be converted for a

@@ -502,6 +502,8 @@ pub struct HtmlSource {
     phase: Phase,
     /// Index in the spine of the document being read, or of the next one between documents.
     spine: u16,
+    /// The document the book starts at ([`EventSource::seek_part`]).
+    first_spine: u16,
     /// Headings are chapters.
     header_sections: bool,
     /// The size of 1em and the width of the page, in pixels, for CSS lengths.
@@ -585,6 +587,7 @@ impl HtmlSource {
             broken: false,
             phase: if is_epub { Phase::Package } else { Phase::Next },
             spine: 0,
+            first_spine: 0,
             header_sections: false,
             em: 0.0,
             page_width: 0.0,
@@ -1338,6 +1341,9 @@ impl HtmlSource {
             Phase::Package => {
                 match EpubBook::open(&self.path) {
                     Ok(book) => {
+                        // The documents before the first one read count as read.
+                        self.spine = self.first_spine;
+                        self.consumed_before = (0..self.first_spine).map(|spine| book.size(spine)).sum();
                         self.epub = Some(Box::new(book));
                         self.phase = Phase::Next;
                         self.ready.push(Ready::Language, 0);
@@ -1677,6 +1683,20 @@ impl EventSource for HtmlSource {
     fn progress(&self) -> Progress {
         let total = self.epub.as_deref().map_or(self.size, EpubBook::total_size);
         Progress { done: self.consumed_before + self.consumed, total }
+    }
+
+    /// An EPUB book starts at any document: each starts afresh, in a block of its own, with the
+    /// direction left to right, and the book's language comes first as always. An HTML file is
+    /// one document. Only before the first pull.
+    fn seek_part(&mut self, spine: u16) -> io::Result<()> {
+        if spine == 0 {
+            return Ok(());
+        }
+        if !self.is_epub || self.phase != Phase::Package || !self.ready.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        self.first_spine = spine;
+        Ok(())
     }
 }
 
@@ -2052,6 +2072,57 @@ mod tests {
         let entries: Vec<(&str, &[u8], bool)> =
             entries.iter().map(|(name, data)| (name.as_str(), data.as_slice(), true)).collect();
         write(dir, "book.epub", &crate::zip::tests::build_zip(&entries))
+    }
+
+    #[test]
+    fn a_book_starts_at_any_of_its_documents() {
+        let dir = scratch("seek");
+        let rtl = "<p dir=\"rtl\">مرحبا بالعالم</p>";
+        let path = epub(
+            &dir,
+            &[
+                ("a", "<p>one <b>two</b></p><ul><li>three</li>"),
+                ("b", rtl),
+                ("gone", ""),
+                ("c", "<h1 id=\"y\">four</h1><pre>five  six</pre>"),
+                ("d", rtl),
+            ],
+            &["a.xhtml", "c.xhtml#y"],
+        );
+        let mut source = HtmlSource::epub(&path);
+        let whole = drain(&mut source, 1000);
+        let total = source.progress();
+        for spine in 0..7u16 {
+            let mut source = HtmlSource::epub(&path);
+            source.seek_part(spine).unwrap();
+            let events = drain(&mut source, 3);
+            // The language, then the events of the whole book from the first document on, but
+            // for the direction a right-to-left document left.
+            let first = |shown: &String| {
+                let spine_of = shown.split_once('.').filter(|(head, _)| !head.contains(':')).map(|(head, _)| head);
+                spine_of.and_then(|head| head.parse::<u16>().ok()).unwrap_or(0) >= spine && !shown.ends_with("lang de")
+            };
+            let mut expected = vec!["0:lang de".to_string()];
+            let from = whole.iter().position(first).unwrap_or(whole.len());
+            expected.extend(whole[from..].iter().cloned());
+            // A document starts with its block and the direction back to left to right.
+            if let Some(ltr) = expected.iter().take(4).position(|shown| shown.ends_with(":Ltr")) {
+                expected.remove(ltr);
+            }
+            if spine == 0 {
+                assert_eq!(events, whole);
+            } else {
+                assert_eq!(events, expected, "from document {spine}");
+            }
+            assert_eq!(source.progress(), total, "every document counts as read");
+        }
+        let mut source = HtmlSource::epub(&path);
+        assert!(source.next_event().unwrap().is_some());
+        assert_eq!(source.seek_part(1).unwrap_err().kind(), io::ErrorKind::Unsupported, "only before a pull");
+        let mut html = html_source(&write(&dir, "doc.html", b"<p>one</p>"));
+        assert!(html.seek_part(0).is_ok());
+        assert_eq!(html.seek_part(1).unwrap_err().kind(), io::ErrorKind::Unsupported, "an HTML file is one");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
