@@ -1,6 +1,7 @@
 //! Covers and thumbnails of books: where they are found and what is made of them.
 
-mod common;
+#[allow(dead_code)]
+mod corpus;
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ fn epub(dir: &Path, name: &str, opf_extra: &str, files: &[(&str, &[u8])]) -> Pat
     ];
     entries.extend_from_slice(files);
     let path = dir.join("card").join(name);
-    std::fs::write(&path, common::zip_stored(&entries)).unwrap();
+    std::fs::write(&path, corpus::zip_stored(&entries)).unwrap();
     path
 }
 
@@ -196,7 +197,7 @@ fn fb2_cover_is_decoded_from_its_binary() {
 
     // In a zip archive, and named after its title next to it.
     let zipped = dir.join("card/book.fb2.zip");
-    std::fs::write(&zipped, common::zip_stored(&[("book.fb2", &fb2(&png, "windows-1251"))])).unwrap();
+    std::fs::write(&zipped, corpus::zip_stored(&[("book.fb2", &fb2(&png, "windows-1251"))])).unwrap();
     assert_eq!(cover_of(&BookSource::zip_entry(&zipped, "book.fb2"), &dir.join("work-zip")), converted(&png));
     let jpeg = image("jpeg444.jpg");
     std::fs::write(dir.join("card/Ti&tle.jpg"), &jpeg).unwrap();

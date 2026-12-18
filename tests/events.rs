@@ -21,7 +21,7 @@ use paperust_doc::{
     Event, EventSource, Image, ImageHandle, ImageSink, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
 };
 use paperust_formats::html::HtmlSource;
-use paperust_formats::{Fb2Source, MarkdownSource, TextSource};
+use paperust_formats::{BookSource, Chapters, Fb2Source, LongBlocks, MarkdownSource, TextSource};
 
 fn testdata() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata"))
@@ -206,6 +206,58 @@ fn html_and_epub_events_keep_their_digests() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
     assert_digests(&digests, HTML);
+}
+
+/// `open` picks the source by the name and gives the rules of its format.
+#[test]
+fn open_gives_the_rules_of_each_format() {
+    let books = testdata().join("books");
+    let work = scratch("open");
+    let rules = |name: &str| {
+        let source = match name.split_once(':') {
+            Some((archive, entry)) => BookSource::zip_entry(books.join(archive), entry),
+            None => BookSource::file(books.join(name)),
+        };
+        let rules = paperust_formats::open(&source, &work, None).unwrap().rules;
+        (rules.long_blocks, rules.html_blocks)
+    };
+    assert_eq!(rules("reference.txt"), (LongBlocks::Cut, false));
+    assert_eq!(rules("reference.txt.zip:reference.txt"), (LongBlocks::Cut, false));
+    assert_eq!(rules("reference.md"), (LongBlocks::KeepLastLine, false));
+    assert_eq!(rules("reference.fb2"), (LongBlocks::MovingMark, false));
+    assert_eq!(rules("reference.fb2.zip:reference.fb2"), (LongBlocks::MovingMark, false));
+    assert_eq!(rules("reference.html"), (LongBlocks::MarkAtSoftBreak, true));
+    assert_eq!(rules("reference.epub"), (LongBlocks::MarkAtSoftBreak, true));
+    assert!(paperust_formats::open(&BookSource::file(books.join("cover.jpg")), &work, None).is_err());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+/// The package of an EPUB book is read with its first event, and so is the language of an FB2
+/// book with its description.
+#[test]
+fn the_package_and_the_language_are_read_as_the_events_come() {
+    let books = testdata().join("books");
+    let mut epub = paperust_formats::open(&BookSource::file(books.join("reference.epub")), &std::env::temp_dir(), None)
+        .unwrap()
+        .events;
+    assert!(matches!(epub.chapters(), Chapters::Toc(None)));
+    epub.next_event().unwrap();
+    let Chapters::Toc(Some(book)) = epub.chapters() else { panic!("no package after the first event") };
+    let package = book.package();
+    assert_eq!((package.title.as_str(), package.author.as_str()), ("Lorem Reference Book", "Lorem Ipsum"));
+    assert_eq!(book.spine().len(), 3);
+    assert_eq!(book.toc().len(), 3);
+    assert!((0..3).all(|spine| book.has_document(spine)));
+    assert!(!epub.is_broken());
+
+    let mut fb2 = Fb2Source::new(books.join("reference.fb2"));
+    assert_eq!(fb2.language(), None);
+    while let Ok(Some(located)) = fb2.next_event() {
+        if matches!(located.event, Event::Language(_)) {
+            break;
+        }
+    }
+    assert_eq!(fb2.language(), Some("en"));
 }
 
 const TEXT: &[(&str, u64)] = &[

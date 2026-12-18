@@ -12,8 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 paperust-formats = { path = ".." }
 # A tag or rev is pinned when the repositories are published (see ../Cargo.toml).
-paperust-fonts = { git = "https://github.com/paperust/paperust-fonts" }
-paperust-layout = { git = "https://github.com/paperust/paperust-layout" }
+paperust-doc = { git = "https://github.com/paperust/paperust-doc" }
 
 # Its own workspace: the fuzz build needs instrumentation flags the crates must not get.
 [workspace]

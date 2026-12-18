@@ -12,7 +12,7 @@
 //! cut after [`MAX_WORD_BYTES`] bytes, inside a character if one is there, as the filler before the
 //! events cut it (the layout decodes leniently); the first Arabic word turns the rest of the book
 //! right-to-left. The paginator lays the events out with
-//! [`LongBlocks::MovingMark`](paperust_layout::LongBlocks) for long paragraphs.
+//! [`LongBlocks::MovingMark`](crate::LongBlocks) for long paragraphs.
 //!
 //! Pictures (`<image l:href="#id">`) are skipped unless [`Fb2Source::with_images`] gives an
 //! [`ImageSink`]: then their `<binary>` is decoded ([`crate::fb2_binary`]) when the sink needs

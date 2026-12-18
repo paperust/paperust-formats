@@ -2,9 +2,9 @@
 //!
 //! The documents of the spine are read one after the other ([`crate::html::HtmlSource::epub`]),
 //! each from a new page, as the C++ firmware does; pages are numbered through the book. The table
-//! of contents gives the chapters ([`crate::html::HtmlBook`]): an entry that points at a document
-//! starts on that document's first page, an entry with a fragment on the page of the element with
-//! that id. The language of the book selects the hyphenation patterns. The style sheets of the
+//! of contents gives the chapters ([`EpubBook::toc`], [`crate::Chapters::Toc`]): an entry points
+//! at a document of the spine, and an entry with a fragment at the element with that id, for
+//! which the source emits an `Anchor`. The language of the book selects the hyphenation patterns. The style sheets of the
 //! manifest style every document; as in the C++ firmware, a book with a style sheet that is
 //! missing or larger than 64 KiB is read without any. With an image sink pictures are shown on
 //! the pages.
@@ -35,19 +35,40 @@ fn load_style_sheets(archive: &ZipArchive, package: &EpubPackage) -> Option<Arc<
 }
 
 /// What a book is made of once its package is read.
-pub(crate) struct EpubBook {
-    pub package: EpubPackage,
-    pub toc: Vec<TocEntry>,
+pub struct EpubBook {
+    pub(crate) package: EpubPackage,
+    pub(crate) toc: Vec<TocEntry>,
     /// Name in the archive of each document of the spine, if it is there.
-    pub entries: Vec<Option<String>>,
+    pub(crate) entries: Vec<Option<String>>,
     /// Uncompressed size of each document of the spine.
     sizes: Vec<u64>,
-    pub style_sheet: Option<Arc<StyleSheet>>,
+    pub(crate) style_sheet: Option<Arc<StyleSheet>>,
 }
 
 impl EpubBook {
+    /// The package of the book.
+    pub fn package(&self) -> &EpubPackage {
+        &self.package
+    }
+
+    /// The table of contents, in its order.
+    pub fn toc(&self) -> &[TocEntry] {
+        &self.toc
+    }
+
+    /// The paths of the documents of the spine in the archive, in their order.
+    pub fn spine(&self) -> &[String] {
+        &self.package.spine
+    }
+
+    /// True if the document `spine` is in the archive. One that is not has no events: it starts
+    /// where the next one does.
+    pub fn has_document(&self, spine: u16) -> bool {
+        self.entries.get(usize::from(spine)).is_some_and(Option::is_some)
+    }
+
     /// Reads the package, the table of contents and the style sheets of the book at `path`.
-    pub fn open(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         let archive = ZipArchive::open(path)?;
         let package = read_package(&archive)?;
         let toc = read_toc(&archive, &package);
@@ -60,17 +81,17 @@ impl EpubBook {
     }
 
     /// The uncompressed size of the document `spine`.
-    pub fn size(&self, spine: u16) -> u64 {
+    pub(crate) fn size(&self, spine: u16) -> u64 {
         self.sizes.get(usize::from(spine)).copied().unwrap_or(0)
     }
 
     /// The uncompressed size of all documents.
-    pub fn total_size(&self) -> u64 {
+    pub(crate) fn total_size(&self) -> u64 {
         self.sizes.iter().sum()
     }
 
     /// The ids of the document `spine` that the table of contents points at, in its order.
-    pub fn anchor_ids(&self, spine: u16) -> Vec<String> {
+    pub(crate) fn anchor_ids(&self, spine: u16) -> Vec<String> {
         let Some(path) = self.package.spine.get(usize::from(spine)) else { return Vec::new() };
         self.toc.iter().filter(|entry| entry.href == *path).filter_map(|entry| entry.fragment.clone()).collect()
     }

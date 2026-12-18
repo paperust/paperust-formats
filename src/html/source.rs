@@ -54,8 +54,8 @@
 //! before, during and after a picture is converted; a stop there is an error of kind
 //! `Interrupted`, after which the next pull goes on.
 //!
-//! [`Paginator::with_html_blocks`]: paperust_layout::Paginator::with_html_blocks
-//! [`LongBlocks::MarkAtSoftBreak`]: paperust_layout::LongBlocks::MarkAtSoftBreak
+//! [`Paginator::with_html_blocks`]: crate::Rules::html_blocks
+//! [`LongBlocks::MarkAtSoftBreak`]: crate::LongBlocks::MarkAtSoftBreak
 
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -666,12 +666,12 @@ impl HtmlSource {
     }
 
     /// The EPUB book, once its package is read.
-    pub(crate) fn book(&self) -> Option<&EpubBook> {
+    pub fn book(&self) -> Option<&EpubBook> {
         self.epub.as_deref()
     }
 
     /// The EPUB package cannot be read: the book has no events, and every pull fails.
-    pub(crate) fn is_broken(&self) -> bool {
+    pub fn is_broken(&self) -> bool {
         self.broken
     }
 
@@ -1610,6 +1610,20 @@ impl PictureBytes for EntryBytes<'_> {
             }
             out(&buffer[..count])?;
         }
+    }
+}
+
+impl crate::BookEvents for HtmlSource {
+    fn set_em(&mut self, em: u16, page_width: u16) {
+        HtmlSource::set_em(self, em, page_width);
+    }
+
+    fn chapters(&self) -> crate::Chapters<'_> {
+        if self.is_epub { crate::Chapters::Toc(self.book()) } else { crate::Chapters::Events }
+    }
+
+    fn is_broken(&self) -> bool {
+        self.broken
     }
 }
 
