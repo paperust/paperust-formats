@@ -576,9 +576,9 @@ impl Fb2Source {
     /// The paragraph style of a `<p>`: centred in a title or subtitle.
     fn paragraph_block(&self) -> Block {
         if self.in_title {
-            Block { role: Role::Heading(1), align: Align::Center }
+            Block::new(Role::Heading(1), Align::Center)
         } else if self.in_subtitle {
-            Block { role: Role::Heading(2), align: Align::Center }
+            Block::new(Role::Heading(2), Align::Center)
         } else {
             Block::PARAGRAPH
         }
@@ -642,7 +642,7 @@ impl Fb2Source {
                 self.bold_until_depth = self.bold_until_depth.min(self.depth);
                 self.finish_block(at);
                 let role = Role::Heading(if name == b"title" { 1 } else { 2 });
-                self.start_text_block(Block { role, align: Align::Center }, at);
+                self.start_text_block(Block::new(role, Align::Center), at);
             }
             b"p" => {
                 if self.open.is_none() {
@@ -664,7 +664,7 @@ impl Fb2Source {
             }
             _ if PARAGRAPH_TAGS.contains(&name) => {
                 if self.open.is_none() {
-                    self.start_text_block(Block { role: Role::Paragraph, align: Align::Left }, at);
+                    self.start_text_block(Block::new(Role::Paragraph, Align::Left), at);
                 }
             }
             _ if BLOCK_TAGS.contains(&name) => {
@@ -866,7 +866,7 @@ impl Fb2Source {
                     self.buffer.extend_from_slice(&picture.alt);
                 }
                 self.buffer.push(b']');
-                self.push(Ready::BlockStart(Block { role: Role::Paragraph, align: Align::Center }), at);
+                self.push(Ready::BlockStart(Block::new(Role::Paragraph, Align::Center)), at);
                 self.push(Ready::Marker, at);
                 self.push(Ready::BlockEnd, at);
             }

@@ -19,7 +19,6 @@ mod zip;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use paperust_hyphen::Hyphenator;
 use paperust_layout::{ContentParser, LongBlocks, Paginated, RenderConfig};
 
 pub use encoding::{Encoding, detect_encoding};
@@ -151,12 +150,6 @@ fn extract(source: &BookSource, entry_name: &str, target: &Path) -> io::Result<(
     }
 }
 
-/// An HTML file as a book: its headings are its chapters. Like the C++ firmware, it has no
-/// hyphenation language and no style sheet.
-fn html_book(source: &BookSource, config: RenderConfig) -> html::HtmlChapterParser {
-    html::HtmlChapterParser::new(&source.path, source.entry.clone(), config, Hyphenator::new()).with_header_sections()
-}
-
 /// A Markdown file as a book: long paragraphs are laid out by complete lines as they grow.
 fn markdown_book(path: PathBuf, config: RenderConfig) -> Paginated<MarkdownSource> {
     Paginated::new(MarkdownSource::new(path), config).with_long_blocks(LongBlocks::KeepLastLine)
@@ -180,10 +173,9 @@ fn fb2_book(source: &BookSource, config: RenderConfig, work_dir: &Path) -> Pagin
     book.with_long_blocks(LongBlocks::MovingMark)
 }
 
-fn epub_book(path: PathBuf, config: RenderConfig, work_dir: &Path) -> epub::EpubParser {
-    let show_images = config.show_images;
-    let parser = epub::EpubParser::new(path, config);
-    if show_images { parser.with_images(work_dir.join("images")) } else { parser }
+fn epub_book(path: PathBuf, config: RenderConfig, work_dir: &Path) -> html::HtmlBook {
+    let images = config.show_images.then(|| work_dir.join("images"));
+    html::HtmlBook::epub(path, config, images.as_deref())
 }
 
 /// Creates the parser for a book.
@@ -200,13 +192,13 @@ pub fn open(source: &BookSource, config: RenderConfig, work_dir: &Path) -> io::R
             Format::Text => Box::new(Paginated::new(TextSource::new(&source.path), config)),
             Format::Markdown => Box::new(markdown_book(source.path.clone(), config)),
             Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
-            Format::Html => Box::new(html_book(source, config)),
+            Format::Html => Box::new(html::HtmlBook::html(&source.path, source.entry.clone(), config)),
             Format::Epub => Box::new(epub_book(source.path.clone(), config, work_dir)),
         });
     };
     Ok(match format {
         Format::Fb2 => Box::new(fb2_book(source, config, work_dir)),
-        Format::Html => Box::new(html_book(source, config)),
+        Format::Html => Box::new(html::HtmlBook::html(&source.path, source.entry.clone(), config)),
         Format::Epub => {
             // An EPUB book is an archive itself; one inside another archive is unpacked first.
             let unpacked = work_dir.join("content.epub");

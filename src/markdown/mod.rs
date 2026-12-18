@@ -535,7 +535,7 @@ impl MarkdownSource {
     }
 
     fn token(&mut self, token: Token, at: u64) {
-        let block = |role, align| Block { role, align };
+        let block = Block::new;
         match token {
             Token::Text(span) => self.text = Some(TextCursor { span, code: None }),
             Token::HeaderStart(level) => {
