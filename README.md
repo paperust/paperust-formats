@@ -82,7 +82,8 @@ uses `FileKind` to tell which uploaded files are books.
 - `ZipArchive`: stored and deflated entries (`miniz_oxide`), streamed with one 32 KiB inflate
   window; the CRC-32 of every entry read to the end is checked. No zip64, encryption or
   multi-disk archives.
-- Pictures in EPUB and FB2 books: JPEG, PNG and BMP by file extension, converted to 2-bit BMPs
+- Pictures in EPUB and FB2 books: JPEG, PNG and BMP by file extension (in FB2, by their first
+  bytes; at most 16 MiB of a picture is copied), converted to 2-bit BMPs
   that fit the page and cached as `<hash>.bmp` in the book's `images` folder; a picture that
   cannot be converted leaves a `.failed` marker and shows as `[Image]` or `[Image: alt text]`;
   pictures under 20 pixels are left out.
@@ -245,7 +246,8 @@ configuration and runs `nix develop -c just check`.
   old pages depended on the batch size (after the limit it ignored the start of a title or a
   subtitle in the same markup, placed the empty line after a title before its last lines, and
   let a section take the rest of the last paragraph) or the old filler gave a batch more pages
-  than asked for, which the paginator does not copy.
+  than asked for, which the paginator does not copy. The digest tests of plain text, Markdown and
+  FB2 also check that the positions of the events of every input never go back.
 
 There are no snapshots of the zipped books; the tests compare them with the plain ones. The
 snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that
