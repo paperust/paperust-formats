@@ -1,45 +1,64 @@
-//! Markdown (`.md`, `.markdown`).
+//! Markdown (`.md`, `.markdown`) as document events.
 //!
 //! Headers are centred and bold, list items and block quotes left-aligned, quotes and inline
 //! code italic; a code fence and an image are replaced by a marker; link targets are dropped.
-//! A blank line ends a paragraph.
+//! A blank line ends a paragraph; a single line break inside a paragraph separates words and
+//! is a [`Event::SoftBreak`], where the paginator lays out a long paragraph by its complete
+//! lines ([`LongBlocks::KeepLastLine`](paperust_layout::LongBlocks)). A header with words starts
+//! a chapter ([`Event::Chapter`]) titled with them.
+//!
+//! The blocks follow the C++ firmware's parser, whose rules are kept so that the pages stay the
+//! same: every line is tokenized on its own, so inline styles end with the line; a header, a
+//! quote line, a code fence and a rule end their block, and the words of the lines after them
+//! are dropped until a blank line or the next block opens (so the text inside a code fence is
+//! shown only after a blank line); a header without words leaves its block open, centred, for the
+//! lines that follow. A run of [`MAX_WORD_BYTES`] bytes without white space is cut into separate
+//! words (inside inline code the rest is dropped). The encoding (UTF-8 with or without a byte
+//! order mark, Windows-1251, KOI8-R, Windows-1252) is guessed from the first 512 bytes and the
+//! language of the hyphenation patterns from the first 4 KiB. The first Arabic word turns the
+//! rest of the file right-to-left.
 //!
 //! Port of `MarkdownParser` of the C++ firmware, with deliberate differences. The C++ code reads
-//! lines in pieces of 508 bytes and so breaks words and characters of longer lines; this parser
-//! reads whole lines. The C++ code joins the last word of a line with the first word of the
-//! next line; here a line break separates words. A paragraph of more than 512 words is laid out
-//! by complete lines as it is read, without a visible break. When the page limit of a batch is
-//! reached in the middle of a line, the C++ code reads the line again in the next batch and can
-//! repeat its content; this parser finishes the line and queues its blocks for the next batch.
+//! lines in pieces of 508 bytes and so breaks words and characters of longer lines; this source
+//! reads lines of up to [`MAX_LINE_BYTES`], cut at their last white space. The C++ code joins
+//! the last word of a line with the first word of the next line; here a line break separates
+//! words.
+//!
+//! [`MarkdownSource`] reads a line at a time and tokenizes it as the events are pulled. When
+//! paused it closes the file and frees the line; a line left in the middle is read again at the
+//! next pull. The positions of its events are offsets in the decoded text: the file transcoded
+//! to UTF-8, without its byte order mark and carriage returns. A run is placed at the first byte
+//! of its word as the file gives it (before NFC), a marker at the markup that makes it, a block
+//! end at the blank line or the markup that ends it. Its progress counts the bytes of the file.
 
 mod tokenizer;
 
-use std::cell::Cell;
-use std::collections::VecDeque;
+pub(crate) mod legacy;
+
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use paperust_fonts::Style;
-use paperust_hyphen::Hyphenator;
-use paperust_layout::{
-    BlockStyle, ContentParser, LayoutContext, MAX_SECTIONS, MAX_WORDS_PER_BLOCK, Page, PageElement, ParsedText,
-    RenderConfig, Section, TextLine, TextMeasure,
-};
+use paperust_doc::{Align, Block, Direction, Event, EventSource, InlineStyle, Located, Progress, Role, SourcePos};
+use paperust_layout::MAX_SECTION_TITLE_BYTES;
 use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, normalize_nfc};
 
 use crate::encoding::{Encoding, detect_encoding};
-use crate::text::text_hyphenator;
-use tokenizer::{Token, tokenize_line};
+use crate::text::sample_language;
+use tokenizer::{Span, Token, Tokenizer};
 
 /// A run of this many bytes without whitespace is cut into separate words.
-const MAX_WORD_BYTES: usize = 200;
+pub const MAX_WORD_BYTES: usize = 200;
 /// Longest line read in one piece; a longer line continues as the next line.
-const MAX_LINE_BYTES: u64 = 64 * 1024;
+pub const MAX_LINE_BYTES: u64 = 64 * 1024;
 /// Bytes examined to detect the encoding.
 const PEEK_SIZE: usize = 512;
-/// `should_abort` is polled once per this many lines.
-const LINES_PER_ABORT_CHECK: u32 = 20;
+/// The size of the read buffer.
+const READ_BUFFER_SIZE: usize = 4096;
+
+// A word is a run of its own; `normalize_nfc` never lengthens it.
+const _: () = assert!(MAX_WORD_BYTES <= paperust_doc::MAX_RUN_BYTES);
+const _: () = assert!(MAX_SECTION_TITLE_BYTES <= paperust_doc::MAX_RUN_BYTES);
 
 fn is_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\r' | b'\n' | b'\t')
@@ -53,7 +72,7 @@ fn is_arabic_word(word: &[u8]) -> bool {
 }
 
 /// Reads until `buffer` is full or the file ends.
-fn read_up_to(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
+fn read_up_to(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buffer.len() {
         match file.read(&mut buffer[filled..])? {
@@ -64,302 +83,496 @@ fn read_up_to(file: &mut File, buffer: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
-/// State of one `parse_pages` call.
-struct Batch<'a> {
-    measure: &'a dyn TextMeasure,
-    on_page: &'a mut dyn FnMut(Page),
-    should_abort: &'a mut dyn FnMut() -> bool,
-    max_pages: u32,
-    pages_created: u32,
-    /// The page limit is reached; the rest of the batch is skipped.
-    stopped: bool,
-    block: Option<ParsedText>,
-    page: Page,
-    next_y: i32,
-    word: Vec<u8>,
+/// Words that stand in for markup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    Bullet,
+    /// The number of an ordered list item; its text is in `MarkdownSource::number`.
+    Number,
+    CodeStart,
+    CodeEnd,
+    Rule,
+    Image,
+}
+
+impl Marker {
+    fn text(self) -> &'static str {
+        match self {
+            Marker::Bullet => "\u{2022}",
+            Marker::Number => "",
+            Marker::CodeStart => "[Code:",
+            Marker::CodeEnd => "...]",
+            Marker::Rule => "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+            Marker::Image => "[Image]",
+        }
+    }
+}
+
+/// An event waiting to be pulled.
+#[derive(Debug, Clone, Copy)]
+enum Ready {
+    Language,
+    Rtl,
+    BlockStart(Block),
+    /// The word in `MarkdownSource::run`.
+    Word {
+        style: InlineStyle,
+        glue: bool,
+    },
+    Marker(Marker, InlineStyle),
+    SoftBreak,
+    /// The header in `MarkdownSource::title`.
+    Chapter,
+    BlockEnd,
+}
+
+/// The most events one step makes: a rule closes the block before it (the direction and the
+/// last word of that block, its end), opens its own, adds its marker and closes it.
+const READY_SIZE: usize = 8;
+
+/// Events made by a step and not pulled yet, with their positions, in a ring that needs no heap.
+#[derive(Debug, Clone, Copy)]
+struct Queue {
+    items: [(Ready, u32); READY_SIZE],
+    head: usize,
+    len: usize,
+}
+
+impl Queue {
+    const EMPTY: Self = Self { items: [(Ready::BlockEnd, 0); READY_SIZE], head: 0, len: 0 };
+
+    fn push(&mut self, ready: Ready, at: u64) {
+        debug_assert!(self.len < READY_SIZE, "more events for one step than the queue holds");
+        self.items[(self.head + self.len) % READY_SIZE] = (ready, SourcePos::at_offset(0, at).byte);
+        self.len = (self.len + 1).min(READY_SIZE);
+    }
+
+    fn pop(&mut self) -> Option<(Ready, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.items[self.head];
+        self.head = (self.head + 1) % READY_SIZE;
+        self.len -= 1;
+        Some(item)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// The block that is open, as the C++ parser kept it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Open {
+    /// None: words are dropped until a block opens.
+    None,
+    /// A block without words yet; another block replaces it without closing anything visible.
+    Empty,
+    /// A block with words.
+    Words,
+}
+
+/// The text of a `Text` or `CodeInline` token being read, byte by byte.
+#[derive(Debug, Clone, Copy)]
+struct TextCursor {
+    span: Span,
+    /// Inline code: bytes beyond [`MAX_WORD_BYTES`] of a word are dropped, not cut into another
+    /// word, and the italic style before the code comes back at its end.
+    code: Option<bool>,
+}
+
+/// Why a word ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordEnd {
+    /// White space, a line end, a marker or a block.
+    Space,
+    /// The style changes; the next word continues this one in the text.
+    Style,
+}
+
+/// The events of one Markdown file.
+pub struct MarkdownSource {
+    path: PathBuf,
+    reader: Option<BufReader<File>>,
+    /// The file offset of the next line to read, and the size of the file.
+    offset: u64,
+    size: u64,
+    started: bool,
+    ended: bool,
+    encoding: Encoding,
+    language: Option<&'static str>,
+    rtl: bool,
+    /// The decoded offset of the next line.
+    decoded: u64,
+    /// The line being tokenized, decoded, without its line break; empty while paused.
+    line: Vec<u8>,
+    /// A line is being tokenized: its file offset and decoded offset.
+    in_line: bool,
+    line_offset: u64,
+    line_decoded: u64,
+    /// `line` holds the line (false after a pause, until it is read again).
+    line_loaded: bool,
+    tokenizer: Tokenizer,
+    text: Option<TextCursor>,
+    previous_blank: bool,
+    open: Open,
     bold: bool,
     italic: bool,
-    in_code_block: bool,
-    /// The block being collected is a header; its text so far.
-    header: Option<Section>,
+    /// The open block is a header; its title so far.
+    header: bool,
+    title: String,
+    /// The word being read, its decoded offset and whether it continues the word before.
+    word: Vec<u8>,
+    word_start: u64,
+    word_glued: bool,
+    /// The last word ended at a change of style, and nothing separated it from what follows.
+    after_style: bool,
+    /// The word lent as a run.
+    run: Vec<u8>,
+    /// The text of a `Marker::Number`.
+    number: String,
+    ready: Queue,
 }
 
-/// Resumable parser of one Markdown file.
-pub struct MarkdownParser {
-    path: PathBuf,
-    config: RenderConfig,
-    file_size: u64,
-    offset: u64,
-    has_more: bool,
-    rtl: bool,
-    encoding: Encoding,
-    /// Chosen when the file is first read; the same for every batch.
-    hyphenator: Hyphenator,
-    // State carried from one batch to the next.
-    /// Blocks read but not laid out yet. Only the last block can belong to a paragraph that is
-    /// still open.
-    pending_blocks: VecDeque<PendingBlock>,
-    pending_page: Option<(Page, i32)>,
-    /// Pages emitted since the start of the book.
-    pages_total: u32,
-    /// The headers of the document.
-    sections: Vec<Section>,
-}
-
-struct PendingBlock {
-    block: ParsedText,
-    ends_paragraph: bool,
-    /// The header this block is, with its title; the page is filled in when it is laid out.
-    header: Option<Section>,
-}
-
-/// How laying out a block ended.
-enum Layout {
-    /// Every line is on a page.
-    Done,
-    /// The page limit stopped the layout; the block holds what is left.
-    Stopped(ParsedText),
-    /// The complete lines are on pages; the unfinished last line waits for more words.
-    Continues(ParsedText),
-}
-
-impl MarkdownParser {
-    pub fn new(path: impl Into<PathBuf>, config: RenderConfig) -> Self {
+impl MarkdownSource {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            config,
-            file_size: 0,
+            reader: None,
             offset: 0,
-            has_more: true,
-            rtl: false,
+            size: 0,
+            started: false,
+            ended: false,
             encoding: Encoding::Utf8,
-            hyphenator: Hyphenator::new(),
-            pending_blocks: VecDeque::new(),
-            pending_page: None,
-            pages_total: 0,
-            sections: Vec::new(),
+            language: None,
+            rtl: false,
+            decoded: 0,
+            line: Vec::new(),
+            in_line: false,
+            line_offset: 0,
+            line_decoded: 0,
+            line_loaded: false,
+            tokenizer: Tokenizer::new(),
+            text: None,
+            previous_blank: true,
+            open: Open::None,
+            bold: false,
+            italic: false,
+            header: false,
+            title: String::new(),
+            word: Vec::new(),
+            word_start: 0,
+            word_glued: false,
+            after_style: false,
+            run: Vec::new(),
+            number: String::new(),
+            ready: Queue::EMPTY,
         }
     }
 
-    fn line_height(&self, batch: &Batch) -> i32 {
-        self.config.line_height(batch.measure.line_height())
-    }
-
-    fn flush_word(&mut self, batch: &mut Batch) {
-        if batch.word.is_empty() {
-            return;
-        }
-        let mut word = std::mem::take(&mut batch.word);
-        normalize_nfc(&mut word);
-        if let Some(header) = batch.header.as_mut() {
-            header.push_title_word(&word);
-        }
-        if !self.rtl && is_arabic_word(&word) {
-            self.rtl = true;
-            if let Some(block) = batch.block.as_mut() {
-                block.set_rtl(true);
+    /// Opens the file; the first time, guesses the encoding and the language and opens the first
+    /// paragraph.
+    fn open(&mut self) -> io::Result<()> {
+        let mut file = File::open(&self.path)?;
+        self.size = file.metadata().map_or(0, |meta| meta.len());
+        if !self.started {
+            self.started = true;
+            if self.size == 0 {
+                self.ended = true;
+                return Ok(());
             }
-        }
-        let style = match (batch.bold, batch.italic) {
-            (true, true) => Style::BoldItalic,
-            (true, false) => Style::Bold,
-            (false, true) => Style::Italic,
-            (false, false) => Style::Regular,
-        };
-        if let Some(block) = batch.block.as_mut() {
-            block.add_word(word, style);
-        }
-    }
-
-    fn add_word(&self, batch: &mut Batch, word: &str, style: Style) {
-        if let Some(block) = batch.block.as_mut() {
-            block.add_word(word.as_bytes().to_vec(), style);
-        }
-    }
-
-    fn start_text_block(&mut self, batch: &mut Batch, style: BlockStyle) {
-        if let Some(block) = batch.block.as_mut() {
-            if block.is_empty() {
-                block.set_style(style);
-                return;
+            let mut head = vec![0; PEEK_SIZE];
+            let peeked = file.read(&mut head).unwrap_or(0);
+            let (encoding, bom_bytes) = detect_encoding(&head[..peeked]);
+            self.encoding = encoding;
+            self.offset = bom_bytes as u64;
+            let mut sample = vec![0; LANGUAGE_SAMPLE_BYTES];
+            let sampled =
+                file.seek(SeekFrom::Start(self.offset)).and_then(|_| read_up_to(&mut file, &mut sample)).unwrap_or(0);
+            self.language = sample_language(encoding, &sample[..sampled]);
+            if self.language.is_some() {
+                self.ready.push(Ready::Language, 0);
             }
-            self.flush_text_block(batch);
+            self.start_block(Block::PARAGRAPH, 0);
         }
-        batch.block = Some(ParsedText::new(style, self.config.indent_level, self.config.hyphenation, self.rtl));
+        let at = if self.in_line { self.line_offset } else { self.offset };
+        file.seek(SeekFrom::Start(at))?;
+        self.reader = Some(BufReader::with_capacity(READ_BUFFER_SIZE, file));
+        Ok(())
     }
 
-    /// Ends the paragraph: lays out the current block onto pages.
-    fn flush_text_block(&mut self, batch: &mut Batch) {
-        self.flush_word(batch);
-        self.layout_block(batch, true);
-    }
-
-    /// Lays out the current block, or queues it for the next batch once the page limit is
-    /// reached. With `ends_paragraph` false only the complete lines are laid out.
-    fn layout_block(&mut self, batch: &mut Batch, ends_paragraph: bool) {
-        if batch.stopped && !ends_paragraph {
-            // The paragraph goes on; its words keep collecting in the block.
-            return;
+    /// Reads the next line into `line`, without its line break, as UTF-8. Returns `None` at the
+    /// end of the file (a read error ends it too: the text read so far is the book) and the
+    /// bytes of the file it took otherwise, and whether it ended with a line feed.
+    fn read_line(&mut self) -> Option<(u64, bool)> {
+        let reader = self.reader.as_mut()?;
+        let line = &mut self.line;
+        line.clear();
+        let mut consumed = reader.by_ref().take(MAX_LINE_BYTES).read_until(b'\n', line).ok()?;
+        if consumed == 0 {
+            return None;
         }
-        let Some(block) = batch.block.take_if(|block| !block.is_empty()) else { return };
-        let header = batch.header.clone();
-        if batch.stopped {
-            self.pending_blocks.push_back(PendingBlock { block, ends_paragraph, header });
-            return;
-        }
-        match self.run_layout(batch, block, ends_paragraph, header) {
-            Layout::Done => {}
-            Layout::Stopped(block) if ends_paragraph => {
-                // Its first line, if it had one, is already recorded as the chapter start.
-                self.pending_blocks.push_back(PendingBlock { block, ends_paragraph, header: None });
-            }
-            Layout::Stopped(block) | Layout::Continues(block) => batch.block = Some(block),
-        }
-    }
-
-    fn run_layout(
-        &mut self,
-        batch: &mut Batch,
-        mut block: ParsedText,
-        ends_paragraph: bool,
-        header: Option<Section>,
-    ) -> Layout {
-        let line_height = self.line_height(batch);
-        let spacing = self.config.paragraph_spacing(line_height);
-        let viewport_height = i32::from(self.config.viewport_height);
-        // A copy: the context lives while `self` changes.
-        let hyphenator = self.hyphenator;
-        let context = LayoutContext {
-            measure: batch.measure,
-            hyphenator: &hyphenator,
-            viewport_width: self.config.viewport_width,
-        };
-        let stopped = Cell::new(false);
-        // The page that receives the first line of the block.
-        let mut first_line_page = None;
-        let pages_total = &mut self.pages_total;
-        let (page, next_y, pages_created) = (&mut batch.page, &mut batch.next_y, &mut batch.pages_created);
-        let (max_pages, on_page, should_abort) = (batch.max_pages, &mut *batch.on_page, &mut *batch.should_abort);
-        let mut add_line = |line: TextLine| {
-            if *next_y + line_height > viewport_height {
-                on_page(std::mem::take(page));
-                *pages_created += 1;
-                *pages_total += 1;
-                *next_y = 0;
-                if max_pages > 0 && *pages_created >= max_pages {
-                    stopped.set(true);
-                }
-            }
-            first_line_page.get_or_insert(*pages_total);
-            page.elements.push(PageElement::Line { line, x: 0, y: *next_y as i16 });
-            *next_y += line_height;
-        };
-        block.layout_and_extract_lines(
-            &context,
-            &mut |line| {
-                if !stopped.get() {
-                    add_line(line);
-                }
-            },
-            ends_paragraph,
-            &mut || stopped.get() || should_abort(),
-        );
-        if let Some(mut header) = header
-            && let Some(page) = first_line_page
-            && self.sections.len() < MAX_SECTIONS
+        let feed = line.ends_with(b"\n");
+        // A line cut by the size limit ends at its last space, so that no word is split; the
+        // rest is read again as the next line.
+        if consumed as u64 == MAX_LINE_BYTES
+            && !feed
+            && let Some(space) = line.iter().rposition(|byte| is_whitespace(*byte))
         {
-            header.page = page;
-            self.sections.push(header);
+            let tail = line.len() - (space + 1);
+            reader.seek_relative(-(tail as i64)).ok()?;
+            line.truncate(space + 1);
+            consumed = line.len();
         }
-
-        if stopped.get() {
-            batch.stopped = true;
-            Layout::Stopped(block)
-        } else if ends_paragraph {
-            batch.next_y += spacing;
-            Layout::Done
-        } else {
-            Layout::Continues(block)
+        line.retain(|byte| !matches!(*byte, b'\n' | b'\r'));
+        if self.encoding != Encoding::Utf8 && !line.is_ascii() {
+            let mut decoded = Vec::with_capacity(line.len() * 2);
+            for &byte in line.iter() {
+                match self.encoding.decode_high(byte) {
+                    _ if byte < 0x80 => decoded.push(byte),
+                    Some(ch) => decoded.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes()),
+                    None => {}
+                }
+            }
+            *line = decoded;
         }
+        Some((consumed as u64, feed))
     }
 
-    fn add_text(&mut self, batch: &mut Batch, text: &[u8], split_long_words: bool) {
-        for &byte in text {
-            if is_whitespace(byte) {
-                self.flush_word(batch);
-            } else if batch.word.len() < MAX_WORD_BYTES {
-                batch.word.push(byte);
-            } else if split_long_words {
-                self.flush_word(batch);
-                batch.word.push(byte);
+    /// One step of reading: a byte of a text token, a token, or a line. Queues the events it
+    /// makes.
+    fn step(&mut self) -> io::Result<()> {
+        if self.reader.is_none() {
+            self.open()?;
+            if self.ended {
+                return Ok(());
             }
         }
+        if self.in_line && !self.line_loaded {
+            // The line left in the middle at a pause: the same bytes again.
+            self.read_line();
+            self.line_loaded = true;
+        }
+        if let Some(text) = self.text {
+            self.text_step(text);
+        } else if self.in_line {
+            match self.tokenizer.next(&self.line) {
+                Some((token, at)) => self.token(token, self.line_decoded + at as u64),
+                None => self.end_line(),
+            }
+        } else {
+            self.next_line();
+        }
+        Ok(())
     }
 
-    fn on_token(&mut self, batch: &mut Batch, token: Token) {
+    fn next_line(&mut self) {
+        let Some((consumed, feed)) = self.read_line() else {
+            self.end_of_file();
+            return;
+        };
+        (self.line_offset, self.line_decoded) = (self.offset, self.decoded);
+        self.offset += consumed;
+        self.decoded += self.line.len() as u64 + u64::from(feed);
+        if self.line.iter().all(|byte| is_whitespace(*byte)) {
+            if !self.previous_blank {
+                self.end_block(self.line_decoded);
+                self.start_block(Block::PARAGRAPH, self.line_decoded);
+            }
+            self.previous_blank = true;
+            return;
+        }
+        (self.in_line, self.line_loaded, self.tokenizer) = (true, true, Tokenizer::new());
+    }
+
+    /// The end of a line that is not blank: it separates words, and a block that goes on gets a
+    /// soft break.
+    fn end_line(&mut self) {
+        let end = self.line_decoded + self.line.len() as u64;
+        self.end_word(WordEnd::Space);
+        self.after_style = false;
+        self.previous_blank = false;
+        self.in_line = false;
+        if self.open == Open::Words {
+            self.ready.push(Ready::SoftBreak, end);
+        }
+    }
+
+    fn end_of_file(&mut self) {
+        self.end_word(WordEnd::Space);
+        if self.open != Open::None {
+            self.ready.push(Ready::BlockEnd, self.decoded);
+            self.open = Open::None;
+        }
+        self.ended = true;
+        self.reader = None;
+        self.line = Vec::new();
+    }
+
+    /// Reads the bytes of a text token until a word is ready or the token ends.
+    fn text_step(&mut self, mut text: TextCursor) {
+        while text.span.start < text.span.end && self.ready.is_empty() {
+            let index = text.span.start;
+            let byte = self.line[index];
+            text.span.start += 1;
+            let at = self.line_decoded + index as u64;
+            if is_whitespace(byte) {
+                self.end_word(WordEnd::Space);
+                self.after_style = false;
+            } else if self.word.len() < MAX_WORD_BYTES {
+                self.push_byte(byte, at);
+            } else if text.code.is_none() {
+                self.end_word(WordEnd::Space);
+                self.push_byte(byte, at);
+            }
+        }
+        if text.span.start < text.span.end {
+            self.text = Some(text);
+            return;
+        }
+        self.text = None;
+        if let Some(italic) = text.code {
+            self.end_word(WordEnd::Style);
+            self.italic = italic;
+        }
+    }
+
+    fn push_byte(&mut self, byte: u8, at: u64) {
+        if self.word.is_empty() {
+            self.word_start = at;
+            self.word_glued = self.after_style;
+        }
+        self.word.push(byte);
+    }
+
+    fn style(&self) -> InlineStyle {
+        InlineStyle { bold: self.bold, italic: self.italic }
+    }
+
+    /// Ends the word being read: it becomes a run of the open block, or is dropped without one.
+    fn end_word(&mut self, end: WordEnd) {
+        if self.word.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut self.word, &mut self.run);
+        self.word.clear();
+        normalize_nfc(&mut self.run);
+        if self.header {
+            push_title_word(&mut self.title, &self.run);
+        }
+        if !self.rtl && is_arabic_word(&self.run) {
+            self.rtl = true;
+            self.ready.push(Ready::Rtl, self.word_start);
+        }
+        if self.open != Open::None {
+            self.ready.push(Ready::Word { style: self.style(), glue: self.word_glued }, self.word_start);
+            self.open = Open::Words;
+        }
+        self.after_style = end == WordEnd::Style;
+    }
+
+    /// A word that stands in for markup, in the open block.
+    fn marker(&mut self, marker: Marker, style: InlineStyle, at: u64) {
+        self.after_style = false;
+        if self.open != Open::None {
+            self.ready.push(Ready::Marker(marker, style), at);
+            self.open = Open::Words;
+        }
+    }
+
+    /// Ends the open block if it has words; an empty block stays open.
+    fn end_block(&mut self, at: u64) {
+        self.end_word(WordEnd::Space);
+        self.after_style = false;
+        if self.open == Open::Words {
+            self.ready.push(Ready::BlockEnd, at);
+            self.open = Open::None;
+        }
+    }
+
+    /// Opens a block; an empty block open before it is closed.
+    fn start_block(&mut self, block: Block, at: u64) {
+        match self.open {
+            Open::Words => self.end_block(at),
+            Open::Empty => self.ready.push(Ready::BlockEnd, at),
+            Open::None => {}
+        }
+        self.ready.push(Ready::BlockStart(block), at);
+        self.open = Open::Empty;
+    }
+
+    fn token(&mut self, token: Token, at: u64) {
+        let block = |role, align| Block { role, align };
         match token {
-            Token::Text(text) => self.add_text(batch, text, true),
-            Token::HeaderStart(_) => {
-                self.flush_text_block(batch);
-                self.start_text_block(batch, BlockStyle::Center);
-                batch.bold = true;
-                batch.header = Some(Section { page: 0, title: String::new() });
+            Token::Text(span) => self.text = Some(TextCursor { span, code: None }),
+            Token::HeaderStart(level) => {
+                self.end_block(at);
+                self.start_block(block(Role::Heading(level), Align::Center), at);
+                self.bold = true;
+                self.header = true;
+                self.title.clear();
             }
             Token::HeaderEnd => {
-                self.flush_text_block(batch);
-                batch.bold = false;
-                batch.header = None;
+                self.end_word(WordEnd::Space);
+                if self.open == Open::Words {
+                    self.ready.push(Ready::Chapter, at);
+                }
+                self.end_block(at);
+                self.bold = false;
+                self.header = false;
             }
             Token::BoldStart | Token::BoldEnd => {
-                self.flush_word(batch);
-                batch.bold = token == Token::BoldStart;
+                self.end_word(WordEnd::Style);
+                self.bold = token == Token::BoldStart;
             }
             Token::ItalicStart | Token::ItalicEnd => {
-                self.flush_word(batch);
-                batch.italic = token == Token::ItalicStart;
+                self.end_word(WordEnd::Style);
+                self.italic = token == Token::ItalicStart;
             }
             Token::ListItemStart(number) => {
-                self.flush_text_block(batch);
-                self.start_text_block(batch, BlockStyle::Left);
-                let marker = if number > 0 { format!("{number}.") } else { "\u{2022}".to_string() };
-                self.add_word(batch, &marker, Style::Regular);
+                self.end_block(at);
+                self.start_block(block(Role::ListItem, Align::Left), at);
+                let marker = if number > 0 {
+                    self.number = format!("{number}.");
+                    Marker::Number
+                } else {
+                    Marker::Bullet
+                };
+                self.marker(marker, InlineStyle::REGULAR, at);
             }
-            Token::CodeInline(code) => {
-                self.flush_word(batch);
-                let italic = std::mem::replace(&mut batch.italic, true);
-                self.add_text(batch, code, false);
-                self.flush_word(batch);
-                batch.italic = italic;
+            Token::CodeInline(span) => {
+                self.end_word(WordEnd::Style);
+                let italic = std::mem::replace(&mut self.italic, true);
+                self.text = Some(TextCursor { span, code: Some(italic) });
             }
             Token::CodeBlockStart => {
-                self.flush_text_block(batch);
-                self.start_text_block(batch, BlockStyle::Left);
-                self.add_word(batch, "[Code:", Style::Italic);
-                batch.in_code_block = true;
+                self.end_block(at);
+                self.start_block(block(Role::Paragraph, Align::Left), at);
+                self.marker(Marker::CodeStart, InlineStyle::ITALIC, at);
             }
             Token::CodeBlockEnd => {
-                self.add_word(batch, "...]", Style::Italic);
-                self.flush_text_block(batch);
-                batch.in_code_block = false;
+                self.marker(Marker::CodeEnd, InlineStyle::ITALIC, at);
+                self.end_block(at);
             }
             Token::HorizontalRule => {
-                self.flush_text_block(batch);
-                self.start_text_block(batch, BlockStyle::Center);
-                self.add_word(batch, &"\u{2500}".repeat(11), Style::Regular);
-                self.flush_text_block(batch);
+                self.end_block(at);
+                self.start_block(block(Role::Paragraph, Align::Center), at);
+                self.marker(Marker::Rule, InlineStyle::REGULAR, at);
+                self.end_block(at);
             }
             Token::BlockquoteStart => {
-                self.flush_text_block(batch);
-                self.start_text_block(batch, BlockStyle::Left);
-                batch.italic = true;
+                self.end_block(at);
+                self.start_block(block(Role::Quote, Align::Left), at);
+                self.italic = true;
             }
             Token::BlockquoteEnd => {
-                self.flush_text_block(batch);
-                batch.italic = false;
+                self.end_block(at);
+                self.italic = false;
             }
             Token::ImageAltStart => {
-                self.flush_word(batch);
-                self.add_word(batch, "[Image]", Style::Italic);
+                self.end_word(WordEnd::Space);
+                self.marker(Marker::Image, InlineStyle::ITALIC, at);
             }
             Token::StrikeStart
             | Token::StrikeEnd
@@ -371,176 +584,192 @@ impl MarkdownParser {
         }
     }
 
-    /// Reads the next line without its line break, as UTF-8. Returns `None` at the end of the
-    /// file and the number of bytes consumed otherwise.
-    fn read_line(&self, reader: &mut BufReader<File>, line: &mut Vec<u8>) -> Option<u64> {
-        let mut raw = Vec::new();
-        let mut consumed = reader.by_ref().take(MAX_LINE_BYTES).read_until(b'\n', &mut raw).ok()?;
-        if consumed == 0 {
-            return None;
-        }
-        // A line cut by the size limit ends at its last space, so that no word is split; the
-        // rest is read again as the next line.
-        if consumed as u64 == MAX_LINE_BYTES
-            && !raw.ends_with(b"\n")
-            && let Some(space) = raw.iter().rposition(|byte| is_whitespace(*byte))
-        {
-            let tail = raw.len() - (space + 1);
-            reader.seek_relative(-(tail as i64)).ok()?;
-            raw.truncate(space + 1);
-            consumed = raw.len();
-        }
-        line.clear();
-        for &byte in raw.iter().filter(|byte| !matches!(**byte, b'\n' | b'\r')) {
-            match (self.encoding, byte) {
-                (Encoding::Utf8, _) | (_, ..0x80) => line.push(byte),
-                (encoding, _) => {
-                    if let Some(ch) = encoding.decode_high(byte) {
-                        line.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-                    }
-                }
-            }
-        }
-        Some(consumed as u64)
+    fn lend(&self, ready: Ready, at: u32) -> Located<'_> {
+        let event = match ready {
+            Ready::Language => Event::Language(self.language.unwrap_or_default()),
+            Ready::Rtl => Event::Direction(Direction::Rtl),
+            Ready::BlockStart(block) => Event::BlockStart(block),
+            Ready::Word { style, glue } => Event::Run { text: &self.run, style, glue },
+            Ready::Marker(Marker::Number, style) => Event::Run { text: self.number.as_bytes(), style, glue: false },
+            Ready::Marker(marker, style) => Event::Run { text: marker.text().as_bytes(), style, glue: false },
+            Ready::SoftBreak => Event::SoftBreak,
+            Ready::Chapter => Event::Chapter(&self.title),
+            Ready::BlockEnd => Event::BlockEnd,
+        };
+        Located { pos: SourcePos::new(0, at), event }
     }
 }
 
-impl ContentParser for MarkdownParser {
-    fn parse_pages(
-        &mut self,
-        measure: &dyn TextMeasure,
-        on_page: &mut dyn FnMut(Page),
-        max_pages: u32,
-        should_abort: &mut dyn FnMut() -> bool,
-    ) -> bool {
-        let Ok(mut file) = File::open(&self.path) else { return false };
-        self.file_size = file.metadata().map_or(0, |meta| meta.len());
-        if self.file_size == 0 {
-            self.has_more = false;
-            return true;
+/// Adds a word to a chapter title, separated by a space, if the title stays within
+/// [`MAX_SECTION_TITLE_BYTES`].
+fn push_title_word(title: &mut String, word: &[u8]) {
+    let word = String::from_utf8_lossy(word);
+    let separator = usize::from(!title.is_empty());
+    if title.len() + separator + word.len() <= MAX_SECTION_TITLE_BYTES {
+        if separator == 1 {
+            title.push(' ');
         }
-        if self.offset == 0 {
-            let mut head = vec![0; PEEK_SIZE];
-            let peeked = file.read(&mut head).unwrap_or(0);
-            let (encoding, bom_bytes) = detect_encoding(&head[..peeked]);
-            self.encoding = encoding;
-            self.offset = bom_bytes as u64;
-            let mut sample = vec![0; LANGUAGE_SAMPLE_BYTES];
-            let sampled =
-                file.seek(SeekFrom::Start(self.offset)).and_then(|_| read_up_to(&mut file, &mut sample)).unwrap_or(0);
-            self.hyphenator = text_hyphenator(&self.config, encoding, &sample[..sampled]);
+        title.push_str(&word);
+    }
+}
+
+impl EventSource for MarkdownSource {
+    fn next_event(&mut self) -> io::Result<Option<Located<'_>>> {
+        loop {
+            if let Some((ready, at)) = self.ready.pop() {
+                return Ok(Some(self.lend(ready, at)));
+            }
+            if self.ended {
+                return Ok(None);
+            }
+            self.step()?;
         }
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return false;
-        }
-        let mut reader = BufReader::new(file);
-
-        let (page, next_y) = self.pending_page.take().unwrap_or_default();
-        let mut batch = Batch {
-            measure,
-            on_page,
-            should_abort,
-            max_pages,
-            pages_created: 0,
-            stopped: false,
-            block: None,
-            page,
-            next_y,
-            word: Vec::new(),
-            bold: false,
-            italic: false,
-            in_code_block: false,
-            header: None,
-        };
-
-        // Blocks left by the previous batch go first, in order.
-        let mut open_paragraph = None;
-        while let Some(PendingBlock { block, ends_paragraph, header }) = self.pending_blocks.pop_front() {
-            match self.run_layout(&mut batch, block, ends_paragraph, header) {
-                Layout::Done => {}
-                Layout::Stopped(block) => {
-                    self.pending_blocks.push_front(PendingBlock { block, ends_paragraph, header: None });
-                    break;
-                }
-                Layout::Continues(block) => open_paragraph = Some(block),
-            }
-        }
-        let mut previous_blank = open_paragraph.is_none();
-        if !batch.stopped {
-            batch.block = open_paragraph;
-            if batch.block.is_none() {
-                self.start_text_block(&mut batch, self.config.paragraph_alignment);
-            }
-        }
-
-        let mut position = self.offset;
-        let mut lines = 0u32;
-        let mut line = Vec::new();
-        while !batch.stopped {
-            lines += 1;
-            if lines.is_multiple_of(LINES_PER_ABORT_CHECK) && (batch.should_abort)() {
-                batch.stopped = true;
-                break;
-            }
-            let Some(consumed) = self.read_line(&mut reader, &mut line) else { break };
-            position += consumed;
-
-            if line.iter().all(|byte| is_whitespace(*byte)) {
-                if !previous_blank && !batch.in_code_block {
-                    self.flush_text_block(&mut batch);
-                    self.start_text_block(&mut batch, self.config.paragraph_alignment);
-                }
-                previous_blank = true;
-                continue;
-            }
-
-            // The whole line is processed even if the page limit is reached in the middle of it;
-            // blocks finished after that are queued.
-            tokenize_line(&line, |token| self.on_token(&mut batch, token));
-            // A line break separates words.
-            self.flush_word(&mut batch);
-            previous_blank = false;
-
-            if batch.block.as_ref().is_some_and(|block| block.len() >= MAX_WORDS_PER_BLOCK) {
-                self.layout_block(&mut batch, false);
-            }
-        }
-
-        if batch.stopped {
-            // The paragraph that was open when the limit was reached continues in the next batch.
-            if let Some(block) = batch.block.take_if(|block| !block.is_empty()) {
-                self.pending_blocks.push_back(PendingBlock { block, ends_paragraph: false, header: None });
-            }
-            if !batch.page.elements.is_empty() {
-                self.pending_page = Some((std::mem::take(&mut batch.page), batch.next_y));
-            }
-        } else {
-            self.flush_text_block(&mut batch);
-            // The last flush can reach the limit as well; then the page waits for the next batch.
-            if batch.stopped {
-                if !batch.page.elements.is_empty() {
-                    self.pending_page = Some((std::mem::take(&mut batch.page), batch.next_y));
-                }
-            } else if !batch.page.elements.is_empty() {
-                (batch.on_page)(std::mem::take(&mut batch.page));
-                self.pages_total += 1;
-            }
-        }
-
-        self.offset = position;
-        self.has_more = batch.stopped || self.offset < self.file_size;
-        true
     }
 
-    fn has_more_content(&self) -> bool {
-        self.has_more
+    fn pause(&mut self) {
+        self.reader = None;
+        self.line = Vec::new();
+        self.line_loaded = false;
+        if self.word.is_empty() {
+            self.word = Vec::new();
+        }
+        // A word waiting in the queue is lent from `run`.
+        if self.ready.is_empty() {
+            self.run = Vec::new();
+        }
     }
 
-    fn progress(&self) -> (u64, u64) {
-        (self.offset, self.file_size)
+    fn progress(&self) -> Progress {
+        Progress { done: self.offset, total: self.size }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The events of a file as text: one item per event, with its position.
+    fn events(name: &str, bytes: &[u8], pause_every: usize) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("paperust-markdown-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("book.md");
+        std::fs::write(&path, bytes).unwrap();
+        let mut source = MarkdownSource::new(&path);
+        let mut out = Vec::new();
+        let mut pulls = 0usize;
+        let mut last = 0;
+        while let Some(Located { pos, event }) = source.next_event().unwrap() {
+            assert!(pos.byte >= last, "positions go forward");
+            last = pos.byte;
+            let shown = match event {
+                Event::Language(tag) => format!("lang {tag}"),
+                Event::Direction(direction) => format!("{direction:?}"),
+                Event::BlockStart(block) => format!("<{:?} {:?}>", block.role, block.align),
+                Event::Run { text, style, glue } => {
+                    let marks = match (style.bold, style.italic) {
+                        (true, true) => "***",
+                        (true, false) => "**",
+                        (false, true) => "*",
+                        (false, false) => "",
+                    };
+                    format!("{}{marks}{}{marks}", if glue { "+" } else { "" }, String::from_utf8_lossy(text))
+                }
+                Event::BlockEnd => "</>".to_string(),
+                Event::SoftBreak => "/".to_string(),
+                Event::Chapter(title) => format!("chapter {title}"),
+                other => format!("{other:?}"),
+            };
+            out.push(format!("{}:{shown}", pos.byte));
+            pulls += 1;
+            if pulls.is_multiple_of(pause_every) {
+                source.pause();
+            }
+        }
+        assert_eq!(source.progress(), Progress { done: bytes.len() as u64, total: bytes.len() as u64 });
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
     }
 
-    fn sections(&self) -> &[Section] {
-        &self.sections
+    #[test]
+    fn blocks_words_and_positions() {
+        let text = "# Lorem *ipsum*\n\n- one\ntwo **b**old\n\n> quote\n";
+        let expected = [
+            "0:lang en",
+            "0:<Paragraph Default>",
+            "0:</>",
+            "0:<Heading(1) Center>",
+            "2:**Lorem**",
+            "9:***ipsum***",
+            "15:chapter Lorem ipsum",
+            "15:</>",
+            "16:<Paragraph Default>",
+            "17:</>",
+            "17:<ListItem Left>",
+            "17:•",
+            "19:one",
+            "22:/",
+            "23:two",
+            "29:**b**",
+            "32:+old",
+            "35:/",
+            "36:</>",
+            "36:<Paragraph Default>",
+            "37:</>",
+            "37:<Quote Left>",
+            "39:*quote*",
+            "44:</>",
+        ];
+        assert_eq!(events("blocks", text.as_bytes(), usize::MAX), expected);
+        // Pausing after every event changes nothing.
+        assert_eq!(events("paused", text.as_bytes(), 1), expected);
+    }
+
+    #[test]
+    fn words_after_a_closed_block_are_dropped_until_a_blank_line() {
+        let text = "```\ncode\n```\n\nafter\n";
+        let events = events("fence", text.as_bytes(), 2);
+        let runs: Vec<_> =
+            events.iter().filter_map(|event| event.split_once(':').map(|(_, shown)| shown)).skip(1).collect();
+        assert_eq!(
+            runs,
+            [
+                "<Paragraph Default>",
+                "</>",
+                "<Paragraph Left>",
+                "*[Code:*",
+                "*...]*",
+                "</>",
+                "<Paragraph Left>",
+                "*[Code:*",
+                "*...]*",
+                "</>",
+                "<Paragraph Default>",
+                "after",
+                "/",
+                "</>"
+            ]
+        );
+    }
+
+    #[test]
+    fn long_words_are_cut_and_positions_count_decoded_bytes() {
+        // Windows-1251 "Лорем": two bytes a letter once decoded; a CRLF line end counts one.
+        let mut text = b"\xCB\xEE\xF0\xE5\xEC\r\n".to_vec();
+        text.extend(std::iter::repeat_n(b'x', 450));
+        let events = events("cut", &text, usize::MAX);
+        let words: Vec<_> = events.iter().filter(|event| event.contains("xx") || event.contains("Лорем")).collect();
+        assert_eq!(words.len(), 4);
+        assert_eq!(*words[0], "0:Лорем");
+        assert_eq!(*words[1], format!("11:{}", "x".repeat(200)));
+        assert_eq!(*words[2], format!("211:{}", "x".repeat(200)));
+        assert_eq!(*words[3], format!("411:{}", "x".repeat(50)));
+    }
+
+    #[test]
+    fn an_arabic_word_turns_the_text_even_when_dropped() {
+        let events = events("arabic", "> a\nبب\n\nb".as_bytes(), usize::MAX);
+        let turn = events.iter().position(|event| event.ends_with("Rtl")).unwrap();
+        assert_eq!(events[turn], "4:Rtl");
+        assert!(!events.iter().any(|event| event.ends_with(":بب")), "the line after a quote is dropped");
     }
 }

@@ -42,7 +42,7 @@ fn is_arabic_word(word: &[u8]) -> bool {
 ///
 /// `sample` is the start of the file after any byte order mark, in `encoding`; at most
 /// [`LANGUAGE_SAMPLE_BYTES`] of it are read.
-fn sample_language(encoding: Encoding, sample: &[u8]) -> Option<&'static str> {
+pub(crate) fn sample_language(encoding: Encoding, sample: &[u8]) -> Option<&'static str> {
     let sample = &sample[..sample.len().min(LANGUAGE_SAMPLE_BYTES)];
     if encoding == Encoding::Utf8 {
         return detect_language(sample);
