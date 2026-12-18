@@ -19,7 +19,6 @@ include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-*", "/NOTICE"]
 miniz_oxide = "0.9"
 paperust-doc = { git = "https://github.com/paperust/paperust-doc" }
 paperust-fonts = { git = "https://github.com/paperust/paperust-fonts" }
-paperust-hyphen = { git = "https://github.com/paperust/paperust-hyphen" }
 paperust-image = { git = "https://github.com/paperust/paperust-image" }
 paperust-layout = { git = "https://github.com/paperust/paperust-layout" }
 paperust-text = { git = "https://github.com/paperust/paperust-text" }

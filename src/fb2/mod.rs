@@ -51,7 +51,6 @@ use paperust_doc::{
     Align, Block, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Located, Picture,
     PictureBytes, Progress, Role, SourcePos,
 };
-use paperust_hyphen::Hyphenator;
 use paperust_text::{Codepoints, normalize_nfc};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event as Xml};
@@ -328,9 +327,11 @@ impl Fb2Source {
         self
     }
 
-    /// The hyphenation language of the book's `<lang>`, once its description has been read.
-    pub fn language(&self) -> Option<&'static str> {
-        Hyphenator::for_language(self.tag()).language()
+    /// The tag of the book's `<lang>` as the book gives it, trimmed, once its description has
+    /// been read; it is the [`Event::Language`] of the text. The paginator picks the hyphenation
+    /// patterns by it.
+    pub fn language(&self) -> Option<&str> {
+        Some(self.tag()).filter(|tag| !tag.is_empty())
     }
 
     /// The tag of the book's `<lang>`, once it is read.
