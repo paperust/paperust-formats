@@ -1,3 +1,7 @@
+//! The FB2 page filler before the document events, kept for the differential test of
+//! `Fb2Source` and the paginator (`tests/fb2_differential.rs`); it goes once that test has
+//! proved them equal.
+//!
 //! FictionBook 2 (`.fb2`), also inside a zip archive (`.fb2.zip`, `.fbz`).
 //!
 //! The file is read once, front to back. Every `<section>` starts a new page; titles and
@@ -31,6 +35,8 @@ use crate::encoding::Encoding;
 use crate::fb2_binary::{BinaryIndex, BinaryReader};
 use crate::html::{CachedImage, Failure, ImageCache, Outcome};
 use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
+
+use super::reference_char;
 
 /// A run of this many bytes without whitespace is cut into separate words.
 const MAX_WORD_BYTES: usize = 200;
@@ -583,7 +589,7 @@ impl Fb2Parser {
                         }
                     }
                     let offset = binaries.as_ref().and_then(|index| index.offset(&id)).ok_or(Failure::Permanent)?;
-                    reader.extract(path, entry, offset, target, should_abort)
+                    reader.extract_to_file(path, entry, offset, target, should_abort)
                 })
             }
             // Only pictures of the book itself are shown.
@@ -842,26 +848,5 @@ impl ContentParser for Fb2Parser {
 
     fn sections(&self) -> &[Section] {
         &self.sections
-    }
-}
-
-/// The character of an entity or character reference (`amp`, `#160`, `#xA0`): the predefined
-/// XML entities and `nbsp`.
-pub(crate) fn reference_char(name: &[u8]) -> Option<char> {
-    match name {
-        b"lt" => Some('<'),
-        b"gt" => Some('>'),
-        b"amp" => Some('&'),
-        b"apos" => Some('\''),
-        b"quot" => Some('"'),
-        b"nbsp" => Some('\u{A0}'),
-        _ => name.strip_prefix(b"#").and_then(|number| {
-            let number = std::str::from_utf8(number).ok()?;
-            let code = match number.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => number.parse().ok()?,
-            };
-            char::from_u32(code)
-        }),
     }
 }

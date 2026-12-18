@@ -175,8 +175,8 @@ impl Read for Counted<'_> {
 }
 
 impl BinaryReader {
-    /// Decodes the binary whose content starts at `offset` of the book into `target`.
-    pub fn extract(
+    /// Decodes the binary whose content starts at `offset` of the book into the file `target`.
+    pub fn extract_to_file(
         &mut self,
         path: &Path,
         entry: Option<&str>,
@@ -184,7 +184,21 @@ impl BinaryReader {
         target: &Path,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
-        let result = self.extract_inner(path, entry, offset, target, should_abort);
+        let mut output = BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
+        self.extract(path, entry, offset, &mut output, should_abort)?;
+        output.flush().map_err(|_| Failure::Transient)
+    }
+
+    /// Decodes the binary whose content starts at `offset` of the book into `output`.
+    pub fn extract(
+        &mut self,
+        path: &Path,
+        entry: Option<&str>,
+        offset: u64,
+        output: &mut dyn Write,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Failure> {
+        let result = self.extract_inner(path, entry, offset, output, should_abort);
         if result.is_err() {
             // After a failure the position is not to be trusted.
             self.entry = None;
@@ -197,7 +211,7 @@ impl BinaryReader {
         path: &Path,
         entry: Option<&str>,
         offset: u64,
-        target: &Path,
+        output: &mut dyn Write,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
         let transient = |_| Failure::Transient;
@@ -235,7 +249,6 @@ impl BinaryReader {
                 &mut counted
             }
         };
-        let mut output = BufWriter::new(File::create(target).map_err(transient)?);
         let mut decoder = Base64::default();
         let mut decoded = Vec::new();
         let mut buffer = vec![0; BUFFER_BYTES];
@@ -265,7 +278,7 @@ impl BinaryReader {
                 if !decoder.finish() || total == 0 {
                     return Err(Failure::Permanent);
                 }
-                return output.flush().map_err(transient);
+                return Ok(());
             }
         }
     }
@@ -299,7 +312,9 @@ mod tests {
         assert_eq!(ids, ["one", "т", "one"]);
         let decode = |id: &str| {
             let target = dir.join("out");
-            BinaryReader::default().extract(&path, None, index.offset(id).unwrap(), &target, &mut || false).ok()?;
+            BinaryReader::default()
+                .extract_to_file(&path, None, index.offset(id).unwrap(), &target, &mut || false)
+                .ok()?;
             std::fs::read(&target).ok()
         };
         assert_eq!(decode("one").as_deref(), Some(&b"GHI"[..]));
@@ -314,7 +329,10 @@ mod tests {
         let mut reader = BinaryReader::default();
         let target = dir.join("out-zip");
         for (id, content) in [("т", b"DEF"), ("one", b"GHI"), ("т", b"DEF")] {
-            reader.extract(&zipped, Some("b.fb2"), index.offset(id).unwrap(), &target, &mut || false).ok().unwrap();
+            reader
+                .extract_to_file(&zipped, Some("b.fb2"), index.offset(id).unwrap(), &target, &mut || false)
+                .ok()
+                .unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), content);
         }
         std::fs::remove_dir_all(&dir).unwrap();

@@ -30,10 +30,20 @@ uses `FileKind` to tell which uploaded files are books.
   fragment starts on the page of the element with that id. The book language selects the
   hyphenation patterns. The manifest's style sheets apply to every document; a book with a
   style sheet that is missing or larger than 64 KiB is read without any.
-- FB2 (`Fb2Parser`), also from a zip archive: read once, front to back, with continuous page
-  numbers; every `<section>` starts a page; titles are centred and bold; `<lang>` selects the
-  hyphenation patterns. With `with_images` the pictures are decoded from their `<binary>`
-  elements and placed on the pages.
+- FB2 (`Fb2Source`), also from a zip archive: emits the document events, and `open` pairs it
+  with the `Paginator` (`LongBlocks::MovingMark`: a paragraph of more than 512 words is laid out
+  by its complete lines as its words come). Read once, front to back, with continuous page
+  numbers; every `<section>` starts a page and a chapter, named by its first `<title>`; titles
+  and subtitles are centred and bold, `<emphasis>` italic, `<strong>` bold; `<empty-line/>`,
+  titles, poems, stanzas, cites, epigraphs and annotations add empty lines; `<lang>` selects the
+  hyphenation patterns; only the first `<body>` is read. With `show_images` the pictures go to
+  the image sink of `open` (the book's `images` folder, converted for the page): their
+  `<binary>` is decoded only when a picture is not converted yet, and the paginator places them.
+  Each event carries its offset in the decoded text (UTF-8 without the byte order mark, as the
+  XML reader reads it); the source keeps the file open between batches (an archive entry cannot
+  be sought in) and frees its markup buffer. A read error, or markup that cannot be read, leaves
+  the source where it was: the next batch opens the book again and skips to the last markup
+  read. `should_abort` is polled every 256 elements and texts, and around each picture.
 - HTML and XHTML (`html::HtmlChapterParser`, also the chapter parser of EPUB): block and inline
   elements, lists, `pre`, hidden elements and tables left out (a table becomes
   `[Table omitted]`), pictures between blocks; a whole `.html` file takes its headings as
@@ -224,6 +234,13 @@ configuration and runs `nix develop -c just check`.
   byte on every batch. With one they agreed too, except where the old pages depended on the
   batch size (a batch that ended at a header, a quote line, a code fence or a rule kept the
   words of the next lines, which are dropped otherwise), which the paginator does not copy.
+- `tests/fb2_differential.rs` compares the FB2 pages of `Fb2Source` and the paginator with those
+  of `Fb2Parser`, the old FB2 filler (kept in `src/fb2/legacy.rs` until the comparison is
+  replaced by digests): every FB2 book of the test books (also inside archives) and 75 generated
+  books (every element, sections and titles in every arrangement, paragraphs around the 512-word
+  window, pictures in and between paragraphs, references, CDATA, broken markup, Windows-1251,
+  Arabic, 40 random mixtures; five of them also from an archive), in six layouts (three with
+  pictures) and four batch sizes.
 
 There are no snapshots of the zipped books; the tests compare them with the plain ones. The
 snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that

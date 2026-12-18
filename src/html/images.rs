@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
+use paperust_doc::{Image, ImageHandle, ImageSink, Picture, PictureBytes};
 use paperust_image::{BmpReader, ConvertConfig, ConvertError, convert_image};
 
 use crate::epub::{find_entry, folder_of, resolve};
@@ -70,6 +71,11 @@ pub(crate) enum Failure {
     Permanent,
     /// The card or the request to stop got in the way; the next layout tries again.
     Transient,
+}
+
+/// The converted picture named `hash` in the image folder `dir`.
+pub(crate) fn bmp_path(dir: &Path, hash: u64) -> PathBuf {
+    dir.join(format!("{hash:016x}.bmp"))
 }
 
 impl ImageCache {
@@ -158,7 +164,7 @@ impl ImageCache {
             return None;
         }
         let hash = fnv1a64(key);
-        let bmp = self.dir.join(format!("{hash:016x}.bmp"));
+        let bmp = bmp_path(&self.dir, hash);
         if bmp.exists() {
             self.consecutive_failures = 0;
             return Some(bmp);
@@ -230,7 +236,7 @@ impl ImageCache {
         })();
         let _ = fs::remove_file(&temp);
         let result = match converted {
-            Ok(()) => fs::rename(&part, self.dir.join(format!("{hash:016x}.bmp"))).map_err(|_| Failure::Transient),
+            Ok(()) => fs::rename(&part, bmp_path(&self.dir, hash)).map_err(|_| Failure::Transient),
             // The input is a complete copy on the card: running out of it means a cut-off image.
             Err(ConvertError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => Err(Failure::Permanent),
             Err(ConvertError::Io(_) | ConvertError::Aborted) => Err(Failure::Transient),
@@ -240,6 +246,46 @@ impl ImageCache {
             let _ = fs::remove_file(&part);
         }
         result
+    }
+}
+
+/// The image folder of a book as the [`ImageSink`] of its parser, for pages of one size: a
+/// picture is converted to fit them, and its handle is the hash that names its file
+/// ([`bmp_path`]).
+pub(crate) struct PageImages {
+    cache: ImageCache,
+    size: (u16, u16),
+}
+
+impl PageImages {
+    pub fn new(dir: PathBuf, size: (u16, u16)) -> Self {
+        Self { cache: ImageCache::new(dir), size }
+    }
+}
+
+impl ImageSink for PageImages {
+    fn picture(&mut self, key: &[u8], bytes: &mut dyn PictureBytes, should_abort: &mut dyn FnMut() -> bool) -> Picture {
+        let outcome = self.cache.image_with(key, self.size, should_abort, &mut |target, should_abort| {
+            let mut output = BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
+            bytes.write_to(&mut output, should_abort).map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Unsupported => {
+                    Failure::Permanent
+                }
+                _ => Failure::Transient,
+            })?;
+            output.flush().map_err(|_| Failure::Transient)
+        });
+        match outcome {
+            Outcome::Shown(image) => {
+                Picture::Shown(Image { handle: ImageHandle(fnv1a64(key)), width: image.width, height: image.height })
+            }
+            Outcome::Tiny => Picture::TooSmall,
+            Outcome::Missing => Picture::Missing,
+        }
+    }
+
+    fn start_part(&mut self) {
+        self.cache.start_part();
     }
 }
 

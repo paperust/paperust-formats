@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use paperust_fonts::Style;
-use paperust_formats::Fb2Parser;
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, PageElement, RenderConfig};
+use paperust_formats::{BookSource, Fb2Source};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, LongBlocks, Page, PageElement, Paginated, RenderConfig};
 use paperust_text::Codepoints;
 
 fn testdata(path: &str) -> PathBuf {
@@ -29,11 +29,22 @@ fn config() -> RenderConfig {
     }
 }
 
-fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, Fb2Parser) {
-    paginate_with(Fb2Parser::new(path, config()), first_batch)
+/// The parser of the reader for the book `entry` of the archive at `path`, or the file at `path`,
+/// with its pictures converted into the `images` folder of `work` if it is given.
+fn parser(path: &Path, entry: Option<&str>, work: Option<&Path>) -> Box<dyn ContentParser> {
+    let source = match entry {
+        Some(entry) => BookSource::zip_entry(path, entry),
+        None => BookSource::file(path),
+    };
+    let config = RenderConfig { show_images: work.is_some(), ..config() };
+    paperust_formats::open(&source, config, work.unwrap_or(Path::new("/nonexistent"))).unwrap()
 }
 
-fn paginate_with(mut parser: Fb2Parser, first_batch: u32) -> (Vec<Page>, Fb2Parser) {
+fn paginate(path: &Path, first_batch: u32) -> (Vec<Page>, Box<dyn ContentParser>) {
+    paginate_with(parser(path, None, None), first_batch)
+}
+
+fn paginate_with<P: ContentParser + ?Sized>(mut parser: Box<P>, first_batch: u32) -> (Vec<Page>, Box<P>) {
     let measure = FontMeasure::new(common::reader_family());
     let mut pages = Vec::new();
     let mut batch = first_batch;
@@ -72,7 +83,9 @@ fn dump(pages: &[Page]) -> String {
 fn fb2_pages_match_the_snapshot() {
     let (pages, parser) = paginate(&testdata("books/reference.fb2"), 5);
     common::assert_snapshot("reference.fb2.txt", &dump(&pages));
-    assert_eq!(parser.language(), Some("en"));
+    let fb2 = Paginated::new(Fb2Source::new(testdata("books/reference.fb2")), config());
+    let (_, fb2) = paginate_with(Box::new(fb2.with_long_blocks(LongBlocks::MovingMark)), 5);
+    assert_eq!(fb2.source().language(), Some("en"));
     // Every section starts on its own page; the chapter starts of the snapshot.
     let sections: Vec<(u32, &str)> = parser.sections().iter().map(|s| (s.page, s.title.as_str())).collect();
     assert_eq!(sections, [(0, "Lorem Ipsum"), (10, "Лорем ипсум долор"), (19, "Dolor Sit Amet")]);
@@ -105,13 +118,13 @@ fn many_scripts_pages_match_the_snapshot() {
 #[test]
 fn zipped_fb2_gives_the_same_pages() {
     let (plain, _) = paginate(&testdata("books/reference.fb2"), 5);
-    let zipped = Fb2Parser::new_zip_entry(testdata("books/reference.fb2.zip"), "reference.fb2", config());
-    let (from_zip, parser) = paginate_with(zipped, 5);
+    let zipped = parser(&testdata("books/reference.fb2.zip"), Some("reference.fb2"), None);
+    let (from_zip, zipped) = paginate_with(zipped, 5);
     assert!(from_zip == plain, "the archive must not change the pages");
-    assert_eq!(parser.progress().0, parser.progress().1, "the whole book was read");
+    assert_eq!(zipped.progress().0, zipped.progress().1, "the whole book was read");
     // A missing entry is refused.
     let measure = FontMeasure::new(common::reader_family());
-    let mut wrong = Fb2Parser::new_zip_entry(testdata("books/reference.fb2.zip"), "other.fb2", config());
+    let mut wrong = parser(&testdata("books/reference.fb2.zip"), Some("other.fb2"), None);
     assert!(!wrong.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
 }
 
@@ -235,7 +248,7 @@ fn oversized_markup_is_rejected() {
     // 300 KB of text without a single tag is over the event limit.
     let path = write_book("oversized", &format!("<section><p>{}</p></section>", "x".repeat(300_000)), "");
     let measure = FontMeasure::new(common::reader_family());
-    let mut parser = Fb2Parser::new(&path, config());
+    let mut parser = parser(&path, None, None);
     assert!(!parser.parse_pages(&measure, &mut |_| {}, 0, &mut || false));
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
@@ -274,13 +287,9 @@ fn dump_with_pictures(pages: &[Page]) -> String {
     out
 }
 
-fn picture_parser(path: &Path, entry: Option<&str>, dir: &Path) -> Fb2Parser {
-    let config = RenderConfig { show_images: true, ..config() };
-    let parser = match entry {
-        Some(entry) => Fb2Parser::new_zip_entry(path, entry, config),
-        None => Fb2Parser::new(path, config),
-    };
-    parser.with_images(dir.to_path_buf())
+/// The parser of the reader with pictures, converted into `work/images`.
+fn picture_parser(path: &Path, entry: Option<&str>, work: &Path) -> Box<dyn ContentParser> {
+    parser(path, entry, Some(work))
 }
 
 fn fresh_dir(name: &str) -> PathBuf {
@@ -334,7 +343,7 @@ fn pictures_are_placed_and_text_before_them_is_unchanged() {
     let sections: Vec<&str> = parser.sections().iter().map(|section| section.title.as_str()).collect();
     assert_eq!(sections, ["Кульпа Консекват", "More"]);
 
-    let mut files: Vec<String> = std::fs::read_dir(&dir)
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("images"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -373,7 +382,7 @@ fn file_names(mut pages: Vec<Page>) -> Vec<Page> {
 }
 
 /// Like [`paginate_with`], every batch of the same size.
-fn paginate_fixed(mut parser: Fb2Parser, batch: u32) -> (Vec<Page>, Fb2Parser) {
+fn paginate_fixed(mut parser: Box<dyn ContentParser>, batch: u32) -> (Vec<Page>, Box<dyn ContentParser>) {
     let measure = FontMeasure::new(common::reader_family());
     let mut pages = Vec::new();
     while parser.has_more_content() {
@@ -395,7 +404,8 @@ fn a_request_to_stop_ends_the_batch_at_a_picture() {
     });
     assert!(!finished);
     assert!(pages < 3, "stopped at the first picture, after {pages} pages");
-    let left: Vec<_> =
-        std::fs::read_dir(&dir).map(|dir| dir.flatten().map(|entry| entry.file_name()).collect()).unwrap_or_default();
+    let left: Vec<_> = std::fs::read_dir(dir.join("images"))
+        .map(|dir| dir.flatten().map(|entry| entry.file_name()).collect())
+        .unwrap_or_default();
     assert!(left.iter().all(|name| !name.to_string_lossy().starts_with(".tmp")), "{left:?}");
 }

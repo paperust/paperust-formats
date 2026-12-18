@@ -1,0 +1,1306 @@
+//! FictionBook 2 (`.fb2`), also inside a zip archive (`.fb2.zip`, `.fbz`), as document events.
+//!
+//! The file is read once, front to back. Every `<section>` but the first of the book starts a
+//! new page ([`Event::PageBreak`]) and a chapter ([`Event::ChapterStart`]), which the first
+//! `<title>` after it names ([`Event::TitleStart`]); a section that starts where its parent
+//! started is the same chapter. Titles and subtitles are centred and bold; `<emphasis>` and
+//! `<code>` are italic, `<strong>` bold; verses and text authors are left-aligned. An
+//! `<empty-line/>`, and the end of a title or subtitle, and the start and end of a poem, a stanza,
+//! a cite, an epigraph or an annotation add an empty line ([`Event::EmptyLine`]). The book's
+//! `<lang>` is the [`Event::Language`] of its text. Only the first `<body>` is read; the others
+//! hold notes. Elements nested deeper than [`MAX_DEPTH`] are skipped. A word is a run of its own,
+//! cut after [`MAX_WORD_BYTES`] bytes; the first Arabic word turns the rest of the book
+//! right-to-left. The paginator lays the events out with
+//! [`LongBlocks::MovingMark`](paperust_layout::LongBlocks) for long paragraphs.
+//!
+//! Pictures (`<image l:href="#id">`) are skipped unless [`Fb2Source::with_images`] gives an
+//! [`ImageSink`]: then their `<binary>` is decoded ([`crate::fb2_binary`]) when the sink needs
+//! it, and the picture becomes an [`Event::Image`] between blocks; one that cannot be shown is a
+//! `[Image]` or `[Image: alt]` placeholder ([`Event::Marker`]) in a centred block of its own. The
+//! paragraph a picture interrupts goes on in a new block after it.
+//!
+//! The element handling is a port of `Fb2Parser` of the C++ firmware, and its quirks are kept so
+//! that the pages stay those of the filler before the events: words outside a block are
+//! dropped; an empty block stays open and takes the words that come, in its style, also those
+//! outside a `<p>`; a word right before `</title>`, without white space, loses the bold of the
+//! title; a word right before a `<title>` is a word of that title. Unlike the C++ firmware, which cuts a book into one file per section first, this
+//! source reads the whole book, so pages are numbered through the book.
+//!
+//! The positions of the events are offsets in the decoded text: the file (or the entry of the
+//! archive) transcoded to UTF-8 without its byte order mark, as the XML reader reads it. A run is
+//! placed at the first byte of its word (a reference such as `&amp;` at its `&`), other events at
+//! the markup that makes them. Its progress counts the bytes of the file.
+//!
+//! [`Fb2Source`] keeps the file open between batches, as the filler before it did: an archive
+//! entry cannot be sought in, so reopening it would inflate the book from its start every
+//! batch. A pause frees the buffer of the markup, keeping only the rest of a text that a batch
+//! stopped in. A read error, or markup that cannot be read, leaves the source where it was: the
+//! next pull opens the book again and skips to the end of the last markup read (an error in the
+//! markup then comes again). `should_abort` ([`EventSource::next_event_or_abort`]) is polled once
+//! per [`EVENTS_PER_ABORT_CHECK`] elements and texts, and before and after a picture is
+//! converted; a stop there is an error of kind `Interrupted`, after which the next pull goes on.
+
+#[doc(hidden)]
+pub mod legacy;
+
+use std::io::{self, BufReader, Read};
+use std::path::PathBuf;
+
+use paperust_doc::{
+    Align, Block, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Located, Picture,
+    PictureBytes, Progress, Role, SourcePos,
+};
+use paperust_hyphen::Hyphenator;
+use paperust_text::{Codepoints, normalize_nfc};
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event as Xml};
+
+use crate::encoding::Encoding;
+use crate::fb2_binary::{BinaryIndex, BinaryReader};
+use crate::html::Failure;
+use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
+
+/// A run of this many bytes without whitespace is cut into separate words.
+pub const MAX_WORD_BYTES: usize = 200;
+/// Elements nested deeper than this are ignored.
+pub const MAX_DEPTH: i32 = 100;
+/// `should_abort` is polled once per this many elements and texts read.
+pub const EVENTS_PER_ABORT_CHECK: u32 = 256;
+const NO_DEPTH: i32 = i32::MAX;
+/// Longest language tag kept from the book description.
+const MAX_LANGUAGE_BYTES: usize = 32;
+/// Largest XML event (a tag or a run of text between tags) the source accepts. Embedded images
+/// are skipped before they reach this check; anything else of this size is not a book.
+const MAX_EVENT_BYTES: usize = 128 * 1024;
+/// Longest `alt` text of a picture shown in its placeholder.
+const MAX_ALT_BYTES: usize = 200;
+
+// A word, and a placeholder of `[Image: ` and an alt text and `]`, are a run of their own;
+// `normalize_nfc` never lengthens a word.
+const _: () = assert!(MAX_WORD_BYTES <= paperust_doc::MAX_RUN_BYTES);
+const _: () = assert!(MAX_ALT_BYTES + 9 <= paperust_doc::MAX_RUN_BYTES);
+
+/// Elements that hold one left-aligned line or paragraph.
+const PARAGRAPH_TAGS: [&[u8]; 2] = [b"v", b"text-author"];
+/// Elements set off from the text by an empty line before and after.
+const BLOCK_TAGS: [&[u8]; 5] = [b"poem", b"stanza", b"cite", b"epigraph", b"annotation"];
+
+fn local_name(name: &[u8]) -> &[u8] {
+    name.rsplit(|byte| *byte == b':').next().unwrap_or(name)
+}
+
+/// True if the first non-ASCII character of the word is Arabic.
+fn is_arabic_word(word: &[u8]) -> bool {
+    Codepoints::new(word)
+        .find(|cp| *cp >= 0x80)
+        .is_some_and(|cp| matches!(cp, 0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE))
+}
+
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "stopped")
+}
+
+/// An event waiting to be pulled.
+#[derive(Debug, Clone, Copy)]
+enum Ready {
+    /// The tag in `Fb2Source::language`.
+    Language,
+    Rtl,
+    BlockStart(Block),
+    BlockEnd,
+    /// The word in `Fb2Source::run`, glued to the one before.
+    Word(InlineStyle, bool),
+    /// The placeholder in `Fb2Source::marker`.
+    Marker,
+    /// A picture of this size, its handle in `Fb2Source::image`.
+    Image(u16, u16),
+    EmptyLine,
+    ChapterStart,
+    TitleStart,
+    TitleEnd,
+    PageBreak,
+}
+
+/// The most events one element makes: a picture in a paragraph that was laid out to its last
+/// word ends the word (its direction, its run) and the block, opens the placeholder's block,
+/// adds the placeholder, ends it, and opens the block the paragraph goes on in.
+const READY_SIZE: usize = 12;
+
+/// Events made by a step and not pulled yet, with their positions, in a ring that needs no heap.
+#[derive(Debug, Clone, Copy)]
+struct Queue {
+    items: [(Ready, u32); READY_SIZE],
+    head: u8,
+    len: u8,
+}
+
+impl Queue {
+    const EMPTY: Self = Self { items: [(Ready::BlockEnd, 0); READY_SIZE], head: 0, len: 0 };
+
+    fn push(&mut self, ready: Ready, at: u64) {
+        debug_assert!(usize::from(self.len) < READY_SIZE, "more events for one step than the queue holds");
+        self.items[(usize::from(self.head) + usize::from(self.len)) % READY_SIZE] =
+            (ready, SourcePos::at_offset(0, at).byte);
+        self.len = (self.len + 1).min(READY_SIZE as u8);
+    }
+
+    fn pop(&mut self) -> Option<(Ready, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.items[usize::from(self.head)];
+        self.head = ((usize::from(self.head) + 1) % READY_SIZE) as u8;
+        self.len -= 1;
+        Some(item)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn has_word(&self) -> bool {
+        (0..usize::from(self.len))
+            .any(|index| matches!(self.items[(usize::from(self.head) + index) % READY_SIZE].0, Ready::Word(..)))
+    }
+}
+
+/// The block that is open: its style, and whether a word went into it.
+#[derive(Debug, Clone, Copy)]
+struct Open {
+    block: Block,
+    words: bool,
+}
+
+/// A text being read word by word: `Fb2Source::text[start..end]`. Its byte `i` is at `at + i` of
+/// the decoded text, or, for the character of a reference, all of it at `at`.
+#[derive(Debug, Clone, Copy)]
+struct TextCursor {
+    start: usize,
+    end: usize,
+    at: u64,
+    reference: bool,
+}
+
+/// A picture of the body met, waiting for the next step, or for the next pull after a request to
+/// stop came before or after its conversion. The sink keeps what it converted, so a picture
+/// converted again is quickly done.
+#[derive(Debug)]
+struct PendingPicture {
+    href: Option<Vec<u8>>,
+    alt: Vec<u8>,
+    at: u64,
+    /// It was an empty element (`<image/>`): its end follows the picture.
+    then_end: bool,
+}
+
+type XmlReader = Reader<EventLimit<BufReader<Utf8Source>>>;
+
+/// The events of one FB2 book.
+pub struct Fb2Source {
+    path: PathBuf,
+    /// Name of the book inside the zip archive at `path`, if the book is in an archive.
+    entry: Option<String>,
+    reader: Option<XmlReader>,
+    open_elements: OpenElements,
+    started: bool,
+    ended: bool,
+    encoding: Encoding,
+    /// The decoded offset at which the reader started, and the end of the last markup read.
+    base: u64,
+    done: u64,
+    /// Bytes of the file read and its size, as of the last pull.
+    consumed: u64,
+    size: u64,
+    /// Elements and texts read, for the polls of `should_abort`.
+    xml_events: u32,
+    /// The markup being read; while `text` is set, the text being read.
+    buffer: Vec<u8>,
+    text: Option<TextCursor>,
+
+    // Position in the document, as the filler before the events kept it.
+    /// Text of the `<lang>` element while it is being read.
+    language_text: Option<Vec<u8>>,
+    /// The tag of the last `Language` event.
+    language: String,
+    rtl: bool,
+    depth: i32,
+    skip_until_depth: i32,
+    bold_until_depth: i32,
+    italic_until_depth: i32,
+    in_body: bool,
+    in_title: bool,
+    in_subtitle: bool,
+    body_count: u32,
+    first_section: bool,
+    open: Option<Open>,
+
+    /// The word being read, its position and whether it continues the word before.
+    word: Vec<u8>,
+    word_start: u64,
+    word_glued: bool,
+    /// The last word ended at a change of style, and nothing separated it from what follows.
+    after_style: bool,
+    /// The word lent as a run, the placeholder lent as a marker, the handle of a picture.
+    run: Vec<u8>,
+    marker: Vec<u8>,
+    image: ImageHandle,
+    ready: Queue,
+
+    /// Pictures: their sink, the binaries of the book once a picture needed them, and the
+    /// picture that a request to stop held back.
+    images: Option<Box<dyn ImageSink>>,
+    binaries: Option<BinaryIndex>,
+    /// The index could not be made (the card failed); it is not tried again by this source.
+    binaries_failed: bool,
+    binary_reader: BinaryReader,
+    picture: Option<Box<PendingPicture>>,
+}
+
+impl Fb2Source {
+    /// The events of the FB2 book at `path`.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            entry: None,
+            reader: None,
+            open_elements: OpenElements::default(),
+            started: false,
+            ended: false,
+            encoding: Encoding::Utf8,
+            base: 0,
+            done: 0,
+            consumed: 0,
+            size: 0,
+            xml_events: 0,
+            buffer: Vec::new(),
+            text: None,
+            language_text: None,
+            language: String::new(),
+            rtl: false,
+            depth: 0,
+            skip_until_depth: NO_DEPTH,
+            bold_until_depth: NO_DEPTH,
+            italic_until_depth: NO_DEPTH,
+            in_body: false,
+            in_title: false,
+            in_subtitle: false,
+            body_count: 0,
+            first_section: true,
+            open: None,
+            word: Vec::new(),
+            word_start: 0,
+            word_glued: false,
+            after_style: false,
+            run: Vec::new(),
+            marker: Vec::new(),
+            image: ImageHandle(0),
+            ready: Queue::EMPTY,
+            images: None,
+            binaries: None,
+            binaries_failed: false,
+            binary_reader: BinaryReader::default(),
+            picture: None,
+        }
+    }
+
+    /// The events of the FB2 book stored as `entry` in the zip archive at `path`.
+    pub fn new_zip_entry(path: impl Into<PathBuf>, entry: impl Into<String>) -> Self {
+        Self { entry: Some(entry.into()), ..Self::new(path) }
+    }
+
+    /// Hands the pictures of the book to `sink`; without one they are skipped.
+    pub fn with_images(mut self, sink: Box<dyn ImageSink>) -> Self {
+        self.images = Some(sink);
+        self
+    }
+
+    /// The hyphenation language of the book's `<lang>`, once its description has been read.
+    pub fn language(&self) -> Option<&'static str> {
+        Hyphenator::for_language(&self.language).language()
+    }
+
+    fn style(&self) -> InlineStyle {
+        InlineStyle { bold: self.bold_until_depth < NO_DEPTH, italic: self.italic_until_depth < NO_DEPTH }
+    }
+
+    /// Opens the book; after an error, again, and skips to the end of the last markup read.
+    fn open(&mut self) -> io::Result<()> {
+        let source = open_book_source(&self.path, self.entry.as_deref())?;
+        let (encoding, size) = (source.encoding(), source.progress().1);
+        let mut input = BufReader::new(source);
+        if self.started {
+            let skipped = io::copy(&mut (&mut input).take(self.done), &mut io::sink())?;
+            if skipped != self.done {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "the book changed while it was read"));
+            }
+        }
+        (self.encoding, self.size, self.consumed) = (encoding, size, input.get_ref().progress().0);
+        self.reader = Some(document_reader(EventLimit::new(input, MAX_EVENT_BYTES)));
+        self.open_elements = OpenElements::default();
+        self.base = self.done;
+        self.started = true;
+        Ok(())
+    }
+
+    fn position(&self) -> u64 {
+        self.base + self.reader.as_ref().map_or(0, Reader::buffer_position)
+    }
+
+    fn update_progress(&mut self) {
+        if let Some(reader) = &self.reader {
+            self.consumed = reader.get_ref().inner().get_ref().progress().0;
+        }
+    }
+
+    /// One step of reading: a word of a text, a picture, or an element. Queues the events it
+    /// makes. After an error the reader is dropped, so that the next pull opens the book again.
+    fn step(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        if self.picture.is_some() {
+            return self.picture_step(should_abort);
+        }
+        if self.text.is_some() {
+            self.text_step();
+            return Ok(());
+        }
+        if self.reader.is_none() {
+            self.open()?;
+        }
+        self.xml_events = self.xml_events.wrapping_add(1);
+        if self.xml_events.is_multiple_of(EVENTS_PER_ABORT_CHECK) && should_abort() {
+            return Err(interrupted());
+        }
+        let read = self.read_markup();
+        self.update_progress();
+        if read.is_err() {
+            self.reader = None;
+        }
+        read
+    }
+
+    fn read_markup(&mut self) -> io::Result<()> {
+        let Some(reader) = self.reader.as_mut() else { return Ok(()) };
+        // The content of skipped elements, typically a base64 image of hundreds of kilobytes, is
+        // discarded straight from the input instead of being collected.
+        if self.skip_until_depth < self.depth {
+            self.base += skip_text(reader.get_mut().inner_mut())?;
+        }
+        reader.get_mut().refill(MAX_EVENT_BYTES);
+        let at = self.base + reader.buffer_position();
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.clear();
+        // A text, as the address and length of its bytes in the buffer and its position, or the
+        // character of a reference.
+        let (mut text, mut reference) = (None, None);
+        let read = reader.read_event_into(&mut buffer).map_err(io::Error::other).map(|event| {
+            self.done = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
+            if !self.open_elements.track(&event) {
+                // Frees the reader's stack of open names; see `restart`.
+                if let Some(reader) = self.reader.take() {
+                    self.base = self.done;
+                    self.reader = Some(restart(reader));
+                }
+                self.open_elements = OpenElements::default();
+            }
+            let range = |bytes: &[u8]| (bytes.as_ptr() as usize, bytes.len());
+            match event {
+                Xml::Eof => self.end_of_book(),
+                Xml::Start(element) => {
+                    self.after_style &= is_style(element.name().as_ref().as_bytes());
+                    self.on_start(&element, at, false);
+                }
+                Xml::End(element) => {
+                    self.after_style &= is_style(element.name().as_ref().as_bytes());
+                    self.on_end(element.name().as_ref().as_bytes(), at);
+                }
+                Xml::Empty(element) => {
+                    self.after_style &= is_style(element.name().as_ref().as_bytes());
+                    // The end of a picture comes after its events.
+                    if !self.on_start(&element, at, true) {
+                        self.on_end(element.name().as_ref().as_bytes(), at);
+                    }
+                }
+                Xml::Text(content) => text = Some((range(content.as_bytes()), at)),
+                // The buffer holds the whole section, from its `<`.
+                Xml::CData(content) => text = Some((range(content.as_bytes()), at)),
+                Xml::GeneralRef(name) => reference = reference_char(name.as_bytes()),
+                _ => {}
+            }
+        });
+        self.buffer = buffer;
+        // The text is a slice of the buffer: `read_event_into` appends the event to it.
+        let text = text.and_then(|((address, len), at)| {
+            let start = address.checked_sub(self.buffer.as_ptr() as usize)?;
+            (start + len <= self.buffer.len()).then_some((start, start + len, at))
+        });
+        if let Some((start, end, at)) = text {
+            self.on_text(start, end, at, false);
+        }
+        if let Some(ch) = reference {
+            self.buffer.clear();
+            self.buffer.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            self.on_text(0, self.buffer.len(), at, true);
+        }
+        read
+    }
+
+    fn end_of_book(&mut self) {
+        let at = self.position();
+        self.finish_block(at);
+        // An empty block that is still open ends with the book.
+        if self.open.take().is_some() {
+            self.ready.push(Ready::BlockEnd, at);
+        }
+        self.ended = true;
+        self.update_progress();
+        self.reader = None;
+        self.buffer = Vec::new();
+    }
+
+    /// Moves the collected word into the open block; without a block the word is dropped.
+    fn flush_word(&mut self) {
+        let Some(open) = self.open.as_mut() else {
+            self.word.clear();
+            return;
+        };
+        if self.word.is_empty() {
+            return;
+        }
+        open.words = true;
+        // The word of a run is lent from `run`: one at a time.
+        debug_assert!(!self.ready.has_word(), "two words in one step");
+        std::mem::swap(&mut self.word, &mut self.run);
+        self.word.clear();
+        normalize_nfc(&mut self.run);
+        if !self.rtl && is_arabic_word(&self.run) {
+            self.rtl = true;
+            self.ready.push(Ready::Rtl, self.word_start);
+        }
+        let style = self.style();
+        self.ready.push(Ready::Word(style, self.word_glued), self.word_start);
+    }
+
+    /// Ends the word at a change of style; a word after it, without white space between, is glued.
+    fn flush_word_at_style(&mut self) {
+        let had_word = !self.word.is_empty();
+        self.flush_word();
+        if had_word && self.open.is_some() {
+            self.after_style = true;
+        }
+    }
+
+    /// Opens a block of `block`'s style: an empty block open now takes the style instead.
+    fn start_text_block(&mut self, block: Block, at: u64) {
+        match self.open {
+            Some(open) if !open.words => {
+                if open.block != block {
+                    self.ready.push(Ready::BlockEnd, at);
+                    self.ready.push(Ready::BlockStart(block), at);
+                }
+                self.open = Some(Open { block, words: false });
+                return;
+            }
+            Some(_) => self.make_pages(at),
+            None => {}
+        }
+        self.ready.push(Ready::BlockStart(block), at);
+        self.open = Some(Open { block, words: false });
+    }
+
+    /// Ends the open block if it has words; an empty block stays open.
+    fn make_pages(&mut self, at: u64) {
+        if self.open.is_none_or(|open| !open.words) {
+            return;
+        }
+        self.flush_word();
+        self.ready.push(Ready::BlockEnd, at);
+        self.open = None;
+    }
+
+    fn finish_block(&mut self, at: u64) {
+        self.flush_word();
+        self.make_pages(at);
+    }
+
+    /// The paragraph style of a `<p>`: centred in a title or subtitle.
+    fn paragraph_block(&self) -> Block {
+        if self.in_title {
+            Block { role: Role::Heading(1), align: Align::Center }
+        } else if self.in_subtitle {
+            Block { role: Role::Heading(2), align: Align::Center }
+        } else {
+            Block::PARAGRAPH
+        }
+    }
+
+    /// An element starts. Returns true if it is a picture that waits for the next step, and the
+    /// end of an `empty` element comes after it.
+    fn on_start(&mut self, element: &BytesStart, at: u64, empty: bool) -> bool {
+        let name = element.name();
+        let name = local_name(name.as_ref().as_bytes());
+        if self.depth >= MAX_DEPTH || self.skip_until_depth < self.depth {
+            self.depth += 1;
+            return false;
+        }
+        if name == b"binary" {
+            self.skip_until_depth = self.depth;
+            self.depth += 1;
+            return false;
+        }
+        if name == b"body" {
+            self.body_count += 1;
+            // Only the first body is the book; the others hold notes.
+            self.in_body = self.body_count == 1;
+            self.depth += 1;
+            return false;
+        }
+        if !self.in_body {
+            if name == b"lang" && self.body_count == 0 {
+                self.language_text = Some(Vec::new());
+            }
+            self.depth += 1;
+            return false;
+        }
+
+        let mut picture = false;
+        match name {
+            b"section" => {
+                if !self.first_section {
+                    self.finish_block(at);
+                    self.ready.push(Ready::ChapterStart, at);
+                    self.ready.push(Ready::PageBreak, at);
+                } else {
+                    self.ready.push(Ready::ChapterStart, at);
+                }
+                self.first_section = false;
+                if let Some(images) = self.images.as_mut() {
+                    images.start_part();
+                }
+            }
+            b"title" | b"subtitle" => {
+                if name == b"title" {
+                    self.in_title = true;
+                    // The first title after a section start names the section; a word that
+                    // comes right before the title, without white space, is a word of it.
+                    let word = !self.word.is_empty() && self.open.is_some();
+                    self.ready.push(Ready::TitleStart, if word { self.word_start } else { at });
+                } else {
+                    self.in_subtitle = true;
+                }
+                self.bold_until_depth = self.bold_until_depth.min(self.depth);
+                self.finish_block(at);
+                let role = Role::Heading(if name == b"title" { 1 } else { 2 });
+                self.start_text_block(Block { role, align: Align::Center }, at);
+            }
+            b"p" => {
+                if self.open.is_none() {
+                    self.start_text_block(self.paragraph_block(), at);
+                }
+            }
+            b"emphasis" | b"code" => {
+                self.flush_word_at_style();
+                self.italic_until_depth = self.italic_until_depth.min(self.depth);
+            }
+            b"strong" => {
+                self.flush_word_at_style();
+                self.bold_until_depth = self.bold_until_depth.min(self.depth);
+            }
+            b"image" => picture = self.on_image(element, at, empty),
+            b"empty-line" => {
+                self.finish_block(at);
+                self.ready.push(Ready::EmptyLine, at);
+            }
+            _ if PARAGRAPH_TAGS.contains(&name) => {
+                if self.open.is_none() {
+                    self.start_text_block(Block { role: Role::Paragraph, align: Align::Left }, at);
+                }
+            }
+            _ if BLOCK_TAGS.contains(&name) => {
+                self.finish_block(at);
+                self.ready.push(Ready::EmptyLine, at);
+            }
+            _ => {}
+        }
+        self.depth += 1;
+        picture
+    }
+
+    fn on_end(&mut self, name: &[u8], at: u64) {
+        let name = local_name(name);
+        if matches!(name, b"emphasis" | b"code" | b"strong") {
+            self.flush_word_at_style();
+        }
+        self.depth -= 1;
+        if self.depth <= self.bold_until_depth {
+            self.bold_until_depth = NO_DEPTH;
+        }
+        if self.depth <= self.italic_until_depth {
+            self.italic_until_depth = NO_DEPTH;
+        }
+        if self.skip_until_depth == self.depth {
+            self.skip_until_depth = NO_DEPTH;
+            return;
+        }
+        if !self.in_body {
+            if name == b"lang"
+                && let Some(language) = self.language_text.take()
+            {
+                self.language = String::from_utf8_lossy(&language).trim().to_string();
+                self.ready.push(Ready::Language, at);
+            }
+            return;
+        }
+
+        match name {
+            b"body" => self.in_body = false,
+            b"title" | b"subtitle" => {
+                if name == b"title" {
+                    // The last word, while it still counts as part of the title.
+                    self.flush_word();
+                    self.in_title = false;
+                    self.ready.push(Ready::TitleEnd, at);
+                } else {
+                    self.in_subtitle = false;
+                }
+                self.finish_block(at);
+                self.ready.push(Ready::EmptyLine, at);
+            }
+            b"p" => self.finish_block(at),
+            _ if PARAGRAPH_TAGS.contains(&name) => self.finish_block(at),
+            _ if BLOCK_TAGS.contains(&name) => {
+                self.finish_block(at);
+                self.ready.push(Ready::EmptyLine, at);
+            }
+            _ => {}
+        }
+    }
+
+    /// A text of the markup: `buffer[start..end]`, at `at` (see [`TextCursor`]).
+    fn on_text(&mut self, start: usize, end: usize, at: u64, reference: bool) {
+        if self.skip_until_depth < self.depth {
+            return;
+        }
+        if !self.in_body {
+            if let Some(language) = self.language_text.as_mut() {
+                let text = &self.buffer[start..end];
+                let room = MAX_LANGUAGE_BYTES.saturating_sub(language.len());
+                language.extend_from_slice(&text[..text.len().min(room)]);
+            }
+            return;
+        }
+        self.text = Some(TextCursor { start, end, at, reference });
+    }
+
+    /// Reads the bytes of the text until a word is ready or the text ends.
+    fn text_step(&mut self) {
+        let Some(mut text) = self.text else { return };
+        while text.start < text.end && self.ready.is_empty() {
+            let index = text.start;
+            let byte = self.buffer[index];
+            text.start += 1;
+            let is_space = matches!(byte, b' ' | b'\r' | b'\n' | b'\t');
+            if (is_space && !self.word.is_empty()) || self.word.len() >= MAX_WORD_BYTES {
+                self.flush_word();
+            }
+            if is_space {
+                self.after_style = false;
+            } else {
+                if self.word.is_empty() {
+                    self.word_start = if text.reference { text.at } else { text.at + index as u64 };
+                    self.word_glued = self.after_style;
+                }
+                self.word.push(byte);
+            }
+        }
+        self.text = (text.start < text.end).then_some(text);
+    }
+
+    /// A picture in the body: shown, or a placeholder, between the blocks. The paragraph it
+    /// interrupts goes on in a new block after it. Returns true if the picture waits for the
+    /// next step ([`Fb2Source::picture_step`]); without an image sink it is skipped.
+    fn on_image(&mut self, element: &BytesStart, at: u64, then_end: bool) -> bool {
+        if self.images.is_none() {
+            return false;
+        }
+        let mut href = None;
+        let mut alt = Vec::new();
+        for attribute in element.attributes().with_checks(false).flatten() {
+            let key = attribute.key.as_ref();
+            match local_name(key.as_bytes()) {
+                b"href" => href = Some(crate::html::attribute_text(attribute.value.as_bytes(), MAX_ALT_BYTES + 1)),
+                b"alt" => alt = crate::html::attribute_text(attribute.value.as_bytes(), MAX_ALT_BYTES),
+                _ => {}
+            }
+        }
+        self.picture = Some(Box::new(PendingPicture { href, alt, at, then_end }));
+        true
+    }
+
+    /// Converts the waiting picture and makes its events. A request to stop before or after the
+    /// conversion keeps it waiting.
+    fn picture_step(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        let Some(picture) = self.picture.as_ref() else { return Ok(()) };
+        // Conversion can take seconds: a request to stop is honoured before and after.
+        if should_abort() {
+            return Err(interrupted());
+        }
+        let outcome = match picture.href.as_deref().and_then(|href| href.strip_prefix(b"#")) {
+            Some(id) if !id.is_empty() && id.len() <= MAX_ALT_BYTES => {
+                let id = String::from_utf8_lossy(id).into_owned();
+                let key = format!("#{id}");
+                let mut bytes = Binary {
+                    path: &self.path,
+                    entry: self.entry.as_deref(),
+                    encoding: self.encoding,
+                    binaries: &mut self.binaries,
+                    failed: &mut self.binaries_failed,
+                    reader: &mut self.binary_reader,
+                    id: &id,
+                };
+                match self.images.as_mut() {
+                    Some(images) => images.picture(key.as_bytes(), &mut bytes, should_abort),
+                    None => Picture::Missing,
+                }
+            }
+            // Only pictures of the book itself are shown.
+            _ => Picture::Missing,
+        };
+        // A conversion that a stop cut short may have failed for it.
+        if should_abort() {
+            return Err(interrupted());
+        }
+        let Some(picture) = self.picture.take() else { return Ok(()) };
+        let (at, then_end) = (picture.at, picture.then_end);
+        self.place_picture(*picture, outcome);
+        if then_end {
+            self.on_end(b"image", at);
+        }
+        Ok(())
+    }
+
+    fn place_picture(&mut self, picture: PendingPicture, outcome: Picture) {
+        let at = picture.at;
+        let shown = match outcome {
+            Picture::Shown(image) => Some(image),
+            Picture::Missing => None,
+            Picture::TooSmall => return,
+        };
+        // The text before the picture is laid out first.
+        self.flush_word();
+        let resume = self.open.take();
+        if resume.is_some() {
+            // A block with words is laid out with its spacing; an empty one goes without trace.
+            self.ready.push(Ready::BlockEnd, at);
+        }
+        match shown {
+            Some(Image { handle, width, height }) => {
+                self.image = handle;
+                self.ready.push(Ready::Image(width, height), at);
+            }
+            None => {
+                self.marker.clear();
+                self.marker.extend_from_slice(b"[Image");
+                if !picture.alt.is_empty() {
+                    self.marker.extend_from_slice(b": ");
+                    self.marker.extend_from_slice(&picture.alt);
+                }
+                self.marker.push(b']');
+                self.ready.push(Ready::BlockStart(Block { role: Role::Paragraph, align: Align::Center }), at);
+                self.ready.push(Ready::Marker, at);
+                self.ready.push(Ready::BlockEnd, at);
+            }
+        }
+        if let Some(open) = resume {
+            self.ready.push(Ready::BlockStart(open.block), at);
+            self.open = Some(Open { block: open.block, words: false });
+        }
+    }
+
+    fn lend(&self, ready: Ready, at: u32) -> Located<'_> {
+        let event = match ready {
+            Ready::Language => Event::Language(&self.language),
+            Ready::Rtl => Event::Direction(Direction::Rtl),
+            Ready::BlockStart(block) => Event::BlockStart(block),
+            Ready::BlockEnd => Event::BlockEnd,
+            Ready::Word(style, glue) => Event::Run { text: &self.run, style, glue },
+            Ready::Marker => Event::Marker { text: &self.marker, style: InlineStyle::ITALIC },
+            Ready::Image(width, height) => Event::Image(Image { handle: self.image, width, height }),
+            Ready::EmptyLine => Event::EmptyLine,
+            Ready::ChapterStart => Event::ChapterStart,
+            Ready::TitleStart => Event::TitleStart,
+            Ready::TitleEnd => Event::TitleEnd,
+            Ready::PageBreak => Event::PageBreak,
+        };
+        Located { pos: SourcePos::new(0, at), event }
+    }
+}
+
+/// True for the elements that change the style of the words: a word they cut is glued.
+fn is_style(name: &[u8]) -> bool {
+    matches!(local_name(name), b"emphasis" | b"code" | b"strong")
+}
+
+/// The bytes of a `<binary>` of the book, decoded only when the image sink asks for them.
+struct Binary<'a> {
+    path: &'a std::path::Path,
+    entry: Option<&'a str>,
+    encoding: Encoding,
+    binaries: &'a mut Option<BinaryIndex>,
+    failed: &'a mut bool,
+    reader: &'a mut BinaryReader,
+    id: &'a str,
+}
+
+impl PictureBytes for Binary<'_> {
+    fn write_to(&mut self, out: &mut dyn io::Write, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
+        if self.binaries.is_none() {
+            if *self.failed {
+                return Err(io::Error::other("the pictures of the book cannot be found"));
+            }
+            match BinaryIndex::build(self.path, self.entry, self.encoding, should_abort) {
+                Ok(index) => *self.binaries = Some(index),
+                Err(error) => {
+                    // A stop is not a failure: the next layout builds the index.
+                    *self.failed = error.kind() != io::ErrorKind::Interrupted;
+                    return Err(io::Error::other(error));
+                }
+            }
+        }
+        let offset = self.binaries.as_ref().and_then(|index| index.offset(self.id));
+        let Some(offset) = offset else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "no such picture in the book"));
+        };
+        self.reader.extract(self.path, self.entry, offset, out, should_abort).map_err(|failure| match failure {
+            Failure::Permanent => io::Error::new(io::ErrorKind::InvalidData, "the picture is damaged"),
+            Failure::Transient => io::Error::other("the picture cannot be read now"),
+        })
+    }
+}
+
+impl EventSource for Fb2Source {
+    fn next_event(&mut self) -> io::Result<Option<Located<'_>>> {
+        self.next_event_or_abort(&mut || false)
+    }
+
+    fn next_event_or_abort(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<Option<Located<'_>>> {
+        loop {
+            if let Some((ready, at)) = self.ready.pop() {
+                return Ok(Some(self.lend(ready, at)));
+            }
+            if self.ended {
+                return Ok(None);
+            }
+            self.step(should_abort)?;
+        }
+    }
+
+    fn pause(&mut self) {
+        match self.text {
+            // The rest of a text a batch stopped in waits, as small as it is.
+            Some(text) if !text.reference && text.start > 0 => {
+                self.buffer.drain(..text.start);
+                self.buffer.shrink_to_fit();
+                self.text =
+                    Some(TextCursor { start: 0, end: text.end - text.start, at: text.at + text.start as u64, ..text });
+            }
+            Some(_) => self.buffer.shrink_to_fit(),
+            None => self.buffer = Vec::new(),
+        }
+        if self.word.is_empty() {
+            self.word = Vec::new();
+        }
+        // A word or a placeholder waiting in the queue is lent from its buffer.
+        if self.ready.is_empty() {
+            self.run = Vec::new();
+            self.marker = Vec::new();
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        Progress { done: self.consumed, total: self.size }
+    }
+}
+
+/// The character of an entity or character reference (`amp`, `#160`, `#xA0`): the predefined
+/// XML entities and `nbsp`.
+pub(crate) fn reference_char(name: &[u8]) -> Option<char> {
+    match name {
+        b"lt" => Some('<'),
+        b"gt" => Some('>'),
+        b"amp" => Some('&'),
+        b"apos" => Some('\''),
+        b"quot" => Some('"'),
+        b"nbsp" => Some('\u{A0}'),
+        _ => name.strip_prefix(b"#").and_then(|number| {
+            let number = std::str::from_utf8(number).ok()?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code)
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("paperust-fb2-source-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An event as text, with its position.
+    fn show(located: &Located) -> String {
+        let shown = match located.event {
+            Event::Language(tag) => format!("lang {tag}"),
+            Event::Direction(direction) => format!("{direction:?}"),
+            Event::BlockStart(block) => format!("<{:?} {:?}>", block.role, block.align),
+            Event::Run { text, style, glue } => {
+                let marks = match (style.bold, style.italic) {
+                    (true, true) => "***",
+                    (true, false) => "**",
+                    (false, true) => "*",
+                    (false, false) => "",
+                };
+                format!("{}{marks}{}{marks}", if glue { "+" } else { "" }, String::from_utf8_lossy(text))
+            }
+            Event::Marker { text, .. } => format!("marker {}", String::from_utf8_lossy(text)),
+            Event::Image(image) => format!("image {:x} {}x{}", image.handle.0, image.width, image.height),
+            Event::BlockEnd => "</>".to_string(),
+            other => format!("{other:?}"),
+        };
+        format!("{}:{shown}", located.pos.byte)
+    }
+
+    /// The events of `source` to its end, pausing after every `pause_every` of them, with the
+    /// checks every pull must pass.
+    fn drain(source: &mut Fb2Source, pause_every: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut last = 0;
+        while let Some(located) = source.next_event().unwrap() {
+            assert!(located.pos.byte >= last, "positions go forward: {} after {last}", show(&located));
+            last = located.pos.byte;
+            if let Event::Run { text, .. } | Event::Marker { text, .. } = located.event {
+                assert!(text.len() <= paperust_doc::MAX_RUN_BYTES);
+            }
+            out.push(show(&located));
+            if out.len().is_multiple_of(pause_every) {
+                source.pause();
+            }
+        }
+        out
+    }
+
+    fn write(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let path = dir.join("book.fb2");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn events(name: &str, bytes: &[u8], pause_every: usize) -> Vec<String> {
+        let dir = scratch(name);
+        let mut source = Fb2Source::new(write(&dir, bytes));
+        let out = drain(&mut source, pause_every);
+        assert_eq!(source.progress(), Progress { done: bytes.len() as u64, total: bytes.len() as u64 });
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
+    }
+
+    /// Pulls events until one ends with `until`.
+    fn pull_until(source: &mut Fb2Source, until: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some(located) = source.next_event().unwrap() {
+            out.push(show(&located));
+            if out.last().is_some_and(|shown| shown.ends_with(until)) {
+                break;
+            }
+        }
+        out
+    }
+
+    const BOOK: &str = "<FictionBook><description><lang> en </lang></description><body>\
+        <section><title><p>One <emphasis>two</emphasis></p></title><p>a&amp;b <![CDATA[c d]]>e</p>\
+        <empty-line/><poem><v>verse</v></poem></section><section><section><p>x<strong>y</strong></p>\
+        <image l:href=\"#pic\"/></section></section></body><body><p>note</p></body></FictionBook>";
+
+    #[test]
+    fn events_and_positions() {
+        let expected = [
+            "36:lang en",
+            "63:ChapterStart",
+            "72:TitleStart",
+            "72:<Heading(1) Center>",
+            "82:**One**",
+            "96:***two***",
+            "110:</>",
+            "114:TitleEnd",
+            "114:EmptyLine",
+            "122:<Paragraph Default>",
+            // A reference is placed at its `&`, the text of a CDATA section at its first byte;
+            // a word goes on after the section.
+            "125:a&b",
+            "142:c",
+            "144:de",
+            "149:</>",
+            "153:EmptyLine",
+            "166:EmptyLine",
+            "172:<Paragraph Left>",
+            "175:verse",
+            "180:</>",
+            "184:EmptyLine",
+            // A section that starts a section is the same chapter: the paginator joins them.
+            "201:ChapterStart",
+            "201:PageBreak",
+            "210:ChapterStart",
+            "210:PageBreak",
+            "219:<Paragraph Default>",
+            // A word cut by a change of style goes on glued.
+            "222:x",
+            "231:+**y**",
+            "241:</>",
+        ];
+        let events = events("events", BOOK.as_bytes(), usize::MAX);
+        assert_eq!(events, expected);
+        // Pausing after every event changes nothing.
+        assert_eq!(super::tests::events("paused", BOOK.as_bytes(), 1), expected);
+    }
+
+    #[test]
+    fn words_are_cut_and_positions_count_decoded_bytes() {
+        // Windows-1251 "Лорем": two bytes a letter once decoded.
+        let mut book =
+            b"<?xml version=\"1.0\" encoding=\"windows-1251\"?><FictionBook><body><p>\xCB\xEE\xF0\xE5\xEC ".to_vec();
+        book.extend(std::iter::repeat_n(b'x', 450));
+        book.extend_from_slice(b"</p></body></FictionBook>");
+        let events = events("cut", &book, 3);
+        let words: Vec<_> = events.iter().filter(|event| event.contains("xx") || event.contains("Лорем")).collect();
+        let start = 67;
+        assert_eq!(*words[0], format!("{start}:Лорем"));
+        assert_eq!(*words[1], format!("{}:{}", start + 11, "x".repeat(200)));
+        assert_eq!(*words[2], format!("{}:{}", start + 211, "x".repeat(200)));
+        assert_eq!(*words[3], format!("{}:{}", start + 411, "x".repeat(50)));
+    }
+
+    /// A folder at the book's path: it opens, but cannot be read.
+    fn unreadable(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+    }
+
+    #[test]
+    fn a_read_error_leaves_the_source_where_it_was() {
+        let expected = events("unbroken", BOOK.as_bytes(), usize::MAX);
+        let dir = scratch("unreadable");
+        let path = write(&dir, BOOK.as_bytes());
+        let mut source = Fb2Source::new(&path);
+        let mut got = Vec::new();
+        // Before the first byte is read, in the middle of a text and after markup.
+        for until in ["", "114:EmptyLine", "a&b", "180:</>", "+**y**"] {
+            if !until.is_empty() {
+                got.extend(pull_until(&mut source, until));
+            }
+            source.pause();
+            unreadable(&path);
+            // The open book reads on: an error comes only once the book is opened again.
+            source.reader = None;
+            for _ in 0..2 {
+                let next = source.next_event().map(|event| event.map(|located| show(&located)));
+                assert!(next.is_err(), "{until}: {next:?}");
+            }
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, BOOK).unwrap();
+        }
+        got.extend(drain(&mut source, usize::MAX));
+        assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_book_that_got_shorter_is_an_error_at_every_pull() {
+        let dir = scratch("shorter");
+        let path = write(&dir, BOOK.as_bytes());
+        let mut source = Fb2Source::new(&path);
+        pull_until(&mut source, "180:</>");
+        source.pause();
+        std::fs::write(&path, &BOOK[..100]).unwrap();
+        source.reader = None;
+        for _ in 0..2 {
+            let next = source.next_event().map(|event| event.map(|located| show(&located)));
+            let Err(error) = next else { panic!("an error, at every pull: {next:?}") };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn broken_markup_fails_again_where_it_is() {
+        let book = "<FictionBook><body><p>one two</p><p a=\"b>x</p></body></FictionBook>";
+        let dir = scratch("broken");
+        let mut source = Fb2Source::new(write(&dir, book.as_bytes()));
+        assert_eq!(pull_until(&mut source, "two").last().map(String::as_str), Some("26:two"));
+        assert_eq!(pull_until(&mut source, "</>").last().map(String::as_str), Some("29:</>"));
+        for _ in 0..3 {
+            assert!(source.next_event().is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn skipped_markup_is_stopped_as_often_as_it_is_read() {
+        // Thousands of elements outside the body, and binaries: nothing to show for a long time.
+        let book = format!(
+            "<FictionBook><description>{}</description><body><p>last</p></body>{}</FictionBook>",
+            "<a>b</a>".repeat(5_000),
+            "<binary id=\"x\">QUJD</binary>".repeat(1_000)
+        );
+        let dir = scratch("skipped");
+        let mut source = Fb2Source::new(write(&dir, book.as_bytes()));
+        let mut polls = 0u32;
+        let mut stops = 0;
+        let mut got = Vec::new();
+        loop {
+            // Every fourth poll stops the pull; the next pull goes on.
+            let result = source.next_event_or_abort(&mut || {
+                polls += 1;
+                polls.is_multiple_of(4)
+            });
+            match result {
+                Ok(Some(located)) => got.push(show(&located)),
+                Ok(None) => break,
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                    stops += 1;
+                }
+            }
+        }
+        // A binary is its start and its end: its text is skipped without an event.
+        let markup = 5_000 * 3 + 1_000 * 2;
+        assert!(polls as usize >= markup / EVENTS_PER_ABORT_CHECK as usize, "{polls} polls");
+        assert!(stops > 0);
+        assert!(got.iter().any(|event| event.ends_with(":last")), "{got:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Bytes for the sink: everything the picture had, or the error it gave.
+    struct Sink {
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl ImageSink for Sink {
+        fn picture(
+            &mut self,
+            key: &[u8],
+            bytes: &mut dyn PictureBytes,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Picture {
+            let mut data = Vec::new();
+            let result = bytes.write_to(&mut data, should_abort);
+            let key = String::from_utf8_lossy(key).into_owned();
+            self.log.borrow_mut().push(format!("{key} {:?} {}", result.as_ref().map_err(io::Error::kind), data.len()));
+            match (key.as_str(), result) {
+                ("#tiny", Ok(())) => Picture::TooSmall,
+                (_, Ok(())) => Picture::Shown(Image { handle: ImageHandle(data.len() as u64), width: 10, height: 20 }),
+                (_, Err(_)) => Picture::Missing,
+            }
+        }
+
+        fn start_part(&mut self) {
+            self.log.borrow_mut().push("part".into());
+        }
+    }
+
+    #[test]
+    fn pictures_go_to_the_sink_between_blocks() {
+        let book = "<FictionBook><body><section><p>before <image l:href=\"#pic\"/>after</p>\
+            <image l:href=\"#tiny\"/><image l:href=\"#gone\" alt=\"lost one\"/><image l:href=\"http://x\"/>\
+            <p><image l:href=\"#bad\"></image></p></section></body>\
+            <binary id=\"pic\">QUJDREVG</binary><binary id=\"tiny\">QUJD</binary><binary id=\"bad\">#</binary>\
+            </FictionBook>";
+        let dir = scratch("pictures");
+        let log = std::rc::Rc::default();
+        let mut source =
+            Fb2Source::new(write(&dir, book.as_bytes())).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let events = drain(&mut source, 1);
+        assert_eq!(
+            events,
+            [
+                "19:ChapterStart",
+                "28:<Paragraph Default>",
+                "31:before",
+                "38:</>",
+                "38:image 6 10x20",
+                "38:<Paragraph Default>",
+                "60:after",
+                "65:</>",
+                // A picture too small to show leaves nothing; others that cannot be shown leave
+                // their placeholder.
+                "92:<Paragraph Center>",
+                "92:marker [Image: lost one]",
+                "92:</>",
+                "130:<Paragraph Center>",
+                "130:marker [Image]",
+                "130:</>",
+                "156:<Paragraph Default>",
+                "159:</>",
+                "159:<Paragraph Center>",
+                "159:marker [Image]",
+                "159:</>",
+                // The paragraph goes on after the picture, empty to the end of the book.
+                "159:<Paragraph Default>",
+                &format!("{}:</>", book.len()),
+            ]
+        );
+        assert_eq!(
+            *log.borrow(),
+            ["part", "#pic Ok(()) 6", "#tiny Ok(()) 3", "#gone Err(InvalidData) 0", "#bad Err(InvalidData) 0"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stop_around_a_picture_keeps_it_for_the_next_pull() {
+        let book = "<FictionBook><body><p>a <image l:href=\"#pic\"/>b</p></body>\
+            <binary id=\"pic\">QUJDREVG</binary></FictionBook>";
+        let dir = scratch("stopped");
+        let path = write(&dir, book.as_bytes());
+        let log = std::rc::Rc::default();
+        let expected =
+            drain(&mut Fb2Source::new(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) })), usize::MAX);
+        // Stopped before the conversion and after it, then let go.
+        for stop_at in [1, 2] {
+            log.borrow_mut().clear();
+            let mut source = Fb2Source::new(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+            let mut got = pull_until(&mut source, ":a");
+            let mut polls = 0;
+            // A request to stop stays until the batch ends.
+            let stop = source.next_event_or_abort(&mut || {
+                polls += 1;
+                polls >= stop_at
+            });
+            let stop = stop.map(|event| event.map(|located| show(&located)));
+            assert_eq!(
+                stop.as_ref().err().map(io::Error::kind),
+                Some(io::ErrorKind::Interrupted),
+                "{stop:?} after {got:?}, {expected:?}"
+            );
+            source.pause();
+            got.extend(drain(&mut source, usize::MAX));
+            assert_eq!(got, expected);
+            // Converted again after a stop that came after the conversion began.
+            assert_eq!(log.borrow().len(), stop_at, "{:?}", log.borrow());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_arabic_word_turns_the_rest_of_the_book() {
+        let events = events("arabic", "<FictionBook><body><p>a بب</p><p>b</p></body></FictionBook>".as_bytes(), 1);
+        assert_eq!(events.iter().filter(|event| event.ends_with("Rtl")).count(), 1);
+        let turn = events.iter().position(|event| event.ends_with("Rtl")).unwrap();
+        assert_eq!(events[turn + 1], "24:بب");
+    }
+}

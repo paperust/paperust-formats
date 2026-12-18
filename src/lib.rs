@@ -23,7 +23,10 @@ use paperust_hyphen::Hyphenator;
 use paperust_layout::{ContentParser, LongBlocks, Paginated, RenderConfig};
 
 pub use encoding::{Encoding, detect_encoding};
-pub use fb2::Fb2Parser;
+pub use fb2::Fb2Source;
+/// The FB2 filler before the document events, for the differential test only.
+#[doc(hidden)]
+pub use fb2::legacy::Fb2Parser;
 pub use markdown::MarkdownSource;
 pub use source::Utf8Source;
 pub use text::TextSource;
@@ -162,13 +165,22 @@ fn markdown_book(path: PathBuf, config: RenderConfig) -> Paginated<MarkdownSourc
     Paginated::new(MarkdownSource::new(path), config).with_long_blocks(LongBlocks::KeepLastLine)
 }
 
-fn fb2_book(source: &BookSource, config: RenderConfig, work_dir: &Path) -> Fb2Parser {
-    let show_images = config.show_images;
-    let parser = match &source.entry {
-        Some(entry) => Fb2Parser::new_zip_entry(&source.path, entry.clone(), config),
-        None => Fb2Parser::new(&source.path, config),
+/// An FB2 book: long paragraphs are laid out by complete lines as they grow, and its pictures,
+/// with `show_images`, are converted for the page into the `images` folder of `work_dir`.
+fn fb2_book(source: &BookSource, config: RenderConfig, work_dir: &Path) -> Paginated<Fb2Source> {
+    let fb2 = match &source.entry {
+        Some(entry) => Fb2Source::new_zip_entry(&source.path, entry.clone()),
+        None => Fb2Source::new(&source.path),
     };
-    if show_images { parser.with_images(work_dir.join("images")) } else { parser }
+    let book = if config.show_images {
+        let dir = work_dir.join("images");
+        let size = (config.viewport_width, config.viewport_height);
+        let book = Paginated::new(fb2.with_images(Box::new(html::PageImages::new(dir.clone(), size))), config);
+        book.with_image_names(move |handle| html::bmp_path(&dir, handle.0).to_string_lossy().into_owned())
+    } else {
+        Paginated::new(fb2, config)
+    };
+    book.with_long_blocks(LongBlocks::MovingMark)
 }
 
 fn epub_book(path: PathBuf, config: RenderConfig, work_dir: &Path) -> epub::EpubParser {
