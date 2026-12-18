@@ -26,7 +26,7 @@ use paperust_doc::{EventSource, ImageSink};
 pub use encoding::{Encoding, detect_encoding};
 pub use epub::EpubBook;
 pub use fb2::Fb2Source;
-pub use markdown::MarkdownSource;
+pub use markdown::{MAX_TITLE_BYTES as MAX_MARKDOWN_TITLE_BYTES, MarkdownSource};
 pub use source::Utf8Source;
 pub use text::TextSource;
 pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};

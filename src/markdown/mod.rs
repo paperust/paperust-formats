@@ -56,8 +56,8 @@ const PEEK_SIZE: usize = 512;
 /// The size of the read buffer.
 const READ_BUFFER_SIZE: usize = 4096;
 /// Longest chapter title made of the words of a header, in bytes; the words that do not fit are
-/// left out.
-const MAX_TITLE_BYTES: usize = 120;
+/// left out. A layout that keeps titles shorter cuts them again.
+pub const MAX_TITLE_BYTES: usize = 120;
 
 // A word is a run of its own; `normalize_nfc` never lengthens it.
 const _: () = assert!(MAX_WORD_BYTES <= paperust_doc::MAX_RUN_BYTES);

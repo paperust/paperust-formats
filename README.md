@@ -127,7 +127,7 @@ a shortened book, never in a panic or unbounded memory.
 | EPUB package | 4 MiB package file, 10 000 manifest and 10 000 spine items, 1 KiB per `href` |
 | Pictures | 16 MiB per image file (`MAX_IMAGE_FILE_BYTES`) |
 | Covers | 512 KiB EPUB cover image, 64 KiB cover page, 16 MiB decoded FB2 cover |
-| Chapters | 1000 entries of an EPUB table of contents (`MAX_TOC_ENTRIES`), 1000 FB2 binaries indexed, 120 bytes of a Markdown chapter title |
+| Chapters | 1000 entries of an EPUB table of contents (`MAX_TOC_ENTRIES`), 1000 FB2 binaries indexed, 120 bytes of a Markdown chapter title (`MAX_MARKDOWN_TITLE_BYTES`) |
 
 - `tests/hostile.rs` opens every file of `testdata/books/hostile` as the library does and pulls
   its events to the end, on its own thread, within 60 s and 50 million events.
