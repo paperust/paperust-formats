@@ -34,7 +34,7 @@
 mod tokenizer;
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write as _};
 use std::path::PathBuf;
 
 use paperust_doc::{Align, Block, Direction, Event, EventSource, InlineStyle, Located, Progress, Role, SourcePos};
@@ -132,25 +132,25 @@ const READY_SIZE: usize = 8;
 #[derive(Debug, Clone, Copy)]
 struct Queue {
     items: [(Ready, u32); READY_SIZE],
-    head: usize,
-    len: usize,
+    head: u8,
+    len: u8,
 }
 
 impl Queue {
     const EMPTY: Self = Self { items: [(Ready::BlockEnd, 0); READY_SIZE], head: 0, len: 0 };
 
     fn push(&mut self, ready: Ready, at: u64) {
-        debug_assert!(self.len < READY_SIZE, "more events for one step than the queue holds");
-        self.items[(self.head + self.len) % READY_SIZE] = (ready, SourcePos::at_offset(0, at).byte);
-        self.len = (self.len + 1).min(READY_SIZE);
+        debug_assert!(usize::from(self.len) < READY_SIZE, "more events for one step than the queue holds");
+        self.items[usize::from(self.head + self.len) % READY_SIZE] = (ready, SourcePos::at_offset(0, at).byte);
+        self.len = (self.len + 1).min(READY_SIZE as u8);
     }
 
     fn pop(&mut self) -> Option<(Ready, u32)> {
         if self.len == 0 {
             return None;
         }
-        let item = self.items[self.head];
-        self.head = (self.head + 1) % READY_SIZE;
+        let item = self.items[usize::from(self.head)];
+        self.head = (self.head + 1) % READY_SIZE as u8;
         self.len -= 1;
         Some(item)
     }
@@ -228,8 +228,9 @@ pub struct MarkdownSource {
     after_style: bool,
     /// The word lent as a run.
     run: Vec<u8>,
-    /// The text of a `Marker::Number`.
-    number: String,
+    /// The text of a `Marker::Number` ("255." at most) and its length.
+    number: [u8; 4],
+    number_len: u8,
     ready: Queue,
 }
 
@@ -264,7 +265,8 @@ impl MarkdownSource {
             word_glued: false,
             after_style: false,
             run: Vec::new(),
-            number: String::new(),
+            number: [0; 4],
+            number_len: 0,
             ready: Queue::EMPTY,
         }
     }
@@ -412,9 +414,9 @@ impl MarkdownSource {
     fn text_step(&mut self, mut text: TextCursor) {
         while text.span.start < text.span.end && self.ready.is_empty() {
             let index = text.span.start;
-            let byte = self.line[index];
+            let byte = self.line[index as usize];
             text.span.start += 1;
-            let at = self.line_decoded + index as u64;
+            let at = self.line_decoded + u64::from(index);
             if is_whitespace(byte) {
                 self.end_word(WordEnd::Space);
                 self.after_style = false;
@@ -532,7 +534,10 @@ impl MarkdownSource {
                 self.end_block(at);
                 self.start_block(block(Role::ListItem, Align::Left), at);
                 let marker = if number > 0 {
-                    self.number = format!("{number}.");
+                    // A u8 and a dot fit in the four bytes ("255.").
+                    let mut text = std::io::Cursor::new(&mut self.number[..]);
+                    let _ = write!(text, "{number}.");
+                    self.number_len = text.position() as u8;
                     Marker::Number
                 } else {
                     Marker::Bullet
@@ -588,7 +593,9 @@ impl MarkdownSource {
             Ready::Rtl => Event::Direction(Direction::Rtl),
             Ready::BlockStart(block) => Event::BlockStart(block),
             Ready::Word { style, glue } => Event::Run { text: &self.run, style, glue },
-            Ready::Marker(Marker::Number, style) => Event::Run { text: self.number.as_bytes(), style, glue: false },
+            Ready::Marker(Marker::Number, style) => {
+                Event::Run { text: &self.number[..usize::from(self.number_len)], style, glue: false }
+            }
             Ready::Marker(marker, style) => Event::Run { text: marker.text().as_bytes(), style, glue: false },
             Ready::SoftBreak => Event::SoftBreak,
             Ready::Chapter => Event::Chapter(&self.title),

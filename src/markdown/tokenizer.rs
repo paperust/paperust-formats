@@ -9,19 +9,28 @@
 //! the line. It keeps only offsets, never the line itself, so the line may be read again into
 //! another buffer between two pulls.
 
-/// A range of bytes of the line.
+/// A range of bytes of the line. Offsets are kept in 32 bits, as the tokens wait in the source
+/// between batches; a line longer than 4 GiB is not tokenized (`offset` saturates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
-    pub start: usize,
-    pub end: usize,
+    pub start: u32,
+    pub end: u32,
 }
 
-#[cfg(test)]
 impl Span {
-    /// The bytes of `line` in the span.
-    pub fn of(self, line: &[u8]) -> &[u8] {
-        &line[self.start..self.end]
+    fn new(start: usize, end: usize) -> Self {
+        Self { start: offset(start), end: offset(end) }
     }
+
+    /// The bytes of `line` in the span.
+    #[cfg(test)]
+    pub fn of(self, line: &[u8]) -> &[u8] {
+        &line[self.start as usize..self.end as usize]
+    }
+}
+
+fn offset(at: usize) -> u32 {
+    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
 /// A piece of a Markdown line.
@@ -65,21 +74,24 @@ fn is_space(byte: u8) -> bool {
 /// in total. Without it a line of `[[[[…` would be scanned once per bracket.
 #[derive(Debug, Clone, Copy, Default)]
 struct NextByte {
-    searched_from: usize,
-    found: Option<usize>,
+    searched_from: u32,
+    found: Option<u32>,
     searched: bool,
 }
 
 impl NextByte {
     /// Position of the first `byte` at or after `from`. Searches must not go backwards.
     fn find(&mut self, line: &[u8], from: usize, byte: u8) -> Option<usize> {
-        let reusable = self.searched && from >= self.searched_from && self.found.is_none_or(|found| found >= from);
+        let reusable = self.searched
+            && from >= self.searched_from as usize
+            && self.found.is_none_or(|found| found as usize >= from);
         if !reusable {
             self.searched = true;
-            self.searched_from = from;
-            self.found = line.get(from..).and_then(|tail| tail.iter().position(|b| *b == byte)).map(|i| from + i);
+            self.searched_from = offset(from);
+            self.found =
+                line.get(from..).and_then(|tail| tail.iter().position(|b| *b == byte)).map(|i| offset(from + i));
         }
-        self.found
+        self.found.map(|found| found as usize)
     }
 }
 
@@ -90,28 +102,28 @@ const QUEUE_SIZE: usize = 8;
 /// Tokens made by a step and not pulled yet, with their offsets.
 #[derive(Debug, Clone, Copy)]
 struct Queue {
-    items: [(Token, usize); QUEUE_SIZE],
-    head: usize,
-    len: usize,
+    items: [(Token, u32); QUEUE_SIZE],
+    head: u8,
+    len: u8,
 }
 
 impl Queue {
     const EMPTY: Self = Self { items: [(Token::HeaderEnd, 0); QUEUE_SIZE], head: 0, len: 0 };
 
     fn push(&mut self, token: Token, at: usize) {
-        debug_assert!(self.len < QUEUE_SIZE, "more tokens for one step than the queue holds");
-        self.items[(self.head + self.len) % QUEUE_SIZE] = (token, at);
-        self.len = (self.len + 1).min(QUEUE_SIZE);
+        debug_assert!(usize::from(self.len) < QUEUE_SIZE, "more tokens for one step than the queue holds");
+        self.items[usize::from(self.head + self.len) % QUEUE_SIZE] = (token, offset(at));
+        self.len = (self.len + 1).min(QUEUE_SIZE as u8);
     }
 
     fn pop(&mut self) -> Option<(Token, usize)> {
         if self.len == 0 {
             return None;
         }
-        let item = self.items[self.head];
-        self.head = (self.head + 1) % QUEUE_SIZE;
+        let (token, at) = self.items[usize::from(self.head)];
+        self.head = (self.head + 1) % QUEUE_SIZE as u8;
         self.len -= 1;
-        Some(item)
+        Some((token, at as usize))
     }
 }
 
@@ -201,7 +213,7 @@ impl Tokenizer {
         if let Some(start) = self.span_start.take()
             && end > start
         {
-            self.emit(Token::Text(Span { start, end }), start);
+            self.emit(Token::Text(Span::new(start, end)), start);
         }
     }
 
@@ -267,7 +279,7 @@ impl Tokenizer {
 
         if first == b'\\' && next.is_some_and(|next| ESCAPABLE.contains(&next)) {
             self.flush_span(pos);
-            self.emit(Token::Text(Span { start: pos + 1, end: pos + 2 }), pos + 1);
+            self.emit(Token::Text(Span::new(pos + 1, pos + 2)), pos + 1);
             return 2;
         }
 
@@ -275,7 +287,7 @@ impl Tokenizer {
             && let Some(end) = self.next_backtick.find(line, pos + 1, b'`')
         {
             self.flush_span(pos);
-            self.emit(Token::CodeInline(Span { start: pos + 1, end }), pos + 1);
+            self.emit(Token::CodeInline(Span::new(pos + 1, end)), pos + 1);
             return end + 1 - pos;
         }
 
@@ -308,18 +320,18 @@ impl Tokenizer {
                 && let Some(url_end) = self.next_paren.find(line, text_end + 2, b')')
             {
                 self.flush_span(pos);
-                let text = Span { start: text_start, end: text_end };
-                let url = Span { start: text_end + 2, end: url_end };
+                let text = Span::new(text_start, text_end);
+                let url = Span::new(text_end + 2, url_end);
                 if image {
                     self.emit(Token::ImageAltStart, pos);
                     self.emit(Token::Text(text), text_start);
                     self.emit(Token::ImageAltEnd, text_end);
-                    self.emit(Token::ImageUrl(url), url.start);
+                    self.emit(Token::ImageUrl(url), text_end + 2);
                 } else {
                     self.emit(Token::LinkTextStart, pos);
                     self.emit(Token::Text(text), text_start);
                     self.emit(Token::LinkTextEnd, text_end);
-                    self.emit(Token::LinkUrl(url), url.start);
+                    self.emit(Token::LinkUrl(url), text_end + 2);
                 }
                 return url_end + 1 - pos;
             }
