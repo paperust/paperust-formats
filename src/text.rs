@@ -9,7 +9,6 @@
 //! [`TextSource`] reads the file in chunks of 4 KiB and keeps its place between batches: it
 //! closes the file and frees the chunk when paused, and seeks back on the next pull.
 
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -63,7 +62,7 @@ pub(crate) fn text_hyphenator(config: &RenderConfig, encoding: Encoding, sample:
     sample_language(encoding, sample).map_or_else(Hyphenator::new, Hyphenator::for_language)
 }
 
-/// An event waiting to be pulled; a run's text is in `TextSource::run`.
+/// An event waiting to be pulled; a run's text is the word of `TextSource`.
 #[derive(Debug, Clone, Copy)]
 enum Ready {
     Language,
@@ -71,6 +70,35 @@ enum Ready {
     BlockStart,
     Run,
     BlockEnd,
+}
+
+/// The events one byte makes, at most four (the end of the file: a paragraph opens, turns
+/// right-to-left, gets its last word and closes), in a ring that needs no heap.
+#[derive(Debug, Clone, Copy)]
+struct Queue {
+    items: [(Ready, u64); 4],
+    head: usize,
+    len: usize,
+}
+
+impl Queue {
+    const EMPTY: Self = Self { items: [(Ready::BlockEnd, 0); 4], head: 0, len: 0 };
+
+    fn push(&mut self, ready: Ready, at: u64) {
+        debug_assert!(self.len < self.items.len(), "more events for one byte than the queue holds");
+        self.items[(self.head + self.len) % self.items.len()] = (ready, at);
+        self.len = (self.len + 1).min(self.items.len());
+    }
+
+    fn pop(&mut self) -> Option<(Ready, u64)> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.items[self.head];
+        self.head = (self.head + 1) % self.items.len();
+        self.len -= 1;
+        Some(item)
+    }
 }
 
 /// The events of one plain text file. Positions are offsets in the file.
@@ -95,12 +123,16 @@ pub struct TextSource {
     saw_newline: bool,
     /// A paragraph is open.
     in_block: bool,
-    /// The word being read, decoded to UTF-8, and the offset of its first byte.
+    /// The word being read, decoded to UTF-8, and the offset of its first byte. A complete word
+    /// stays here while its run is lent, and is cleared at the next pull.
     word: Vec<u8>,
     word_start: u64,
-    /// The text of the run waiting to be pulled.
-    run: Vec<u8>,
-    ready: VecDeque<(Ready, u64)>,
+    /// The word is lent as a run.
+    lent: bool,
+    /// The rest of a cut word, which goes on once the piece before it is lent; rarely used.
+    overflow: Vec<u8>,
+    overflow_start: u64,
+    ready: Queue,
 }
 
 impl TextSource {
@@ -122,8 +154,10 @@ impl TextSource {
             in_block: false,
             word: Vec::new(),
             word_start: 0,
-            run: Vec::new(),
-            ready: VecDeque::new(),
+            lent: false,
+            overflow: Vec::new(),
+            overflow_start: 0,
+            ready: Queue::EMPTY,
         }
     }
 
@@ -140,7 +174,7 @@ impl TextSource {
             self.offset = bom_bytes as u64;
             self.language = sample_language(encoding, &self.chunk[bom_bytes.min(peeked)..peeked]);
             if self.language.is_some() {
-                self.ready.push_back((Ready::Language, 0));
+                self.ready.push(Ready::Language, 0);
             }
             self.started = true;
         }
@@ -168,18 +202,27 @@ impl TextSource {
 
     /// Queues the word read so far as a run, opening a paragraph first if none is open.
     fn complete_word(&mut self) {
-        std::mem::swap(&mut self.run, &mut self.word);
-        self.word.clear();
-        normalize_nfc(&mut self.run);
+        normalize_nfc(&mut self.word);
         if !self.in_block {
             self.in_block = true;
-            self.ready.push_back((Ready::BlockStart, self.word_start));
+            self.ready.push(Ready::BlockStart, self.word_start);
         }
-        if !self.rtl && is_arabic_word(&self.run) {
+        if !self.rtl && is_arabic_word(&self.word) {
             self.rtl = true;
-            self.ready.push_back((Ready::Rtl, self.word_start));
+            self.ready.push(Ready::Rtl, self.word_start);
         }
-        self.ready.push_back((Ready::Run, self.word_start));
+        self.ready.push(Ready::Run, self.word_start);
+    }
+
+    /// After a run was lent: the next word starts, with the rest of a cut word if there is one.
+    fn release(&mut self) {
+        self.lent = false;
+        self.word.clear();
+        if !self.overflow.is_empty() {
+            self.word.append(&mut self.overflow);
+            self.overflow = Vec::new();
+            self.word_start = self.overflow_start;
+        }
     }
 
     /// Reads one byte at offset `at`.
@@ -195,7 +238,7 @@ impl TextSource {
                 } else if self.in_block {
                     // A blank line: the paragraph ends.
                     self.in_block = false;
-                    self.ready.push_back((Ready::BlockEnd, at));
+                    self.ready.push(Ready::BlockEnd, at);
                 }
                 return;
             }
@@ -231,12 +274,13 @@ impl TextSource {
             if safe_len > 0 && self.word[safe_len - 1] >= 0xC0 {
                 safe_len -= 1;
             }
-            let overflow = if safe_len > 0 { self.word.split_off(safe_len) } else { Vec::new() };
-            self.complete_word();
+            if safe_len > 0 {
+                self.overflow = self.word.split_off(safe_len);
+            }
             // The rest is the last character: its UTF-8 bytes, or one byte of an 8-bit encoding.
-            let raw_len = if self.encoding == Encoding::Utf8 { overflow.len() } else { 1 };
-            self.word_start = (at + 1).saturating_sub(raw_len as u64);
-            self.word = overflow;
+            let raw_len = if self.encoding == Encoding::Utf8 { self.overflow.len() } else { 1 };
+            self.overflow_start = (at + 1).saturating_sub(raw_len as u64);
+            self.complete_word();
         }
     }
 
@@ -246,7 +290,7 @@ impl TextSource {
         }
         if self.in_block {
             self.in_block = false;
-            self.ready.push_back((Ready::BlockEnd, self.size));
+            self.ready.push(Ready::BlockEnd, self.size);
         }
         self.offset = self.size;
         self.ended = true;
@@ -257,7 +301,7 @@ impl TextSource {
             Ready::Language => Event::Language(self.language.unwrap_or_default()),
             Ready::Rtl => Event::Direction(Direction::Rtl),
             Ready::BlockStart => Event::BlockStart(Block::PARAGRAPH),
-            Ready::Run => Event::Run { text: &self.run, style: InlineStyle::REGULAR },
+            Ready::Run => Event::Run { text: &self.word, style: InlineStyle::REGULAR },
             Ready::BlockEnd => Event::BlockEnd,
         };
         Located { pos: SourcePos::at_offset(0, at), event }
@@ -266,8 +310,12 @@ impl TextSource {
 
 impl EventSource for TextSource {
     fn next_event(&mut self) -> io::Result<Option<Located<'_>>> {
+        if self.lent {
+            self.release();
+        }
         loop {
-            if let Some((ready, at)) = self.ready.pop_front() {
+            if let Some((ready, at)) = self.ready.pop() {
+                self.lent = matches!(ready, Ready::Run);
                 return Ok(Some(self.lend(ready, at)));
             }
             if self.ended {
