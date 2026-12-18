@@ -4,7 +4,6 @@
 //! the C++ firmware: the navigation document is used when it reaches every document of the
 //! spine; otherwise the NCX file is used if it reaches more of them.
 
-use paperust_layout::MAX_SECTIONS;
 use quick_xml::events::Event;
 
 use super::package::{
@@ -19,6 +18,9 @@ use crate::zip::ZipArchive;
 const MAX_LABEL_BYTES: usize = 512;
 /// Deepest nesting of the NCX file followed, as in the C++ parser.
 const MAX_NCX_DEPTH: usize = 100;
+/// Most entries kept; later ones are left out. A book with more is not one whose table of
+/// contents can be used on the reader.
+pub const MAX_TOC_ENTRIES: usize = 1000;
 
 /// One entry of the table of contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +95,7 @@ fn parse_ncx(data: &[u8], base: &str) -> Option<Vec<TocEntry>> {
                 // The entry is complete at the end of its content element, as in the C++ parser.
                 b"content" if depth > 0 => {
                     if let Some(found) = entry(&label, base, &src, depth)
-                        && entries.len() < MAX_SECTIONS
+                        && entries.len() < MAX_TOC_ENTRIES
                     {
                         entries.push(found);
                     }
@@ -153,7 +155,7 @@ fn parse_nav(data: &[u8], base: &str) -> Option<Vec<TocEntry>> {
                 b"a" if in_anchor => {
                     in_anchor = false;
                     if let Some(found) = entry(&label, base, &href, list_depth)
-                        && entries.len() < MAX_SECTIONS
+                        && entries.len() < MAX_TOC_ENTRIES
                     {
                         entries.push(found);
                     }
@@ -253,7 +255,7 @@ mod tests {
             "<ncx><navMap>{}</navMap></ncx>",
             "<navPoint><navLabel><text>x</text></navLabel><content src='a'/></navPoint>".repeat(5000)
         );
-        assert_eq!(parse_ncx(many.as_bytes(), "").unwrap().len(), MAX_SECTIONS);
+        assert_eq!(parse_ncx(many.as_bytes(), "").unwrap().len(), MAX_TOC_ENTRIES);
         let deep = format!(
             "<ncx><navMap>{}</navMap></ncx>",
             "<navPoint><navLabel><text>x</text></navLabel><content src='a'/>".repeat(1000)

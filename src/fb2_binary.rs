@@ -11,15 +11,13 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use paperust_layout::MAX_SECTIONS;
-
 use crate::base64::Base64;
 use crate::encoding::Encoding;
 use crate::html::{Failure, MAX_IMAGE_FILE_BYTES, fnv1a64};
 use crate::zip::ZipArchive;
 
 /// Binaries noted in the index; later ones are not found.
-const MAX_BINARIES: usize = MAX_SECTIONS;
+const MAX_BINARIES: usize = 1000;
 /// Longest tag read for its id, as the C++ cover search reads it.
 const MAX_TAG_BYTES: u64 = 512;
 /// Longest id kept.
