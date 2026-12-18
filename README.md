@@ -1,12 +1,14 @@
 # paperust-formats
 
-Book formats: EPUB 2/3 with CSS, FB2, HTML, Markdown, ZIP, pictures, covers and metadata.
+Book formats: EPUB 2/3 with CSS, FB2, HTML, Markdown, plain text with its encodings, ZIP, pictures, covers and metadata.
 
 The book parsers of [Paperust](https://github.com/paperust/paperust), an independent project for
 [Xteink](https://www.xteink.com) e-paper readers. Each format is a streaming parser that
 implements the `ContentParser` trait of
 [paperust-layout](https://github.com/paperust/paperust-layout) and turns a book into pages in
-batches, in bounded memory; pictures are converted for the panel with
+batches, in bounded memory. Plain text is the first format that only emits the document events of
+[paperust-doc](https://github.com/paperust/paperust-doc) and leaves the pages to the `Paginator`
+of paperust-layout; the others follow (`docs/DOC_IR.md` of the paperust repository). Pictures are converted for the panel with
 [paperust-image](https://github.com/paperust/paperust-image). The crate also reads zip archives,
 finds covers and makes home-screen thumbnails. [paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app)
 opens books, covers and metadata through it, and [paperust-net](https://github.com/paperust/paperust-net)
@@ -161,8 +163,7 @@ other repositories. See [Development setup](https://github.com/paperust/paperust
 and [Library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories).
 
 The tests of this crate read only its own `testdata`; they read no `PAPERUST_*_DIR` variable.
-paperust-layout and paperust-app read the books and page snapshots of this repository through
-`PAPERUST_FORMATS_DIR`.
+paperust-app reads the books of this repository through `PAPERUST_FORMATS_DIR`.
 
 CI (`.github/workflows/check.yaml`) checks out every library repository and the `tools/siblings`
 folder of the firmware repository next to this one, with `SIBLINGS_TOKEN`, installs the shared
@@ -191,19 +192,20 @@ configuration and runs `nix develop -c just check`.
   and a marker per page, laid out with the reader font, hyphenation on and words measured as the
   renderer draws them. `tests/epub.rs`, `fb2.rs`, `html.rs` and `markdown.rs` compare their pages
   line by line (`assert_snapshot` in `tests/common/mod.rs`), and check that batch sizes do not
-  change them; `reference.txt.txt` is compared by `tests/pages.rs` of paperust-layout.
-- `tests/txt_differential.rs` lays out every text file of the test books (also those inside
-  archives) and 45 generated texts (paragraphs around the 512-word window, Arabic, CJK, legacy
-  encodings, long runs, broken UTF-8, random mixtures) with the paginator and with
-  `PlainTextParser` of paperust-layout, in five layouts and four batch sizes, and requires the
-  same pages, byte for byte in their debug form, the same results and the same progress after
-  every batch. A digest per file, taken from `PlainTextParser`, is kept in the test.
+  change them; `tests/txt.rs` compares `reference.txt.txt`.
+- `tests/txt.rs` also lays out every text file of the test books (also those inside archives)
+  and 45 generated texts (paragraphs around the 512-word window, Arabic, CJK, legacy encodings,
+  long runs, broken UTF-8, random mixtures) in five layouts and four batch sizes, and compares a
+  digest of every batch (the pages byte for byte in their debug form, the result and the
+  progress) per file with the digests that `PlainTextParser`, the plain text parser of
+  paperust-layout before the paginator, gave. The two were compared batch by batch when plain
+  text moved onto the document events; a change of these pages fails here on purpose.
 
 There are no snapshots of the zipped books; the tests compare them with the plain ones. The
 snapshots are the project's own (architecture review, D2: no parity with PapyriX). A change that
-alters the pages rewrites them on purpose with `just bless` (`PAPERUST_BLESS=1 cargo test`) here,
-and with `just bless` in paperust-layout for `reference.txt.txt`; review the diff before
-committing it.
+alters the pages rewrites them on purpose with `just bless` (`PAPERUST_BLESS=1 cargo test`);
+review the diff before committing it. The plain text digests are not blessed: a change that
+alters them updates them by hand, with the reason.
 
 ## Fuzzing
 

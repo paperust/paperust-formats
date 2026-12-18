@@ -1,8 +1,9 @@
-//! The plain text pages of the paginator against those of `PlainTextParser`, the page filler of
-//! paperust-layout it replaces: every text file of the test books (also inside archives) and a
-//! set of generated texts, in several layouts and batch sizes. Each batch must give the same
-//! pages, byte for byte in their debug form (every word, position, style and source index), the
-//! same result, the same `has_more_content` and the same `progress`.
+//! Plain text: the pages of `reference.txt` against their snapshot, and the pages of every text
+//! file of the test books (also inside archives) and of a set of generated texts, in several
+//! layouts and batch sizes, against the digests that `PlainTextParser` of paperust-layout gave
+//! before the paginator replaced it. A digest covers every batch: its pages byte for byte in
+//! their debug form (every word, position, style and source index), its result,
+//! `has_more_content` and `progress`.
 
 mod common;
 
@@ -10,8 +11,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{READER_SMALL, reader_family};
+use paperust_fonts::{FontFamily, Style};
 use paperust_formats::{BookSource, ZipArchive};
-use paperust_layout::{BlockStyle, ContentParser, FontMeasure, PlainTextParser, RenderConfig};
+use paperust_layout::{BlockStyle, ContentParser, FontMeasure, Page, RenderConfig};
+use paperust_text::Codepoints;
 
 fn base_config() -> RenderConfig {
     RenderConfig {
@@ -94,26 +97,18 @@ fn fnv(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
-/// Compares the parsers on one file; returns the pages compared and a digest of all batches.
-fn compare(name: &str, path: &Path) -> (usize, u64) {
+/// Lays out one file in every layout and batch size; returns the pages and a digest of all
+/// batches.
+fn digest(path: &Path) -> (usize, u64) {
     let mut pages = 0;
     let mut all = String::new();
     for config in configs() {
         for schedule in SCHEDULES {
-            let old = run(&mut PlainTextParser::new(path, config.clone()), schedule);
             let work = path.with_extension("work");
-            let mut new_parser = paperust_formats::open(&BookSource::file(path), config.clone(), &work).unwrap();
-            let new = run(new_parser.as_mut(), schedule);
-            if old != new {
-                let line = old.lines().zip(new.lines()).position(|(a, b)| a != b);
-                panic!(
-                    "{name} with {config:?}, {schedule:?}: differs at line {line:?}\n old: {:?}\n new: {:?}",
-                    line.and_then(|line| old.lines().nth(line)),
-                    line.and_then(|line| new.lines().nth(line))
-                );
-            }
-            pages += old.lines().filter(|line| line.starts_with("Page")).count();
-            all.push_str(&old);
+            let mut parser = paperust_formats::open(&BookSource::file(path), config.clone(), &work).unwrap();
+            let batches = run(parser.as_mut(), schedule);
+            pages += batches.lines().filter(|line| line.starts_with("Page")).count();
+            all.push_str(&batches);
         }
     }
     (pages, fnv(&all))
@@ -254,6 +249,9 @@ fn generated() -> Vec<(String, Vec<u8>)> {
     texts
 }
 
+/// The digests were taken from `PlainTextParser` while it and the paginator were compared batch
+/// by batch (paperust-formats e307af0, `tests/txt_differential.rs`); they show that plain text
+/// kept its pages when it moved onto the document events.
 #[test]
 fn text_pages_are_those_of_the_old_parser() {
     let dir = scratch();
@@ -267,7 +265,7 @@ fn text_pages_are_those_of_the_old_parser() {
     let mut pages = 0;
     let mut digests = String::new();
     for (name, path) in files {
-        let (count, digest) = compare(&name, &path);
+        let (count, digest) = digest(&path);
         pages += count;
         writeln!(digests, "    ({name:?}, 0x{digest:016x}),").unwrap();
     }
@@ -336,3 +334,74 @@ const DIGESTS: &[(&str, u64)] = &[
     ("random 22", 0xcbb4d2c003930022),
     ("random 23", 0xd52b2289b2c5eb10),
 ];
+
+/// One line per text line, every word followed by a space, characters without a glyph as `?`,
+/// pages separated by a numbered marker.
+fn dump(pages: &[Page], family: &FontFamily) -> String {
+    let mut out = String::new();
+    for (index, page) in pages.iter().enumerate() {
+        writeln!(out, "    --- Page {index} ---").unwrap();
+        for (line, ..) in page.lines() {
+            for word in &line.words {
+                for cp in Codepoints::new(&word.text) {
+                    let shown = if family.glyph(cp, Style::Regular).is_some() { char::from_u32(cp) } else { None };
+                    out.push(shown.unwrap_or('?'));
+                }
+                out.push(' ');
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Opens a text file and lays it out in batches as the page cache does: `first_batch` pages,
+/// then five at a time, fifty once the cache holds thirty pages (0: all at once).
+fn paginate_txt(path: &Path, first_batch: u32, config: RenderConfig) -> Vec<Page> {
+    let measure = FontMeasure::new(reader_family());
+    // A text file that is no archive entry needs no working folder.
+    let mut parser = paperust_formats::open(&BookSource::file(path), config, &std::env::temp_dir()).unwrap();
+    let mut pages = Vec::new();
+    let mut batch = first_batch;
+    while parser.has_more_content() {
+        let before = pages.len();
+        let ok = parser.parse_pages(&measure, &mut |page| pages.push(page), batch, &mut || false);
+        assert!(ok, "parse failed after {} pages", pages.len());
+        assert!(pages.len() > before || !parser.has_more_content(), "no progress after {} pages", pages.len());
+        if batch != 0 {
+            batch = if pages.len() >= 30 { 50 } else { 5 };
+        }
+    }
+    pages
+}
+
+fn reference() -> PathBuf {
+    books().join("reference.txt")
+}
+
+#[test]
+fn txt_pages_match_the_snapshot() {
+    let pages = paginate_txt(&reference(), 5, base_config());
+    common::assert_snapshot("reference.txt.txt", &dump(&pages, reader_family()));
+}
+
+#[test]
+fn batch_size_does_not_change_pages() {
+    let batched = paginate_txt(&reference(), 5, base_config());
+    let unlimited = paginate_txt(&reference(), 0, base_config());
+    let single = paginate_txt(&reference(), 1, base_config());
+    assert_eq!(batched, unlimited);
+    assert_eq!(single, unlimited);
+}
+
+#[test]
+fn detected_language_hyphenates_without_adding_pages() {
+    let plain = paginate_txt(&reference(), 0, RenderConfig { hyphenation: false, ..base_config() });
+    let with_patterns = paginate_txt(&reference(), 0, base_config());
+    assert!(with_patterns.len() <= plain.len(), "{} pages with patterns, {} without", with_patterns.len(), plain.len());
+    assert_ne!(
+        dump(&plain, reader_family()),
+        dump(&with_patterns, reader_family()),
+        "English patterns must change some line breaks"
+    );
+}
