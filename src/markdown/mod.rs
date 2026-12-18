@@ -41,7 +41,6 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write as _};
 use std::path::PathBuf;
 
 use paperust_doc::{Align, Block, Direction, Event, EventSource, InlineStyle, Located, Progress, Role, SourcePos};
-use paperust_layout::MAX_SECTION_TITLE_BYTES;
 use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, normalize_nfc};
 
 use crate::encoding::{Encoding, detect_encoding};
@@ -56,10 +55,13 @@ pub const MAX_LINE_BYTES: u64 = 64 * 1024;
 const PEEK_SIZE: usize = 512;
 /// The size of the read buffer.
 const READ_BUFFER_SIZE: usize = 4096;
+/// Longest chapter title made of the words of a header, in bytes; the words that do not fit are
+/// left out.
+const MAX_TITLE_BYTES: usize = 120;
 
 // A word is a run of its own; `normalize_nfc` never lengthens it.
 const _: () = assert!(MAX_WORD_BYTES <= paperust_doc::MAX_RUN_BYTES);
-const _: () = assert!(MAX_SECTION_TITLE_BYTES <= paperust_doc::MAX_RUN_BYTES);
+const _: () = assert!(MAX_TITLE_BYTES <= paperust_doc::MAX_RUN_BYTES);
 
 fn is_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\r' | b'\n' | b'\t')
@@ -638,11 +640,11 @@ impl MarkdownSource {
 }
 
 /// Adds a word to a chapter title, separated by a space, if the title stays within
-/// [`MAX_SECTION_TITLE_BYTES`].
+/// [`MAX_TITLE_BYTES`].
 fn push_title_word(title: &mut String, word: &[u8]) {
     let word = String::from_utf8_lossy(word);
     let separator = usize::from(!title.is_empty());
-    if title.len() + separator + word.len() <= MAX_SECTION_TITLE_BYTES {
+    if title.len() + separator + word.len() <= MAX_TITLE_BYTES {
         if separator == 1 {
             title.push(' ');
         }

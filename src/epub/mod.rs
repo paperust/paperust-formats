@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 pub use package::{EpubPackage, read_package};
 pub(crate) use package::{append_bounded, attribute, find_entry, folder_of, local_name, read_entry, resolve};
-pub use toc::{TocEntry, read_toc};
+pub use toc::{MAX_TOC_ENTRIES, TocEntry, read_toc};
 
 use crate::html::css::{MAX_STYLE_SHEET_BYTES, StyleSheet};
 use crate::zip::ZipArchive;
