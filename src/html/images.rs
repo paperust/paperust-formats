@@ -46,8 +46,10 @@ pub(crate) enum Outcome {
     Shown(CachedImage),
     /// Too small to see: the picture is left out without a trace.
     Tiny,
-    /// Not available: the placeholder takes its place.
+    /// Broken for good: the placeholder takes its place.
     Missing,
+    /// Not converted now, for a reason that may pass (the card, a stop): to be asked again.
+    Unavailable,
 }
 
 /// The image folder of a book and what the conversions of one document have learned.
@@ -93,20 +95,27 @@ impl ImageCache {
     ) -> Outcome {
         // The type is known only from the bytes: `extract` checks it (`PageImages` does), and the
         // converter reads it from them too, so the extension names the temporary file only.
-        let path = self.cached_bmp(key, size, should_abort, extract);
-        self.outcome(path)
+        match self.cached_bmp(key, size, should_abort, extract) {
+            Ok((path, false)) => Self::outcome(&path),
+            // A conversion just made that cannot be read would be made the same way again.
+            Ok((path, true)) => match Self::outcome(&path) {
+                Outcome::Unavailable => Outcome::Missing,
+                outcome => outcome,
+            },
+            Err(Failure::Permanent) => Outcome::Missing,
+            Err(Failure::Transient) => Outcome::Unavailable,
+        }
     }
 
-    fn outcome(&mut self, path: Option<PathBuf>) -> Outcome {
-        let Some(path) = path else { return Outcome::Missing };
-        let header = File::open(&path).map_err(|_| ()).and_then(|file| {
+    fn outcome(path: &Path) -> Outcome {
+        let header = File::open(path).map_err(|_| ()).and_then(|file| {
             let bitmap = BmpReader::new(BufReader::new(file), false).map_err(|_| ())?;
             if bitmap.has_complete_pixel_data() { Ok((bitmap.width(), bitmap.height())) } else { Err(()) }
         });
         let Ok((width, height)) = header else {
-            // A damaged file in the cache is made again next time.
-            let _ = fs::remove_file(&path);
-            return Outcome::Missing;
+            // A damaged file in the cache is made again when the picture is asked for again.
+            let _ = fs::remove_file(path);
+            return Outcome::Unavailable;
         };
         if width < MIN_SHOWN_SIZE || height < MIN_SHOWN_SIZE {
             return Outcome::Tiny;
@@ -121,15 +130,15 @@ impl ImageCache {
         size: (u16, u16),
         should_abort: &mut dyn FnMut() -> bool,
         extract: &mut Extract,
-    ) -> Option<PathBuf> {
+    ) -> Result<(PathBuf, bool), Failure> {
         if should_abort() {
-            return None;
+            return Err(Failure::Transient);
         }
         let hash = fnv1a64(key);
         let bmp = bmp_path(&self.dir, hash);
         if bmp.exists() {
             self.consecutive_failures = 0;
-            return Some(bmp);
+            return Ok((bmp, false));
         }
         let marker = self.dir.join(format!("{hash:016x}.failed"));
         if marker.exists() {
@@ -137,28 +146,31 @@ impl ImageCache {
             // the same picture as the layout that wrote them, or the two give different pages
             // (a partly laid-out book is continued by laying it out again).
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-            return None;
+            return Err(Failure::Permanent);
         }
         if self.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-            return None;
+            return Err(Failure::Permanent);
         }
         match self.convert(hash, size, should_abort, extract) {
             Ok(()) => {
                 self.consecutive_failures = 0;
-                Some(bmp)
+                Ok((bmp, true))
             }
-            Err(failure) => {
-                if should_abort() {
-                    return None;
-                }
-                if matches!(failure, Failure::Permanent) {
-                    let _ =
-                        File::create(&marker).and_then(|mut file| file.write_all(&[1]).and_then(|()| file.sync_all()));
-                }
-                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                None
+            // A stop or the card: not the picture's failure, and not counted.
+            Err(_) if should_abort() => Err(Failure::Transient),
+            Err(Failure::Transient) => Err(Failure::Transient),
+            Err(Failure::Permanent) => {
+                self.mark_failed(hash);
+                Err(Failure::Permanent)
             }
         }
+    }
+
+    /// The picture `hash` is broken: a marker keeps it from being tried again.
+    fn mark_failed(&mut self, hash: u64) {
+        let marker = self.dir.join(format!("{hash:016x}.failed"));
+        let _ = File::create(&marker).and_then(|mut file| file.write_all(&[1]).and_then(|()| file.sync_all()));
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
     }
 
     fn convert(
@@ -262,6 +274,7 @@ impl ImageSink for PageImages {
             }
             Outcome::Tiny => Picture::TooSmall,
             Outcome::Missing => Picture::Missing,
+            Outcome::Unavailable => Picture::Unavailable,
         }
     }
 
@@ -339,7 +352,7 @@ mod tests {
                 Err(io::Error::from(io::ErrorKind::Other))
             }
         }
-        assert_eq!(sink.picture(b"#failing", &mut Failing, &mut || false), Picture::Missing);
+        assert_eq!(sink.picture(b"#failing", &mut Failing, &mut || false), Picture::Unavailable);
         assert!(!failed(b"#failing"));
         // A JPEG that is only its signature reaches the converter, which finds it broken.
         sink.start_part();

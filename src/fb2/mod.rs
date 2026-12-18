@@ -59,7 +59,9 @@ use quick_xml::events::{BytesStart, Event as Xml};
 use crate::encoding::Encoding;
 use crate::fb2_binary::{BinaryIndex, BinaryReader};
 use crate::html::Failure;
-use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
+use crate::source::{
+    EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text, unavailable,
+};
 
 /// A run of this many bytes without whitespace is cut into separate words.
 pub const MAX_WORD_BYTES: usize = 200;
@@ -829,6 +831,10 @@ impl Fb2Source {
         if watched() {
             return Err(interrupted());
         }
+        // A failure that may pass leaves the picture for the next pull.
+        if outcome == Picture::Unavailable {
+            return Err(unavailable());
+        }
         let Some(picture) = self.picture.take() else { return Ok(()) };
         let (at, then_end) = (picture.at, picture.then_end);
         self.place_picture(*picture, outcome);
@@ -842,7 +848,7 @@ impl Fb2Source {
         let at = picture.at;
         let shown = match outcome {
             Picture::Shown(image) => Some(image),
-            Picture::Missing => None,
+            Picture::Missing | Picture::Unavailable => None,
             Picture::TooSmall => return,
         };
         // The text before the picture is laid out first.
@@ -1325,6 +1331,55 @@ mod tests {
         fn start_part(&mut self) {
             self.log.borrow_mut().push("part".into());
         }
+    }
+
+    /// A sink whose first `failures` conversions fail for a reason that may pass.
+    struct Flaky {
+        failures: u32,
+        inner: Sink,
+    }
+
+    impl ImageSink for Flaky {
+        fn picture(
+            &mut self,
+            key: &[u8],
+            bytes: &mut dyn PictureBytes,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Picture {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Picture::Unavailable;
+            }
+            self.inner.picture(key, bytes, should_abort)
+        }
+    }
+
+    #[test]
+    fn a_picture_that_fails_for_now_is_an_error_and_asked_for_again() {
+        let book = r##"<FictionBook><body><section><p>a <image l:href="#pic" alt="pic"/>b</p></section></body>
+            <binary id="pic">QUJDREVG</binary></FictionBook>"##;
+        let dir = scratch("flaky");
+        let path = write(&dir, book.as_bytes());
+        let sink =
+            |failures| Box::new(Flaky { failures, inner: Sink { log: std::rc::Rc::default() } }) as Box<dyn ImageSink>;
+        let expected = drain(&mut Fb2Source::new(&path).with_images(sink(0)), usize::MAX);
+        assert!(expected.iter().any(|event| event.contains("image")), "{expected:?}");
+        let mut source = Fb2Source::new(&path).with_images(sink(2));
+        let mut got = Vec::new();
+        let mut errors = 0;
+        loop {
+            match source.next_event() {
+                Ok(Some(located)) => got.push(show(&located)),
+                Ok(None) => break,
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::Other);
+                    errors += 1;
+                }
+            }
+        }
+        // No placeholder: the same events once the picture converts.
+        assert_eq!((errors, got), (2, expected));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -35,9 +35,12 @@ uses `FileKind` to tell which uploaded files are books.
   hyphenation patterns. The manifest's style sheets apply to every document; a book with a
   style sheet that is missing or larger than 64 KiB is read without any. With `show_images` the
   pictures go to the image sink of `open` (the book's `images` folder, converted for the page),
-  which reads the zip entry in 4 KiB pieces, polling `should_abort`. A document missing from the
-  archive or damaged has no events; a read error leaves the source where it was, and the next
-  batch opens the document again and skips to the last markup read.
+  which reads the zip entry in 4 KiB pieces, polling `should_abort`; the archive stays open for
+  the pictures of a document until the batch or the document ends. A picture that could not be
+  converted for a reason that may pass (a failing card) is an error of the batch, not a
+  placeholder: the next batch asks for it again. A document missing from the archive or damaged
+  has no events; any other read error (also an archive that cannot be opened) leaves the source
+  where it was, and the next batch opens the document again and skips to the last markup read.
 - FB2 (`Fb2Source`), also from a zip archive: emits the document events, and `open` pairs it
   with the `Paginator` (`LongBlocks::MovingMark`: a paragraph of more than 512 words is laid out
   by its complete lines as its words come). Read once, front to back, with continuous page

@@ -58,7 +58,7 @@
 //! [`LongBlocks::MarkAtSoftBreak`]: paperust_layout::LongBlocks::MarkAtSoftBreak
 
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use paperust_doc::{
@@ -74,7 +74,9 @@ use super::css::{CssLength, CssStyle, Emphasis, StyleSheet, TextAlign};
 use super::images::{MAX_IMAGE_FILE_BYTES, is_supported_image};
 use super::{attribute_text, reference_text};
 use crate::epub::{EpubBook, find_entry, folder_of, resolve};
-use crate::source::{EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text};
+use crate::source::{
+    EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text, unavailable,
+};
 use crate::zip::ZipArchive;
 
 /// A run of this many bytes without whitespace is cut into separate words.
@@ -90,6 +92,12 @@ const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_ALT_BYTES: usize = 160;
 /// Longest element id looked at.
 const MAX_ID_BYTES: usize = 256;
+/// Longest picture path kept: the package of a book limits its paths to 1 KiB, so no longer one
+/// names an entry.
+const MAX_SRC_BYTES: usize = 1024;
+/// Most ids of one document that the table of contents points at which the source follows, so
+/// that an [`Event::Anchor`] index fits in its queue.
+const MAX_WANTED_IDS: usize = u16::MAX as usize;
 /// Longest `class` and `style` attribute looked at.
 const MAX_CLASS_BYTES: usize = 1024;
 const MAX_STYLE_BYTES: usize = 4096;
@@ -131,9 +139,12 @@ fn is_damage(kind: io::ErrorKind) -> bool {
     matches!(kind, io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Unsupported)
 }
 
-/// A document of an EPUB book that cannot be read for good: damaged, or gone from the archive.
-fn is_lost(kind: io::ErrorKind) -> bool {
-    is_damage(kind) || kind == io::ErrorKind::NotFound
+/// How a document opened.
+enum Opened {
+    Read,
+    /// It cannot be read for good: gone from the archive, damaged, or shorter than it was read.
+    /// Errors of the card or of the archive itself are errors, tried again at the next pull.
+    Lost,
 }
 
 /// The error of the XML reader as an I/O error: a read error keeps its kind, broken markup is
@@ -149,9 +160,14 @@ fn xml_error(error: quick_xml::Error) -> io::Error {
 #[derive(Default)]
 struct Attributes {
     hidden: bool,
+    /// At most [`MAX_SRC_BYTES`]; whether the whole is of a type the reader converts, and whether
+    /// it was longer.
     src: Vec<u8>,
+    src_supported: bool,
+    src_overlong: bool,
     alt: Vec<u8>,
-    dir: Vec<u8>,
+    /// `dir`: right-to-left (`rtl`) or not (`ltr`).
+    rtl: Option<bool>,
     page_break: bool,
     aria_hidden: bool,
     id: Vec<u8>,
@@ -165,9 +181,15 @@ fn read_attributes(element: &BytesStart) -> Attributes {
         let value: &[u8] = attribute.value.as_bytes();
         match attribute.key.as_ref().as_bytes() {
             b"hidden" => found.hidden = true,
-            b"src" => found.src = value.to_vec(),
+            b"src" => {
+                found.src_supported = is_supported_image(value);
+                found.src_overlong = value.len() > MAX_SRC_BYTES;
+                found.src = value[..value.len().min(MAX_SRC_BYTES)].to_vec();
+            }
             b"alt" => found.alt = attribute_text(value, MAX_ALT_BYTES),
-            b"dir" => found.dir = value.to_vec(),
+            b"dir" if value.eq_ignore_ascii_case(b"rtl") => found.rtl = Some(true),
+            b"dir" if value.eq_ignore_ascii_case(b"ltr") => found.rtl = Some(false),
+            b"dir" => found.rtl = None,
             b"role" if value == b"doc-pagebreak" => found.page_break = true,
             b"epub:type" if value == b"pagebreak" => found.page_break = true,
             b"aria-hidden" if value == b"true" => found.aria_hidden = true,
@@ -432,7 +454,9 @@ struct TextCursor {
 /// before or after its conversion. The sink keeps what it converted, so a picture converted again
 /// is quickly done.
 struct PendingPicture {
+    /// Its first [`MAX_SRC_BYTES`]; `overlong` if there was more, which no entry is named by.
     src: Vec<u8>,
+    overlong: bool,
     alt: Vec<u8>,
     id: Vec<u8>,
     at: u64,
@@ -484,6 +508,9 @@ pub struct HtmlSource {
     em: f32,
     page_width: f32,
     images: Option<Box<dyn ImageSink>>,
+    /// The archive of the EPUB book, opened for the pictures of the document being read until
+    /// the batch or the document ends (boxed: most sources never open it).
+    archive: Option<Box<ZipArchive>>,
     /// The paginator's direction, as the events left it.
     rtl: bool,
 
@@ -562,6 +589,7 @@ impl HtmlSource {
             em: 0.0,
             page_width: 0.0,
             images: None,
+            archive: None,
             rtl: false,
             reader: None,
             open_elements: OpenElements::default(),
@@ -704,8 +732,8 @@ impl HtmlSource {
             return;
         }
         debug_assert!(!self.ready.has_run(), "two words in one step");
-        self.run.clear();
-        self.run.extend_from_slice(&self.word);
+        // The word becomes the run, and the run's buffer the next word's.
+        std::mem::swap(&mut self.run, &mut self.word);
         self.word.clear();
         normalize_nfc(&mut self.run);
         let at = self.word_start;
@@ -822,12 +850,12 @@ impl HtmlSource {
             || name == b"head"
             || attributes.page_break
             || (name == b"a" && attributes.aria_hidden)
-            || (name == b"img" && !attributes.src.is_empty() && !is_supported_image(&attributes.src));
+            || (name == b"img" && !attributes.src.is_empty() && !attributes.src_supported);
         if name == b"img" && !skip {
             if !attributes.src.is_empty() && self.images.is_some() && self.is_epub {
                 // Converted in a step of its own, which a request to stop can interrupt.
-                let Attributes { src, alt, id, .. } = attributes;
-                self.picture = Some(Box::new(PendingPicture { src, alt, id, at }));
+                let Attributes { src, src_overlong, alt, id, .. } = attributes;
+                self.picture = Some(Box::new(PendingPicture { src, overlong: src_overlong, alt, id, at }));
             } else {
                 self.placeholder(&attributes.alt, &attributes.id, at);
             }
@@ -861,10 +889,8 @@ impl HtmlSource {
         if !attributes.style.is_empty() {
             css.apply_over(&CssStyle::parse_inline(&attributes.style));
         }
-        if attributes.dir.eq_ignore_ascii_case(b"rtl") {
-            css.rtl = Some(true);
-        } else if attributes.dir.eq_ignore_ascii_case(b"ltr") {
-            css.rtl = Some(false);
+        if attributes.rtl.is_some() {
+            css.rtl = attributes.rtl;
         }
         if css.display_none == Some(true) {
             self.skip_until_depth = depth;
@@ -1141,17 +1167,32 @@ impl HtmlSource {
 
     /// Opens the document `entry`; after an error, again, and skips to the end of the last
     /// markup read.
-    fn open(&mut self, entry: Option<&str>) -> io::Result<()> {
-        let source = open_book_source(&self.path, entry)?;
+    fn open(&mut self, entry: Option<&str>) -> io::Result<Opened> {
+        let source = if self.is_epub {
+            match self.open_epub_entry(entry)? {
+                Some(source) => source,
+                None => return Ok(Opened::Lost),
+            }
+        } else {
+            match open_book_source(&self.path, entry) {
+                Ok(source) => source,
+                Err(error) if is_damage(error.kind()) => return Ok(Opened::Lost),
+                Err(error) => return Err(error),
+            }
+        };
         let size = source.progress().1;
         let mut input = BufReader::new(Html5Normalizer::new(source));
         if self.started {
             let mut left = self.done;
             while left > 0 {
-                let available = input.fill_buf()?.len();
+                let available = match input.fill_buf() {
+                    Ok(buffer) => buffer.len(),
+                    Err(error) if is_damage(error.kind()) => return Ok(Opened::Lost),
+                    Err(error) => return Err(error),
+                };
                 if available == 0 {
                     // The document got shorter since it was read.
-                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                    return Ok(Opened::Lost);
                 }
                 let skip = usize::try_from(left).map_or(available, |left| left.min(available));
                 input.consume(skip);
@@ -1163,7 +1204,27 @@ impl HtmlSource {
         self.open_elements = OpenElements::default();
         self.base = self.done;
         self.started = true;
-        Ok(())
+        Ok(Opened::Read)
+    }
+
+    /// The document `entry` of the EPUB archive as text, or `None` if the archive does not have
+    /// it or it is damaged. The archive is opened again unless a picture of the document keeps it.
+    fn open_epub_entry(&mut self, entry: Option<&str>) -> io::Result<Option<Utf8Source>> {
+        let Some(name) = entry else { return Ok(None) };
+        let opened;
+        let archive = match &self.archive {
+            Some(archive) => archive,
+            None => {
+                opened = ZipArchive::open(&self.path)?;
+                &opened
+            }
+        };
+        let Some(found) = archive.entries().iter().find(|found| found.name == name) else { return Ok(None) };
+        match archive.read(found).and_then(|input| Utf8Source::new(Box::new(input), found.uncompressed_size)) {
+            Ok(source) => Ok(Some(source)),
+            Err(error) if is_damage(error.kind()) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn update_progress(&mut self) {
@@ -1185,6 +1246,7 @@ impl HtmlSource {
     fn start_document(&mut self, spine: u16) {
         let book = self.epub.as_deref();
         self.wanted = book.map_or_else(Vec::new, |book| book.anchor_ids(spine));
+        self.wanted.truncate(MAX_WANTED_IDS);
         self.style_sheet = book.and_then(|book| book.style_sheet.clone());
         let root = BoxStyle { alignment: Align::Default, alignment_defined: true, ..BoxStyle::default() };
         self.box_stack = Vec::with_capacity(8);
@@ -1246,6 +1308,7 @@ impl HtmlSource {
         };
         self.consumed_before += book.size(self.spine);
         self.consumed = 0;
+        self.archive = None;
         self.box_stack = Vec::new();
         self.lists = Vec::new();
         self.open_elements = OpenElements::default();
@@ -1294,14 +1357,14 @@ impl HtmlSource {
                     if let Some(entry) = self.document_entry(self.spine) {
                         self.started = false;
                         self.done = 0;
-                        match self.open(entry.as_deref()) {
-                            Ok(()) => {
+                        match self.open(entry.as_deref())? {
+                            Opened::Read => {
                                 self.start_document(self.spine);
                                 return Ok(());
                             }
                             // A document that cannot be read has no pages either.
-                            Err(error) if self.is_epub && is_lost(error.kind()) => self.close_document(),
-                            Err(error) => return Err(error),
+                            Opened::Lost if self.is_epub => self.close_document(),
+                            Opened::Lost => return Err(io::Error::from(io::ErrorKind::InvalidData)),
                         }
                     } else {
                         self.spine = self.spine.saturating_add(1);
@@ -1316,10 +1379,7 @@ impl HtmlSource {
             Phase::Document => {
                 if self.reader.is_none() {
                     let entry = self.document_entry(self.spine).flatten();
-                    if let Err(error) = self.open(entry.as_deref()) {
-                        if !(is_damage(error.kind()) || (self.is_epub && error.kind() == io::ErrorKind::NotFound)) {
-                            return Err(error);
-                        }
+                    if let Opened::Lost = self.open(entry.as_deref())? {
                         // The document changed for the worse: it ends where it was read.
                         self.end_document();
                         return Ok(());
@@ -1440,7 +1500,13 @@ impl HtmlSource {
         } else {
             let document = self.document_entry(self.spine).flatten().unwrap_or_default();
             let resolved = resolve(folder_of(&document), &String::from_utf8_lossy(src));
-            let mut bytes = EntryBytes { archive: &self.path, name: &resolved };
+            // The archive stays open for the next pictures of the document; one that cannot be
+            // opened is the card's failure, not the picture's.
+            let archive = match self.archive {
+                Some(ref archive) => archive,
+                None => self.archive.insert(Box::new(ZipArchive::open(&self.path)?)),
+            };
+            let mut bytes = EntryBytes { archive, name: &resolved, overlong: picture.overlong };
             match self.images.as_mut() {
                 Some(images) => images.picture(resolved.as_bytes(), &mut bytes, &mut watched),
                 None => Picture::Missing,
@@ -1449,6 +1515,10 @@ impl HtmlSource {
         // A conversion that a stop cut short may have failed for it.
         if watched() {
             return Err(interrupted());
+        }
+        // A failure that may pass leaves the picture for the next pull.
+        if outcome == Picture::Unavailable {
+            return Err(unavailable());
         }
         let Some(picture) = self.picture.take() else { return Ok(()) };
         let at = picture.at;
@@ -1465,7 +1535,7 @@ impl HtmlSource {
             }
             // A picture left out gives its id to the next visible word.
             Picture::TooSmall => self.defer_anchor(&picture.id, at),
-            Picture::Missing => self.placeholder(&picture.alt, &picture.id, at),
+            Picture::Missing | Picture::Unavailable => self.placeholder(&picture.alt, &picture.id, at),
         }
         Ok(())
     }
@@ -1506,8 +1576,10 @@ impl HtmlSource {
 /// The bytes of a picture of an EPUB book: an entry of its archive, read only when the image
 /// sink needs them.
 struct EntryBytes<'a> {
-    archive: &'a Path,
+    archive: &'a ZipArchive,
     name: &'a str,
+    /// The picture's path was longer than any entry's: it is broken.
+    overlong: bool,
 }
 
 impl PictureBytes for EntryBytes<'_> {
@@ -1516,16 +1588,17 @@ impl PictureBytes for EntryBytes<'_> {
         out: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> io::Result<()> {
-        // The card, not the picture, when the archive cannot be opened.
-        let archive = ZipArchive::open(self.archive).map_err(|error| io::Error::from(error.kind()))?;
         let broken = || io::Error::from(io::ErrorKind::InvalidData);
-        let Some(entry) = find_entry(&archive, self.name) else { return Err(broken()) };
+        if self.overlong {
+            return Err(broken());
+        }
+        let Some(entry) = find_entry(self.archive, self.name) else { return Err(broken()) };
         if entry.uncompressed_size > MAX_IMAGE_FILE_BYTES {
             return Err(broken());
         }
         // An unknown compression method or a damaged entry will not read any better next time.
         let failure = |error: io::Error| if is_damage(error.kind()) { broken() } else { io::Error::from(error.kind()) };
-        let mut input = archive.read(entry).map_err(failure)?;
+        let mut input = self.archive.read(entry).map_err(failure)?;
         let mut buffer = vec![0; COPY_CHUNK];
         loop {
             if should_abort() {
@@ -1563,6 +1636,7 @@ impl EventSource for HtmlSource {
     }
 
     fn pause(&mut self) {
+        self.archive = None;
         match self.text {
             // The rest of a text a batch stopped in waits, as small as it is.
             Some(text) if !text.reference && text.start > 0 => {
@@ -2007,6 +2081,105 @@ mod tests {
         assert_eq!(*log.borrow(), ["part", "part"]);
         let book_size = 34 + 21;
         assert_eq!(source.progress(), Progress { done: book_size, total: book_size });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_book_that_is_gone_for_a_while_is_read_on_and_a_lost_document_is_left_out() {
+        let dir = scratch("gone");
+        let docs = [("a", "<p>one</p>"), ("b", "<p>two</p>"), ("c", "<p>three</p>")];
+        let path = epub(&dir, &docs, &[]);
+        let expected = drain(&mut HtmlSource::epub(&path), usize::MAX);
+        // The card loses the book between documents: an error, which the next pulls repeat until
+        // it is back, and no document is left out.
+        let mut source = HtmlSource::epub(&path);
+        let mut got = pull_until(&mut source, "PageBreak");
+        source.pause();
+        let away = dir.join("away.epub");
+        std::fs::rename(&path, &away).unwrap();
+        for _ in 0..2 {
+            let error = source.next_event().map(|_| ()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+        std::fs::rename(&away, &path).unwrap();
+        got.extend(drain(&mut source, usize::MAX));
+        assert_eq!(got, expected);
+        // A book whose archive lost a document since its package was read: that document only
+        // is left out, as a document missing from the start is.
+        let mut source = HtmlSource::epub(&path);
+        let mut got = pull_until(&mut source, "PageBreak");
+        let lost = [("a", "<p>one</p>"), ("gone", ""), ("c", "<p>three</p>")];
+        let rewritten = epub(&dir, &lost, &[]);
+        assert_eq!(rewritten, path);
+        got.extend(drain(&mut source, usize::MAX));
+        let without_b: Vec<_> = drain(&mut HtmlSource::epub(&path), usize::MAX);
+        assert_eq!(got, without_b);
+        assert!(got.iter().any(|event| event.ends_with(":three")) && !got.iter().any(|event| event.ends_with(":two")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A sink whose first `failures` conversions fail for a reason that may pass.
+    struct Flaky {
+        failures: u32,
+        inner: Sink,
+    }
+
+    impl ImageSink for Flaky {
+        fn picture(
+            &mut self,
+            key: &[u8],
+            bytes: &mut dyn PictureBytes,
+            should_abort: &mut dyn FnMut() -> bool,
+        ) -> Picture {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Picture::Unavailable;
+            }
+            self.inner.picture(key, bytes, should_abort)
+        }
+    }
+
+    #[test]
+    fn a_picture_that_fails_for_now_is_an_error_and_asked_for_again() {
+        let dir = scratch("flaky");
+        let path = epub(&dir, &[("a", r#"<p>a <img src="pic.png" alt="pic"/>b</p>"#)], &[]);
+        let sink =
+            |failures| Box::new(Flaky { failures, inner: Sink { log: std::rc::Rc::default() } }) as Box<dyn ImageSink>;
+        let expected = drain(&mut HtmlSource::epub(&path).with_images(sink(0)), usize::MAX);
+        assert!(expected.iter().any(|event| event.ends_with("image 6 10x20")));
+        let mut source = HtmlSource::epub(&path).with_images(sink(2));
+        let mut got = Vec::new();
+        let mut errors = 0;
+        loop {
+            match source.next_event() {
+                Ok(Some(located)) => got.push(show(&located)),
+                Ok(None) => break,
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::Other);
+                    errors += 1;
+                }
+            }
+        }
+        // No placeholder: the same events once the picture converts.
+        assert_eq!((errors, got), (2, expected));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn long_picture_paths_are_broken_and_directions_are_flags() {
+        let long = format!("{}.png", "d/".repeat(600));
+        let doc = format!(r#"<p dir="rtl">a <img src="{long}" alt="long"/>b</p><p dir="auto">c</p>"#);
+        let dir = scratch("long-src");
+        let path = epub(&dir, &[("a", &doc)], &[]);
+        let log = std::rc::Rc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let events = drain(&mut source, usize::MAX);
+        assert!(events.iter().any(|event| event.ends_with("marker [Image: long]")), "{events:?}");
+        assert!(events.iter().any(|event| event.ends_with(":Rtl")), "{events:?}");
+        // The sink is asked with the path cut to 1 KiB and told the picture is broken.
+        let logged = log.borrow();
+        let asked = logged.iter().find(|line| line.contains("Err")).unwrap();
+        assert!(asked.ends_with("Err(InvalidData) 0") && asked.len() < MAX_SRC_BYTES + 40, "{asked}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
