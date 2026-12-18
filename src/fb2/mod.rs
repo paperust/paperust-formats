@@ -40,9 +40,6 @@
 //! per [`EVENTS_PER_ABORT_CHECK`] elements and texts, and before and after a picture is
 //! converted; a stop there is an error of kind `Interrupted`, after which the next pull goes on.
 
-#[doc(hidden)]
-pub mod legacy;
-
 use std::io::{self, BufReader, Read};
 use std::path::PathBuf;
 

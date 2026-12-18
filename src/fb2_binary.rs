@@ -8,7 +8,7 @@
 //! be, are converted with the book's encoding.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use paperust_layout::MAX_SECTIONS;
@@ -176,6 +176,7 @@ impl Read for Counted<'_> {
 
 impl BinaryReader {
     /// Decodes the binary whose content starts at `offset` of the book into the file `target`.
+    #[cfg(test)]
     pub fn extract_to_file(
         &mut self,
         path: &Path,
@@ -184,7 +185,7 @@ impl BinaryReader {
         target: &Path,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
-        let mut output = BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
+        let mut output = io::BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
         self.extract(path, entry, offset, &mut output, should_abort)?;
         output.flush().map_err(|_| Failure::Transient)
     }

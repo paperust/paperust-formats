@@ -24,9 +24,6 @@ use paperust_layout::{ContentParser, LongBlocks, Paginated, RenderConfig};
 
 pub use encoding::{Encoding, detect_encoding};
 pub use fb2::Fb2Source;
-/// The FB2 filler before the document events, for the differential test only.
-#[doc(hidden)]
-pub use fb2::legacy::Fb2Parser;
 pub use markdown::MarkdownSource;
 pub use source::Utf8Source;
 pub use text::TextSource;
