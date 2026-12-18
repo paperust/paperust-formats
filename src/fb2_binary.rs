@@ -8,14 +8,14 @@
 //! be, are converted with the book's encoding.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use paperust_layout::MAX_SECTIONS;
 
 use crate::base64::Base64;
 use crate::encoding::Encoding;
-use crate::html::{Failure, MAX_IMAGE_FILE_BYTES};
+use crate::html::{Failure, MAX_IMAGE_FILE_BYTES, fnv1a64};
 use crate::zip::ZipArchive;
 
 /// Binaries noted in the index; later ones are not found.
@@ -31,7 +31,9 @@ const BUFFER_BYTES: usize = 4096;
 /// Where the binaries of a book start, in bytes of the raw file.
 #[derive(Debug, Default)]
 pub(crate) struct BinaryIndex {
-    entries: Vec<(String, u64)>,
+    /// The hash of each id ([`fnv1a64`]) and where its content starts: 16 bytes a binary, whatever
+    /// the length of its id.
+    entries: Vec<(u64, u64)>,
 }
 
 /// The book as raw bytes: the file, or the entry of the archive.
@@ -42,12 +44,12 @@ fn open_raw(path: &Path, entry: Option<&str>) -> io::Result<Box<dyn Read>> {
         .entries()
         .iter()
         .find(|entry| entry.name == name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     Ok(Box::new(archive.read(entry)?))
 }
 
 fn aborted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "stopped")
+    io::Error::from(io::ErrorKind::Interrupted)
 }
 
 /// The value of the attribute `id` of a tag's text (after its name), if any.
@@ -136,19 +138,20 @@ impl BinaryIndex {
                 // References in the id are expanded, as they are in the picture's `href`.
                 let id = decode_id(id, encoding);
                 let id = crate::html::attribute_text(id.as_bytes(), MAX_ID_BYTES * 4);
-                index.entries.push((String::from_utf8_lossy(&id).into_owned(), position));
+                index.entries.push((fnv1a64(&id), position));
             }
         }
     }
 
     /// Where the content of the binary `id` starts; the last of equal ids, as in C++.
     pub fn offset(&self, id: &str) -> Option<u64> {
-        self.entries.iter().rev().find(|(known, _)| known == id).map(|(_, offset)| *offset)
+        let hash = fnv1a64(id.as_bytes());
+        self.entries.iter().rev().find(|(known, _)| *known == hash).map(|(_, offset)| *offset)
     }
 
     #[cfg(test)]
-    fn ids(&self) -> Vec<(&str, u64)> {
-        self.entries.iter().map(|(id, offset)| (id.as_str(), *offset)).collect()
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -185,8 +188,9 @@ impl BinaryReader {
         target: &Path,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
+        use std::io::Write as _;
         let mut output = io::BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
-        self.extract(path, entry, offset, &mut output, should_abort)?;
+        self.extract(path, entry, offset, &mut |piece| output.write_all(piece), should_abort)?;
         output.flush().map_err(|_| Failure::Transient)
     }
 
@@ -196,7 +200,7 @@ impl BinaryReader {
         path: &Path,
         entry: Option<&str>,
         offset: u64,
-        output: &mut dyn Write,
+        output: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
         let result = self.extract_inner(path, entry, offset, output, should_abort);
@@ -212,7 +216,7 @@ impl BinaryReader {
         path: &Path,
         entry: Option<&str>,
         offset: u64,
-        output: &mut dyn Write,
+        output: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
         let transient = |_| Failure::Transient;
@@ -274,7 +278,7 @@ impl BinaryReader {
             if decoder.failed || total > MAX_IMAGE_FILE_BYTES {
                 return Err(Failure::Permanent);
             }
-            output.write_all(&decoded).map_err(transient)?;
+            output(&decoded).map_err(transient)?;
             if end.is_some() {
                 if !decoder.finish() || total == 0 {
                     return Err(Failure::Permanent);
@@ -309,8 +313,9 @@ mod tests {
         let raw: Vec<u8> = book.chars().map(|ch| if ch == '\u{442}' { 0xF2 } else { ch as u8 }).collect();
         std::fs::write(&path, &raw).unwrap();
         let index = BinaryIndex::build(&path, None, Encoding::Windows1251, &mut || false).unwrap();
-        let ids: Vec<&str> = index.ids().iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, ["one", "т", "one"]);
+        assert_eq!(index.len(), 3);
+        // Of equal ids, the last counts.
+        assert!(index.offset("т") < index.offset("one"));
         let decode = |id: &str| {
             let target = dir.join("out");
             BinaryReader::default()

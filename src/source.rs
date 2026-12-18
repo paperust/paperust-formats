@@ -277,26 +277,27 @@ impl<R: BufRead> BufRead for EventLimit<R> {
     }
 }
 
-/// Discards input up to the next `<`, without buffering it. Returns the bytes discarded.
-pub(crate) fn skip_text(input: &mut impl BufRead) -> std::io::Result<u64> {
+/// Bytes [`skip_text`] discards at most per call, so that its caller can poll for a stop.
+pub(crate) const SKIP_BYTES: u64 = 64 * 1024;
+
+/// Discards input up to the next `<`, without buffering it, or [`SKIP_BYTES`] of it. Returns the
+/// bytes discarded and whether the `<` or the end of the input was reached.
+pub(crate) fn skip_text(input: &mut impl BufRead) -> std::io::Result<(u64, bool)> {
     let mut skipped = 0;
-    loop {
+    while skipped < SKIP_BYTES {
         let available = input.fill_buf()?;
         if available.is_empty() {
-            return Ok(skipped);
+            return Ok((skipped, true));
         }
-        match available.iter().position(|byte| *byte == b'<') {
-            Some(position) => {
-                input.consume(position);
-                return Ok(skipped + position as u64);
-            }
-            None => {
-                let length = available.len();
-                input.consume(length);
-                skipped += length as u64;
-            }
+        if let Some(position) = available.iter().position(|byte| *byte == b'<') {
+            input.consume(position);
+            return Ok((skipped + position as u64, true));
         }
+        let length = available.len();
+        input.consume(length);
+        skipped += length as u64;
     }
+    Ok((skipped, false))
 }
 
 #[cfg(test)]

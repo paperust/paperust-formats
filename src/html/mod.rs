@@ -6,7 +6,7 @@ pub mod css;
 mod entities;
 mod entity_table;
 mod images;
-pub(crate) use images::{Failure, MAX_IMAGE_FILE_BYTES, PageImages, bmp_path};
+pub(crate) use images::{Failure, MAX_IMAGE_FILE_BYTES, PageImages, bmp_path, fnv1a64};
 mod normalizer;
 
 pub use chapter::HtmlChapterParser;

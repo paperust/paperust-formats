@@ -11,7 +11,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use paperust_doc::{Image, ImageHandle, ImageSink, Picture, PictureBytes};
-use paperust_image::{BmpReader, ConvertConfig, ConvertError, convert_image};
+use paperust_image::{BmpReader, ConvertConfig, ConvertError, convert_image, detect_format};
 
 use crate::epub::{find_entry, folder_of, resolve};
 use crate::zip::ZipArchive;
@@ -129,6 +129,8 @@ impl ImageCache {
         should_abort: &mut dyn FnMut() -> bool,
         extract: &mut Extract,
     ) -> Outcome {
+        // The type is known only from the bytes: `extract` checks it (`PageImages` does), and the
+        // converter reads it from them too, so the extension names the temporary file only.
         let path = self.cached_bmp(key, "img", true, size, should_abort, extract);
         self.outcome(path)
     }
@@ -267,12 +269,36 @@ impl ImageSink for PageImages {
     fn picture(&mut self, key: &[u8], bytes: &mut dyn PictureBytes, should_abort: &mut dyn FnMut() -> bool) -> Picture {
         let outcome = self.cache.image_with(key, self.size, should_abort, &mut |target, should_abort| {
             let mut output = BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
-            bytes.write_to(&mut output, should_abort).map_err(|error| match error.kind() {
+            // The first bytes tell the type; a picture past the limit is not copied on.
+            let (mut written, mut head, mut too_large) = (0u64, [0u8; 8], false);
+            let result = bytes.write_to(
+                &mut |piece| {
+                    let filled = head.len().min(usize::try_from(written).unwrap_or(usize::MAX));
+                    let take = (head.len() - filled).min(piece.len());
+                    head[filled..filled + take].copy_from_slice(&piece[..take]);
+                    written = written.saturating_add(piece.len() as u64);
+                    if written > MAX_IMAGE_FILE_BYTES {
+                        too_large = true;
+                        return Err(io::Error::from(io::ErrorKind::InvalidData));
+                    }
+                    output.write_all(piece)
+                },
+                should_abort,
+            );
+            if too_large {
+                return Err(Failure::Permanent);
+            }
+            result.map_err(|error| match error.kind() {
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Unsupported => {
                     Failure::Permanent
                 }
                 _ => Failure::Transient,
             })?;
+            // Only the types the converter reads are worth converting.
+            let known = usize::try_from(written).map_or(head.len(), |written| written.min(head.len()));
+            if detect_format(&head[..known]).is_none() {
+                return Err(Failure::Permanent);
+            }
             output.flush().map_err(|_| Failure::Transient)
         });
         match outcome {
@@ -341,5 +367,67 @@ mod tests {
         assert!(!is_supported_image(b"f.svg"));
         assert!(!is_supported_image(b"png"));
         assert!(!is_supported_image(b"data:image/png;base64,AAAA"));
+    }
+
+    /// Picture bytes of `size` bytes after `head`, in pieces of 64 KiB.
+    struct Bytes {
+        head: &'static [u8],
+        size: u64,
+        written: u64,
+    }
+
+    impl PictureBytes for Bytes {
+        fn write_to(
+            &mut self,
+            out: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+            _should_abort: &mut dyn FnMut() -> bool,
+        ) -> io::Result<()> {
+            out(self.head)?;
+            let piece = vec![0; 64 * 1024];
+            let mut left = self.size;
+            while left > 0 {
+                let length = left.min(piece.len() as u64);
+                out(&piece[..length as usize])?;
+                self.written += length;
+                left -= length;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pictures_of_unknown_type_or_too_large_fail_for_good() {
+        let dir = std::env::temp_dir().join(format!("paperust-page-images-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut sink = PageImages::new(dir.clone(), (100, 100));
+        let failed = |key: &[u8]| dir.join(format!("{:016x}.failed", fnv1a64(key))).exists();
+        // A GIF is not converted.
+        let mut gif = Bytes { head: b"GIF89a", size: 10, written: 0 };
+        assert_eq!(sink.picture(b"#gif", &mut gif, &mut || false), Picture::Missing);
+        assert!(failed(b"#gif"));
+        // A picture past the limit is not copied on.
+        let mut large = Bytes { head: &[0xFF, 0xD8], size: MAX_IMAGE_FILE_BYTES + 1, written: 0 };
+        assert_eq!(sink.picture(b"#large", &mut large, &mut || false), Picture::Missing);
+        assert!(failed(b"#large"));
+        assert!(large.written <= MAX_IMAGE_FILE_BYTES);
+        // A card that fails is not the picture's fault.
+        let mut cut = Bytes { head: &[0xFF, 0xD8], size: 0, written: 0 };
+        struct Failing;
+        impl PictureBytes for Failing {
+            fn write_to(
+                &mut self,
+                _out: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+                _should_abort: &mut dyn FnMut() -> bool,
+            ) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Other))
+            }
+        }
+        assert_eq!(sink.picture(b"#failing", &mut Failing, &mut || false), Picture::Missing);
+        assert!(!failed(b"#failing"));
+        // A JPEG that is only its signature reaches the converter, which finds it broken.
+        sink.start_part();
+        assert_eq!(sink.picture(b"#cut", &mut cut, &mut || false), Picture::Missing);
+        assert!(failed(b"#cut"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
