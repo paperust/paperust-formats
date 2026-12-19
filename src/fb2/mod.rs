@@ -61,6 +61,7 @@ use crate::html::Failure;
 use crate::source::{
     EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text, unavailable,
 };
+use crate::zip::ZipLimits;
 
 /// A run of this many bytes without whitespace is cut into separate words.
 pub const MAX_WORD_BYTES: usize = 200;
@@ -213,6 +214,8 @@ pub struct Fb2Source {
     path: PathBuf,
     /// Name of the book inside the zip archive at `path`, if the book is in an archive.
     entry: Option<String>,
+    /// The limits of that archive.
+    zip: ZipLimits,
     reader: Option<XmlReader>,
     open_elements: OpenElements,
     started: bool,
@@ -276,6 +279,7 @@ impl Fb2Source {
         Self {
             path: path.into(),
             entry: None,
+            zip: ZipLimits::DEFAULT,
             reader: None,
             open_elements: OpenElements::default(),
             started: false,
@@ -321,6 +325,12 @@ impl Fb2Source {
         Self { entry: Some(entry.into()), ..Self::new(path) }
     }
 
+    /// Opens the archive of a book in one within `limits` ([`ZipLimits::DEFAULT`] unless set).
+    pub fn with_zip_limits(mut self, limits: ZipLimits) -> Self {
+        self.zip = limits;
+        self
+    }
+
     /// Hands the pictures of the book to `sink`; without one they are skipped.
     pub fn with_images(mut self, sink: Box<dyn ImageSink>) -> Self {
         self.images = Some(sink);
@@ -346,7 +356,7 @@ impl Fb2Source {
 
     /// Opens the book; after an error, again, and skips to the end of the last markup read.
     fn open(&mut self) -> io::Result<()> {
-        let source = open_book_source(&self.path, self.entry.as_deref())?;
+        let source = open_book_source(&self.path, self.entry.as_deref(), self.zip)?;
         let (encoding, size) = (source.encoding(), source.progress().1);
         let mut input = BufReader::new(source);
         if self.started {
@@ -814,6 +824,7 @@ impl Fb2Source {
                 let mut bytes = Binary {
                     path: &self.path,
                     entry: self.entry.as_deref(),
+                    zip: self.zip,
                     encoding: self.encoding,
                     binaries: &mut self.binaries,
                     failed: &mut self.binaries_failed,
@@ -912,6 +923,7 @@ fn is_style(name: &[u8]) -> bool {
 struct Binary<'a> {
     path: &'a std::path::Path,
     entry: Option<&'a str>,
+    zip: ZipLimits,
     encoding: Encoding,
     binaries: &'a mut Option<BinaryIndex>,
     failed: &'a mut bool,
@@ -930,7 +942,7 @@ impl PictureBytes for Binary<'_> {
             if *self.failed {
                 return Err(io::Error::from(io::ErrorKind::Other));
             }
-            match BinaryIndex::build(self.path, self.entry, self.encoding, should_abort) {
+            match BinaryIndex::build(self.path, self.entry, self.zip, self.encoding, should_abort) {
                 Ok(index) => *self.binaries = Some(index),
                 Err(error) => {
                     // A stop is not a failure: the next layout builds the index.
@@ -946,7 +958,8 @@ impl PictureBytes for Binary<'_> {
         let offset = self.binaries.as_ref().and_then(|index| index.offset(self.id));
         // No such picture in the book.
         let Some(offset) = offset else { return Err(io::Error::from(io::ErrorKind::InvalidData)) };
-        self.reader.extract(self.path, self.entry, offset, out, should_abort).map_err(|failure| match failure {
+        self.reader.extract(self.path, self.entry, self.zip, offset, out, should_abort).map_err(|failure| match failure
+        {
             Failure::Permanent => io::Error::from(io::ErrorKind::InvalidData),
             Failure::Transient => io::Error::from(io::ErrorKind::Other),
         })

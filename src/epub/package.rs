@@ -57,9 +57,11 @@ pub(crate) fn invalid(message: &str) -> io::Error {
 }
 
 /// The entry at `path`, or at `path` with its `%XX` escapes decoded.
-pub(crate) fn find_entry<'a>(archive: &'a ZipArchive, path: &str) -> Option<&'a ZipEntry> {
-    let find = |name: &str| archive.entries().iter().find(|entry| entry.name == name);
-    find(path).or_else(|| percent_decode(path).and_then(|decoded| find(&decoded)))
+pub(crate) fn find_entry(archive: &ZipArchive, path: &str) -> io::Result<Option<ZipEntry>> {
+    match archive.find(path)? {
+        Some(entry) => Ok(Some(entry)),
+        None => percent_decode(path).map_or(Ok(None), |decoded| archive.find(&decoded)),
+    }
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -88,12 +90,12 @@ fn percent_decode(text: &str) -> Option<String> {
 /// Reads a file of the archive whole, refusing one larger than `limit`.
 pub(crate) fn read_entry(archive: &ZipArchive, path: &str, limit: u64) -> io::Result<Vec<u8>> {
     let entry =
-        find_entry(archive, path).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no {path}")))?;
+        find_entry(archive, path)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no {path}")))?;
     if entry.uncompressed_size > limit {
         return Err(invalid("a file of the book is too large"));
     }
     let mut data = Vec::with_capacity(entry.uncompressed_size as usize);
-    archive.read(entry)?.take(limit).read_to_end(&mut data)?;
+    archive.read(&entry)?.take(limit).read_to_end(&mut data)?;
     Ok(data)
 }
 
@@ -389,9 +391,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("b.epub"), zip).unwrap();
         let archive = ZipArchive::open(&dir.join("b.epub")).unwrap();
-        assert!(find_entry(&archive, "OEBPS/part%201.xhtml").is_some());
-        assert!(find_entry(&archive, "OEBPS/part 1.xhtml").is_some());
-        assert!(find_entry(&archive, "OEBPS/part%2").is_none());
+        assert!(find_entry(&archive, "OEBPS/part%201.xhtml").unwrap().is_some());
+        assert!(find_entry(&archive, "OEBPS/part 1.xhtml").unwrap().is_some());
+        assert!(find_entry(&archive, "OEBPS/part%2").unwrap().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

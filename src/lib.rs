@@ -30,7 +30,7 @@ pub use html::css::CssRules;
 pub use markdown::{MAX_TITLE_BYTES as MAX_MARKDOWN_TITLE_BYTES, MarkdownSource};
 pub use source::Utf8Source;
 pub use text::TextSource;
-pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};
+pub use zip::{Entries, ZipArchive, ZipEntry, ZipEntryReader, ZipLimits};
 
 /// Changes whenever a parser of this crate gives different events, and so different pages, for
 /// the same book: other blocks, styles, pictures or page breaks, or other [`Rules`]. A page cache
@@ -98,10 +98,18 @@ impl FileKind {
 }
 
 /// The only entry of `format` in an archive, or `None` if there is none or more than one.
-pub fn single_book(archive: &ZipArchive, format: Format) -> Option<&ZipEntry> {
-    let mut books = archive.entries().iter().filter(|entry| Format::of_name(&entry.name) == Some(format));
-    let first = books.next()?;
-    books.next().is_none().then_some(first)
+pub fn single_book(archive: &ZipArchive, format: Format) -> io::Result<Option<ZipEntry>> {
+    let mut first = None;
+    for entry in archive.entries() {
+        let entry = entry?;
+        if Format::of_name(&entry.name) == Some(format) {
+            if first.is_some() {
+                return Ok(None);
+            }
+            first = Some(entry);
+        }
+    }
+    Ok(first)
 }
 
 /// Where a book is: a file, or an entry of a zip archive.
@@ -140,12 +148,10 @@ impl BookSource {
 const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Copies an archive entry to a file, so that a parser that seeks can read it.
-fn extract(source: &BookSource, entry_name: &str, target: &Path) -> io::Result<()> {
-    let archive = ZipArchive::open(&source.path)?;
+fn extract(source: &BookSource, entry_name: &str, target: &Path, zip: ZipLimits) -> io::Result<()> {
+    let archive = ZipArchive::open_with(&source.path, zip)?;
     let entry = archive
-        .entries()
-        .iter()
-        .find(|entry| entry.name == entry_name)
+        .find(entry_name)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
     if entry.uncompressed_size > MAX_UNPACKED_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the file in the archive is too large"));
@@ -154,7 +160,7 @@ fn extract(source: &BookSource, entry_name: &str, target: &Path) -> io::Result<(
         std::fs::create_dir_all(parent)?;
     }
     // The reader never yields more than the size stated in the directory, checked above.
-    let copied = std::fs::File::create(target).and_then(|mut file| io::copy(&mut archive.read(entry)?, &mut file));
+    let copied = std::fs::File::create(target).and_then(|mut file| io::copy(&mut archive.read(&entry)?, &mut file));
     match copied {
         Ok(_) => Ok(()),
         Err(error) => {
@@ -253,9 +259,9 @@ const MARKDOWN: Rules = Rules { long_blocks: LongBlocks::KeepLastLine, html_bloc
 const FB2: Rules = Rules { long_blocks: LongBlocks::MovingMark, html_blocks: false };
 const HTML: Rules = Rules { long_blocks: LongBlocks::MarkAtSoftBreak, html_blocks: true };
 
-fn fb2_book(source: &BookSource, images: Option<Box<dyn ImageSink>>) -> OpenBook {
+fn fb2_book(source: &BookSource, images: Option<Box<dyn ImageSink>>, zip: ZipLimits) -> OpenBook {
     let fb2 = match &source.entry {
-        Some(entry) => Fb2Source::new_zip_entry(&source.path, entry.clone()),
+        Some(entry) => Fb2Source::new_zip_entry(&source.path, entry.clone()).with_zip_limits(zip),
         None => Fb2Source::new(&source.path),
     };
     let fb2 = match images {
@@ -267,12 +273,13 @@ fn fb2_book(source: &BookSource, images: Option<Box<dyn ImageSink>>) -> OpenBook
 
 /// An HTML file is a book whose headings are its chapters. Like the C++ firmware, it has no
 /// hyphenation language, no style sheet and no pictures.
-fn html_book(source: &BookSource) -> OpenBook {
-    OpenBook::new(html::HtmlSource::html(&source.path, source.entry.clone()).with_header_sections(), HTML)
+fn html_book(source: &BookSource, zip: ZipLimits) -> OpenBook {
+    let html = html::HtmlSource::html(&source.path, source.entry.clone()).with_zip_limits(zip);
+    OpenBook::new(html.with_header_sections(), HTML)
 }
 
-fn epub_book(path: PathBuf, images: Option<Box<dyn ImageSink>>) -> OpenBook {
-    let epub = html::HtmlSource::epub(path);
+fn epub_book(path: PathBuf, images: Option<Box<dyn ImageSink>>, zip: ZipLimits) -> OpenBook {
+    let epub = html::HtmlSource::epub(path).with_zip_limits(zip);
     let epub = match images {
         Some(sink) => epub.with_images(sink),
         None => epub,
@@ -286,36 +293,42 @@ fn epub_book(path: PathBuf, images: Option<Box<dyn ImageSink>>) -> OpenBook {
 /// sources need to seek, so their archive entries are first unpacked into `work_dir`, the book's
 /// working folder on the card, and so is an EPUB book inside another archive. The pictures of an
 /// FB2 or EPUB book ([`Format::has_pictures`]) go to `images`; without a sink they are left out
-/// (FB2) or shown as placeholders (EPUB). The other formats drop the sink.
-pub fn open(source: &BookSource, work_dir: &Path, images: Option<Box<dyn ImageSink>>) -> io::Result<OpenBook> {
+/// (FB2) or shown as placeholders (EPUB). The other formats drop the sink. An archive beyond
+/// `zip` does not open.
+pub fn open(
+    source: &BookSource,
+    work_dir: &Path,
+    images: Option<Box<dyn ImageSink>>,
+    zip: ZipLimits,
+) -> io::Result<OpenBook> {
     let format =
         source.format().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported book format"))?;
     let Some(entry) = &source.entry else {
         return Ok(match format {
             Format::Text => OpenBook::new(TextSource::new(&source.path), TEXT),
             Format::Markdown => OpenBook::new(MarkdownSource::new(&source.path), MARKDOWN),
-            Format::Fb2 => fb2_book(source, images),
-            Format::Html => html_book(source),
-            Format::Epub => epub_book(source.path.clone(), images),
+            Format::Fb2 => fb2_book(source, images, zip),
+            Format::Html => html_book(source, zip),
+            Format::Epub => epub_book(source.path.clone(), images, zip),
         });
     };
     Ok(match format {
-        Format::Fb2 => fb2_book(source, images),
-        Format::Html => html_book(source),
+        Format::Fb2 => fb2_book(source, images, zip),
+        Format::Html => html_book(source, zip),
         Format::Epub => {
             // An EPUB book is an archive itself; one inside another archive is unpacked first.
             let unpacked = work_dir.join("content.epub");
-            extract(source, entry, &unpacked)?;
-            epub_book(unpacked, images)
+            extract(source, entry, &unpacked, zip)?;
+            epub_book(unpacked, images, zip)
         }
         Format::Text => {
             let unpacked = work_dir.join("content.txt");
-            extract(source, entry, &unpacked)?;
+            extract(source, entry, &unpacked, zip)?;
             OpenBook::new(TextSource::new(unpacked), TEXT)
         }
         Format::Markdown => {
             let unpacked = work_dir.join("content.md");
-            extract(source, entry, &unpacked)?;
+            extract(source, entry, &unpacked, zip)?;
             OpenBook::new(MarkdownSource::new(unpacked), MARKDOWN)
         }
     })
@@ -362,7 +375,7 @@ mod tests {
         std::fs::write(dir.join("bomb.txt.zip"), zip).unwrap();
         let source = BookSource::zip_entry(dir.join("bomb.txt.zip"), "big.txt");
         let target = dir.join("work/content.txt");
-        assert!(extract(&source, "big.txt", &target).is_err());
+        assert!(extract(&source, "big.txt", &target, ZipLimits::DEFAULT).is_err());
         assert!(!target.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

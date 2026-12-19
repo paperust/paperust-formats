@@ -5,8 +5,8 @@ mod corpus;
 
 use std::path::{Path, PathBuf};
 
-use paperust_formats::BookSource;
 use paperust_formats::cover::{CoverStep, find_cover};
+use paperust_formats::{BookSource, ZipLimits};
 
 fn testdata(path: &str) -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata")).join(path)
@@ -60,6 +60,7 @@ fn offered(source: &BookSource, work: &Path, refuse: usize) -> (Vec<Vec<u8>>, Co
             if images.len() > refuse { CoverStep::Done } else { CoverStep::NotFound }
         },
         &mut || false,
+        ZipLimits::DEFAULT,
     );
     let left: Vec<_> = std::fs::read_dir(work).unwrap().flatten().map(|entry| entry.file_name()).collect();
     assert!(left.is_empty(), "left behind: {left:?}");
@@ -161,7 +162,8 @@ fn a_request_to_stop_ends_the_search() {
         r#"<manifest><item id="t" href="t.xhtml"/><item id="x" href="c.png" properties="cover-image"/></manifest>"#;
     let book = epub(&dir, "book.epub", manifest, &[("OEBPS/c.png", &image("png_rgb.png"))]);
     let work = dir.join("work");
-    let step = find_cover(&BookSource::file(&book), &work, &mut |_, _| unreachable!(), &mut || true);
+    let step =
+        find_cover(&BookSource::file(&book), &work, &mut |_, _| unreachable!(), &mut || true, ZipLimits::DEFAULT);
     assert_eq!(step, CoverStep::Cancelled);
     assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -184,17 +186,20 @@ fn metadata_names_the_book_for_the_home_screen() {
     )
     .unwrap();
     assert_eq!(
-        book_metadata(&BookSource::file(&fb2)),
+        book_metadata(&BookSource::file(&fb2), ZipLimits::DEFAULT),
         BookMetadata { title: "Лорем ипсум".into(), author: "Долор Аметов, Tom & Co".into() }
     );
     // Without a title the file names the book; other formats are named by the file.
     std::fs::write(&fb2, "<FictionBook><description><title-info/></description></FictionBook>").unwrap();
-    assert_eq!(book_metadata(&BookSource::file(&fb2)).title, "Файл книги");
+    assert_eq!(book_metadata(&BookSource::file(&fb2), ZipLimits::DEFAULT).title, "Файл книги");
     let txt = dir.join("notes.txt");
     std::fs::write(&txt, "Text").unwrap();
-    assert_eq!(book_metadata(&BookSource::file(&txt)), BookMetadata { title: "notes".into(), author: String::new() });
+    assert_eq!(
+        book_metadata(&BookSource::file(&txt), ZipLimits::DEFAULT),
+        BookMetadata { title: "notes".into(), author: String::new() }
+    );
     let epub = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/books/reference.epub");
-    let epub_meta = book_metadata(&BookSource::file(&epub));
+    let epub_meta = book_metadata(&BookSource::file(&epub), ZipLimits::DEFAULT);
     assert!(!epub_meta.title.is_empty() && epub_meta.title != "reference", "{epub_meta:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -208,7 +213,7 @@ fn metadata_follows_expat_on_empty_elements_and_stops_at_title_info() {
     let book = dir.join("book.fb2");
     let meta = |xml: &str| {
         std::fs::write(&book, xml).unwrap();
-        let found = book_metadata(&BookSource::file(&book));
+        let found = book_metadata(&BookSource::file(&book), ZipLimits::DEFAULT);
         (found.title, found.author)
     };
     assert_eq!(

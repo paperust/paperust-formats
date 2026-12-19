@@ -8,7 +8,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use crate::encoding::{Encoding, detect_encoding};
-use crate::zip::ZipArchive;
+use crate::zip::{ZipArchive, ZipLimits};
 
 const PEEK_SIZE: usize = 4096;
 const CHUNK_SIZE: usize = 2048;
@@ -149,24 +149,22 @@ impl Read for Utf8Source {
     }
 }
 
-/// Opens a book file, or the file `entry` of the zip archive at `path`, as UTF-8 text.
 /// The error of a source whose picture could not be converted now ([`paperust_doc::Picture::Unavailable`]):
 /// the next pull asks for it again.
 pub(crate) fn unavailable() -> io::Error {
     io::Error::from(io::ErrorKind::Other)
 }
 
-pub(crate) fn open_book_source(path: &Path, entry: Option<&str>) -> io::Result<Utf8Source> {
+/// Opens a book file, or the file `entry` of the zip archive at `path` (within `zip`), as UTF-8
+/// text.
+pub(crate) fn open_book_source(path: &Path, entry: Option<&str>, zip: ZipLimits) -> io::Result<Utf8Source> {
     let Some(name) = entry else {
         return Utf8Source::open(path);
     };
-    let archive = ZipArchive::open(path)?;
-    let entry = archive
-        .entries()
-        .iter()
-        .find(|entry| entry.name == name)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
-    Utf8Source::new(Box::new(archive.read(entry)?), entry.uncompressed_size)
+    let archive = ZipArchive::open_with(path, zip)?;
+    let entry =
+        archive.find(name)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
+    Utf8Source::new(Box::new(archive.read(&entry)?), entry.uncompressed_size)
 }
 
 /// Elements open at once that a parser follows. quick-xml keeps the name of every open element

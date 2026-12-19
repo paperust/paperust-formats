@@ -21,7 +21,7 @@ use paperust_doc::{
     Event, EventSource, Image, ImageHandle, ImageSink, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
 };
 use paperust_formats::html::HtmlSource;
-use paperust_formats::{BookSource, Chapters, CssRules, Fb2Source, LongBlocks, MarkdownSource, TextSource};
+use paperust_formats::{BookSource, Chapters, CssRules, Fb2Source, LongBlocks, MarkdownSource, TextSource, ZipLimits};
 
 fn testdata() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata"))
@@ -230,7 +230,7 @@ fn open_gives_the_rules_of_each_format() {
             Some((archive, entry)) => BookSource::zip_entry(books.join(archive), entry),
             None => BookSource::file(books.join(name)),
         };
-        let rules = paperust_formats::open(&source, &work, None).unwrap().rules;
+        let rules = paperust_formats::open(&source, &work, None, ZipLimits::DEFAULT).unwrap().rules;
         (rules.long_blocks, rules.html_blocks)
     };
     assert_eq!(rules("reference.txt"), (LongBlocks::Cut, false));
@@ -240,7 +240,9 @@ fn open_gives_the_rules_of_each_format() {
     assert_eq!(rules("reference.fb2.zip:reference.fb2"), (LongBlocks::MovingMark, false));
     assert_eq!(rules("reference.html"), (LongBlocks::MarkAtSoftBreak, true));
     assert_eq!(rules("reference.epub"), (LongBlocks::MarkAtSoftBreak, true));
-    assert!(paperust_formats::open(&BookSource::file(books.join("cover.jpg")), &work, None).is_err());
+    assert!(
+        paperust_formats::open(&BookSource::file(books.join("cover.jpg")), &work, None, ZipLimits::DEFAULT).is_err()
+    );
     std::fs::remove_dir_all(&work).unwrap();
 }
 
@@ -249,9 +251,14 @@ fn open_gives_the_rules_of_each_format() {
 #[test]
 fn the_package_and_the_language_are_read_as_the_events_come() {
     let books = testdata().join("books");
-    let mut epub = paperust_formats::open(&BookSource::file(books.join("reference.epub")), &std::env::temp_dir(), None)
-        .unwrap()
-        .events;
+    let mut epub = paperust_formats::open(
+        &BookSource::file(books.join("reference.epub")),
+        &std::env::temp_dir(),
+        None,
+        ZipLimits::DEFAULT,
+    )
+    .unwrap()
+    .events;
     assert!(matches!(epub.chapters(), Chapters::Toc(None)));
     epub.next_event().unwrap();
     let Chapters::Toc(Some(book)) = epub.chapters() else { panic!("no package after the first event") };

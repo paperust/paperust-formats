@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use paperust_doc::Event;
-use paperust_formats::{BookSource, FileKind, ZipArchive, single_book};
+use paperust_formats::{BookSource, FileKind, ZipArchive, ZipLimits, single_book};
 
 /// Time for one book in a debug build; the slowest takes a few seconds.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -33,7 +33,7 @@ enum Outcome {
 }
 
 fn pull(source: &BookSource, work: &Path) -> Outcome {
-    let Ok(mut book) = paperust_formats::open(source, work, None) else { return Outcome::Refused };
+    let Ok(mut book) = paperust_formats::open(source, work, None, ZipLimits::DEFAULT) else { return Outcome::Refused };
     let (mut events, mut words) = (0, 0);
     loop {
         match book.events.next_event() {
@@ -62,8 +62,9 @@ fn read(path: &Path, work: &Path) -> Outcome {
         Some(FileKind::ZippedBook(format)) => {
             let Ok(archive) = ZipArchive::open(path) else { return Outcome::Refused };
             match single_book(&archive, format) {
-                Some(entry) => pull(&BookSource::zip_entry(path, entry.name.clone()), work),
-                None => Outcome::Folder,
+                Ok(Some(entry)) => pull(&BookSource::zip_entry(path, entry.name), work),
+                Ok(None) => Outcome::Folder,
+                Err(_) => Outcome::Refused,
             }
         }
         Some(FileKind::Archive) => match ZipArchive::open(path) {

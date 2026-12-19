@@ -12,7 +12,6 @@
 mod package;
 mod toc;
 
-use std::path::Path;
 use std::sync::Arc;
 
 pub use package::{EpubPackage, read_package};
@@ -68,17 +67,19 @@ impl EpubBook {
         self.entries.get(usize::from(spine)).is_some_and(Option::is_some)
     }
 
-    /// Reads the package, the table of contents and the style sheets of the book at `path`, the
-    /// latter as `rules` read them.
-    pub(crate) fn open(path: &Path, rules: CssRules) -> std::io::Result<Self> {
-        let archive = ZipArchive::open(path)?;
-        let package = read_package(&archive)?;
-        let toc = read_toc(&archive, &package);
-        let found: Vec<Option<&crate::zip::ZipEntry>> =
-            package.spine.iter().map(|path| package::find_entry(&archive, path)).collect();
-        let entries = found.iter().map(|entry| entry.map(|entry| entry.name.clone())).collect();
-        let sizes = found.iter().map(|entry| entry.map_or(0, |entry| entry.uncompressed_size)).collect();
-        let style_sheet = load_style_sheets(&archive, &package, rules);
+    /// Reads the package, the table of contents and the style sheets of the book in `archive`,
+    /// the latter as `rules` read them.
+    pub(crate) fn open(archive: &ZipArchive, rules: CssRules) -> std::io::Result<Self> {
+        let package = read_package(archive)?;
+        let toc = read_toc(archive, &package);
+        let mut entries = Vec::with_capacity(package.spine.len());
+        let mut sizes = Vec::with_capacity(package.spine.len());
+        for path in &package.spine {
+            let entry = package::find_entry(archive, path)?;
+            sizes.push(entry.as_ref().map_or(0, |entry| entry.uncompressed_size));
+            entries.push(entry.map(|entry| entry.name));
+        }
+        let style_sheet = load_style_sheets(archive, &package, rules);
         Ok(Self { package, toc, entries, sizes, style_sheet })
     }
 
