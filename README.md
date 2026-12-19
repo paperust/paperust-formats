@@ -16,7 +16,7 @@ zip archives, finds the cover of a book and reads its title and author, and
 
 ## Features
 
-- `open(source, work_dir, images)` opens a `BookSource` (a file, or an entry of a zip archive)
+- `open(source, work_dir, images, zip)` opens a `BookSource` (a file, or an entry of a zip archive)
   by the file extension (`Format`) and returns an `OpenBook`: its events, a
   `Box<dyn BookEvents>` (an `EventSource` that also takes the size of 1em for CSS, says where the
   chapters come from, `Chapters::Events` or the EPUB table of contents `Chapters::Toc`, and
@@ -24,7 +24,8 @@ zip archives, finds the cover of a book and reads its title and author, and
   to keep its pages (the `LongBlocks` rule for paragraphs longer than 512 words, and the HTML
   rules). The pictures of FB2 and EPUB books (`Format::has_pictures`) go to the `images` sink;
   the other formats drop it. Text and Markdown entries of an archive, and an EPUB inside another
-  archive, are first unpacked into `work_dir`.
+  archive, are first unpacked into `work_dir`. An archive beyond `zip` (`ZipLimits`, below) does
+  not open.
 - `FileKind::of_name` classifies a file for the library: a book, a zipped book (`.fb2.zip`,
   `.fbz`, `.md.zip`, `.txt.zip`, `.html.zip`, `.epub.zip`; a book when `single_book` finds
   exactly one file of that format in it), or any other zip, browsed as a folder.
@@ -42,9 +43,11 @@ zip archives, finds the cover of a book and reads its title and author, and
   document of the spine (`EventSource::seek_part`, before the first pull): the book's language,
   then the events of the whole book from that document on, as a page cache that has the documents
   before it laid out needs them. The manifest's style sheets apply to every document; a book with a style sheet that is missing or
-  larger than 64 KiB is read without any. The pictures go to the image sink of `open`, which reads
-  the zip entry in 4 KiB pieces, polling `should_abort`; the archive stays open for the pictures of
-  a document until the batch or the document ends. A picture that could not be converted for a
+  larger than 64 KiB is read without any. The archive is opened once, for the package, and kept
+  (its index, below) for every document and picture until the book ends; before it is used it is
+  checked to be the same file by its size and time, and a changed one, or one whose lookup failed
+  as a card fails, is opened again. The pictures go to the image sink of `open`, which reads
+  the zip entry in 4 KiB pieces, polling `should_abort`. A picture that could not be converted for a
   reason that may pass (a failing card) is an error of the batch, not a placeholder: the next batch
   asks for it again. A document missing from the archive or damaged has no events; any other read
   error (also an archive that cannot be opened) leaves the source where it was, and the next batch
@@ -109,7 +112,15 @@ zip archives, finds the cover of a book and reads its title and author, and
   declaration, an HTML `<meta charset>` or byte statistics; UTF-16 is not supported.
 - `ZipArchive`: stored and deflated entries (`miniz_oxide`), streamed with one 32 KiB inflate
   window; the CRC-32 of every entry read to the end is checked. No zip64, encryption or
-  multi-disk archives.
+  multi-disk archives. Opening reads the end record (searched backwards in 1 KiB pieces) and the
+  central directory (in 2 KiB pieces) once, into an index of 8 bytes an entry: the 32-bit FNV-1a
+  hash of its name and where its record is. `find` looks a name up by its hash and reads the
+  records of the entries with that hash (one, but for a collision) for the name, the sizes and
+  where the data is; `entries` reads the directory again in order. The file stays open for the
+  lookups; every `read` opens it again, so entries can be read side by side. `ZipLimits` caps
+  the entries (8 bytes each, 10,000 by default) and the bytes of the directory (4 MiB, which
+  bound only the time to open it); `open_with` takes them, as do `open`, `find_cover` and
+  `book_metadata`, and the sources (`with_zip_limits`).
 - Pictures in EPUB and FB2 books: the sources hand each picture to the `ImageSink` by its key
   (an EPUB path, an FB2 binary id) with a `PictureBytes` that reads it only when the sink asks
   (an EPUB entry of type JPEG, PNG or BMP by its extension, in 4 KiB pieces; a decoded FB2
@@ -132,7 +143,7 @@ a shortened book, never in a panic or unbounded memory.
 | Where | Limit |
 |---|---|
 | Archive entry unpacked by `open` | 64 MiB (`MAX_UNPACKED_BYTES`) |
-| Zip directory | 10 000 entries (`MAX_ENTRIES`), 4 MiB (`MAX_DIRECTORY_SIZE`) |
+| Zip directory | 10 000 entries and 4 MiB by default (`ZipLimits`, the caller's); an index of 8 bytes an entry, the directory read through 2 KiB |
 | XML parsers | 10 000 open elements (`MAX_OPEN_ELEMENTS`) or 64 KiB of their names (`MAX_OPEN_NAME_BYTES`); 128 KiB per event in FB2 and HTML (`MAX_EVENT_BYTES`) |
 | Nesting | 100 levels in FB2 and HTML (`MAX_DEPTH`) and in NCX (`MAX_NCX_DEPTH`) |
 | Words | 200 bytes in FB2, HTML and Markdown (`MAX_WORD_BYTES`) |
@@ -157,13 +168,13 @@ use std::path::Path;
 
 use paperust_doc::{Event, EventSource};
 use paperust_formats::cover::{CoverStep, find_cover};
-use paperust_formats::{BookSource, Chapters};
+use paperust_formats::{BookSource, Chapters, ZipLimits};
 
 // The working folder of the book: unpacked entries.
 let work_dir = Path::new("cache/sample");
 let source = BookSource::zip_entry("books/sample.fb2.zip", "sample.fb2");
 // No image sink: the pictures are left out.
-let mut book = paperust_formats::open(&source, work_dir, None)?;
+let mut book = paperust_formats::open(&source, work_dir, None, ZipLimits::DEFAULT)?;
 // A layout keys a cache of its pages on the parser version and on its own settings, and
 // follows the rules of the format: here `LongBlocks::MovingMark`.
 println!("parser {}, rules {:?}", paperust_formats::PARSER_VERSION, book.rules);
@@ -185,6 +196,7 @@ let step = find_cover(
         Err(_) => CoverStep::NotFound,
     },
     &mut || false,
+    ZipLimits::DEFAULT,
 );
 println!("cover: {step:?}");
 ```
@@ -269,7 +281,8 @@ the current rules and by those of version 1, within its caps, and styles element
 `css_book` puts a style sheet and a document into an EPUB book and reads it to its end. The book targets open the
 input as a file of their format, with an image sink that reads every picture, and pull its
 events to the end, pausing the source now and then; they check that positions never go back and
-runs stay within `MAX_RUN_BYTES`. They need no fonts and no layout.
+runs stay within `MAX_RUN_BYTES`. `zip` also looks every listed name up again and opens the
+archive within small limits. They need no fonts and no layout.
 
 ```sh
 nix develop -c just fuzz            # every target for 300 s, in parallel
