@@ -30,7 +30,7 @@ pub use html::css::CssRules;
 pub use markdown::{MAX_TITLE_BYTES as MAX_MARKDOWN_TITLE_BYTES, MarkdownSource};
 pub use source::Utf8Source;
 pub use text::TextSource;
-pub use zip::{Entries, ZipArchive, ZipEntry, ZipEntryReader, ZipLimits};
+pub use zip::{Entries, Lookups, ZipArchive, ZipEntry, ZipEntryReader, ZipLimits};
 
 /// Changes whenever a parser of this crate gives different events, and so different pages, for
 /// the same book: other blocks, styles, pictures or page breaks, or other [`Rules`]. A page cache
