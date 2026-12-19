@@ -612,6 +612,23 @@ impl<'a> Element<'a> {
     }
 }
 
+/// Sorts `items` by `key`, in place, keeping the order of equal keys: an insertion sort, as the
+/// slices are short (the matches of an element, at most [`MAX_MATCHES`]) or sorted once per
+/// book (the selectors, at most [`MAX_SELECTORS`], mostly in order already), and the sort of
+/// the standard library costs some 4 KiB of code per type on the C3.
+fn sort_by_key<T: Copy, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    for next in 1..items.len() {
+        let item = items[next];
+        let item_key = key(&item);
+        let mut at = next;
+        while at > 0 && key(&items[at - 1]) > item_key {
+            items[at] = items[at - 1];
+            at -= 1;
+        }
+        items[at] = item;
+    }
+}
+
 /// An open element, as the ancestor of a selector sees it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ancestor {
@@ -754,7 +771,7 @@ impl StyleSheet {
         if in_rule {
             self.add_rule(selector.trim_ascii(), &declarations);
         }
-        self.selectors.sort_unstable_by_key(|selector| (selector.key(), selector.priority));
+        sort_by_key(&mut self.selectors, |selector| (selector.key(), selector.priority));
         self.selectors.shrink_to_fit();
         self.declarations.shrink_to_fit();
         self.ancestors.shrink_to_fit();
@@ -892,7 +909,7 @@ impl StyleSheet {
             count += 1;
         }
         let keys = &mut keys[..count];
-        keys.sort_unstable();
+        sort_by_key(keys, |key| *key);
         let mut found = 0;
         for (index, key) in keys.iter().enumerate() {
             // An id of 0 is none; a key met before has its bucket looked at already.
@@ -908,7 +925,7 @@ impl StyleSheet {
                 }
             }
         }
-        matched[..found].sort_unstable_by_key(|index| self.selectors[usize::from(*index)].priority);
+        sort_by_key(&mut matched[..found], |index| self.selectors[usize::from(*index)].priority);
         found
     }
 
@@ -1242,6 +1259,16 @@ mod tests {
         assert!(sheet.is_empty());
         let sheet = self::sheet(CssRules::CURRENT, "p { text-indent: 1em } .a { color: red }");
         assert_eq!(sheet.len(), 1);
+    }
+
+    #[test]
+    fn the_sort_orders_by_key_and_keeps_equal_keys_in_order() {
+        let mut items = [(3, 'a'), (1, 'b'), (3, 'c'), (0, 'd'), (1, 'e')];
+        sort_by_key(&mut items, |item| item.0);
+        assert_eq!(items, [(0, 'd'), (1, 'b'), (1, 'e'), (3, 'a'), (3, 'c')]);
+        let mut many: Vec<u32> = (0..MAX_SELECTORS as u32).rev().collect();
+        sort_by_key(&mut many, |item| *item);
+        assert!(many.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
