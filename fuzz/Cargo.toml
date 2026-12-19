@@ -85,6 +85,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "css_book"
+path = "fuzz_targets/css_book.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "epub"
 path = "fuzz_targets/epub.rs"
 test = false
