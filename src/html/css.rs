@@ -23,8 +23,10 @@
 //!
 //! [`CssRules`] turns each of these parts off; with all of them off ([`CssRules::VERSION_1`])
 //! the styles are those of parser version 1: a tag, a class or both, applied in that order for
-//! each class of the element (a port of `CssParser.cpp` of the C++ firmware), with the
-//! properties of the first line only.
+//! each class of the element, with the properties of the first line only, a behaviour modelled
+//! on the CSS parser of PapyriX (attributed in `NOTICE`). That holds for style sheets within the
+//! caps below; past them version 2 keeps what fits differently (the bounds of the declarations
+//! and of a selector list cut short).
 //!
 //! Memory: at most [`MAX_SELECTORS`] selectors of 28 bytes (and 16 bytes more for one with an
 //! ancestor) and [`MAX_DECLARATIONS`] declarations of 8 bytes for all style sheets of a book,
@@ -48,7 +50,7 @@ const MAX_SELECTOR_CLASSES: usize = 2;
 pub const MAX_ELEMENT_CLASSES: usize = 8;
 /// Most classes of an open element that the ancestor of a selector looks at.
 const MAX_ANCESTOR_CLASSES: usize = 4;
-/// Most rules applied to one element; more are left out.
+/// Most rules applied to one element; past them, those that would apply first are left out.
 const MAX_MATCHES: usize = 64;
 
 // The order of a selector fits the low bits of its priority.
@@ -612,10 +614,24 @@ impl<'a> Element<'a> {
     }
 }
 
-/// Sorts `items` by `key`, in place, keeping the order of equal keys: an insertion sort, as the
-/// slices are short (the matches of an element, at most [`MAX_MATCHES`]) or sorted once per
-/// book (the selectors, at most [`MAX_SELECTORS`], mostly in order already), and the sort of
-/// the standard library costs some 4 KiB of code per type on the C3.
+/// Pushes `item` if `items` holds fewer than `cap`, growing it at most to `cap` (doubling would
+/// go past it); whether it did.
+fn push_within<T>(items: &mut Vec<T>, item: T, cap: usize) -> bool {
+    if items.len() >= cap {
+        return false;
+    }
+    if items.len() == items.capacity() {
+        let grown = (items.capacity() * 2).clamp(4, cap);
+        items.reserve_exact(grown - items.len());
+    }
+    items.push(item);
+    true
+}
+
+/// Sorts `items` by `key`, in place, keeping the order of equal keys. An insertion sort: the
+/// matches of an element are at most [`MAX_MATCHES`], and the selectors, at most
+/// [`MAX_SELECTORS`], are sorted once per style sheet, at worst some 130,000 moves of 28 bytes;
+/// each instance of the sort of the standard library costs about 4 KiB of code on the C3.
 fn sort_by_key<T: Copy, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
     for next in 1..items.len() {
         let item = items[next];
@@ -703,6 +719,8 @@ impl StyleSheet {
             return false;
         }
         let (mut selector, mut declarations) = (Vec::new(), Vec::new());
+        // The selector list is longer than MAX_SELECTOR_BYTES: its last selector is cut short.
+        let mut selector_cut = false;
         let (mut in_comment, mut in_at_rule, mut in_rule) = (false, false, false);
         let mut quote: Option<u8> = None;
         let mut braces = 0usize;
@@ -744,6 +762,8 @@ impl StyleSheet {
                     declarations.clear();
                 } else if selector.len() < MAX_SELECTOR_BYTES {
                     selector.push(byte);
+                } else {
+                    selector_cut = true;
                 }
                 continue;
             }
@@ -754,7 +774,7 @@ impl StyleSheet {
                 None if byte == b'}' => {
                     braces -= 1;
                     if braces == 0 {
-                        self.add_rule(selector.trim_ascii(), &declarations);
+                        self.add_rule(selector.trim_ascii(), std::mem::take(&mut selector_cut), &declarations);
                         selector.clear();
                         declarations.clear();
                         in_rule = false;
@@ -769,7 +789,7 @@ impl StyleSheet {
         }
         // A rule cut off by the end of the file still counts.
         if in_rule {
-            self.add_rule(selector.trim_ascii(), &declarations);
+            self.add_rule(selector.trim_ascii(), selector_cut, &declarations);
         }
         sort_by_key(&mut self.selectors, |selector| (selector.key(), selector.priority));
         self.selectors.shrink_to_fit();
@@ -784,19 +804,28 @@ impl StyleSheet {
         let start = self.declarations.len();
         let (cascade, rules) = (self.rules.cascade, self.rules);
         let declarations = &mut self.declarations;
+        let mut overflow = false;
         parse_declarations(block, rules, &mut |declaration, marked| {
-            if (!cascade || marked == important) && declarations.len() <= MAX_DECLARATIONS {
-                declarations.push(declaration);
+            if !cascade || marked == important {
+                overflow |= !push_within(declarations, declaration, MAX_DECLARATIONS);
             }
         });
-        if self.declarations.len() > MAX_DECLARATIONS {
+        if overflow {
             self.declarations.truncate(start);
         }
         // Both fit: MAX_DECLARATIONS is below u16::MAX.
         (start as u16, self.declarations.len() as u16)
     }
 
-    fn add_rule(&mut self, selectors: &[u8], block: &[u8]) {
+    /// Adds a rule; `cut`: its selector list was cut short, so that the cascade leaves out its
+    /// last selector, which a cut could make match more than written (`div p` cut to `div`).
+    /// Version 1 kept it.
+    fn add_rule(&mut self, selectors: &[u8], cut: bool, block: &[u8]) {
+        let selectors = match selectors.iter().rposition(|byte| *byte == b',') {
+            _ if !cut || !self.rules.cascade => selectors,
+            Some(comma) => &selectors[..comma],
+            None => &[],
+        };
         if selectors.is_empty() || block.is_empty() {
             return;
         }
@@ -825,16 +854,17 @@ impl StyleSheet {
                 // Fits: there are at most MAX_SELECTORS ancestors.
                 let index = self.ancestors.len() as u16;
                 if combinator != Combinator::None {
-                    self.ancestors.push(ancestor);
+                    push_within(&mut self.ancestors, ancestor, MAX_SELECTORS);
                 }
-                self.selectors.push(Selector {
+                let selector = Selector {
                     subject,
                     priority: u32::from(important) << 31 | specificity << 12 | self.order,
                     start,
                     end,
                     ancestor: index,
                     combinator,
-                });
+                };
+                push_within(&mut self.selectors, selector, MAX_SELECTORS);
                 self.order += 1;
             }
         }
@@ -918,10 +948,23 @@ impl StyleSheet {
             }
             let start = self.selectors.partition_point(|selector| selector.key() < *key);
             for (offset, selector) in self.bucket(*key).iter().enumerate() {
-                if found < MAX_MATCHES && self.matches(selector, element, ancestors) {
-                    // Fits: there are at most MAX_SELECTORS selectors.
-                    matched[found] = (start + offset) as u16;
+                if !self.matches(selector, element, ancestors) {
+                    continue;
+                }
+                // Fits: there are at most MAX_SELECTORS selectors.
+                let index = (start + offset) as u16;
+                if found < MAX_MATCHES {
+                    matched[found] = index;
                     found += 1;
+                    continue;
+                }
+                // Full: the match that would apply first, if it applies before this one, is
+                // left out instead, so the rules that win are kept.
+                let priority = |index: u16| self.selectors[usize::from(index)].priority;
+                if let Some(lowest) = matched.iter_mut().min_by_key(|kept| priority(**kept))
+                    && priority(*lowest) < selector.priority
+                {
+                    *lowest = index;
                 }
             }
         }
@@ -1292,11 +1335,44 @@ mod tests {
                 sheet.add(garbage.as_bytes());
             }
         }
-        // An element that many rules match takes the first MAX_MATCHES that it finds.
+        // An element that more than MAX_MATCHES rules match keeps those that win: the last.
         let many: String = (0..100).map(|n| format!("p.a, p.a {{ margin-top: {n}px }}")).collect();
-        let sheet = sheet(CssRules::CURRENT, &many);
-        assert_eq!(sheet.len(), 200);
-        assert!(style(&sheet, &[], "p", "", "a").margin_top.is_some());
+        let mut matched =
+            sheet(CssRules::CURRENT, &format!("p {{ margin-left: 7px }} {many} .a {{ padding-top: 1px }}"));
+        assert_eq!(matched.len(), 202);
+        let styled = style(&matched, &[], "p", "", "a");
+        // `p` and `.a` apply before every `p.a`, so they are the ones left out.
+        assert_eq!((styled.margin_top, styled.margin_left, styled.padding_top), (px(99.0), None, None));
+        // A second style sheet grows the declarations up to the cap, never past it.
+        let wide: String = (0..1000).map(|n| format!(".v{n} {{ margin: 1px 2px }}")).collect();
+        matched.add(wide.as_bytes());
+        assert!(matched.declarations.capacity() <= MAX_DECLARATIONS);
+        assert!(matched.selectors.capacity() <= MAX_SELECTORS);
+    }
+
+    #[test]
+    fn a_vector_grows_to_its_cap_and_no_further() {
+        let mut items = Vec::new();
+        for item in 0..3000 {
+            assert_eq!(push_within(&mut items, item, MAX_DECLARATIONS), item < MAX_DECLARATIONS);
+            assert!(items.capacity() <= MAX_DECLARATIONS);
+        }
+        let mut odd = Vec::new();
+        (0..100).for_each(|item| _ = push_within(&mut odd, item, 37));
+        assert_eq!((odd.len(), odd.capacity()), (37, 37));
+    }
+
+    #[test]
+    fn a_selector_list_cut_short_loses_its_last_selector() {
+        let css = format!("h1, div{}p {{ margin-top: 5px }}", " ".repeat(MAX_SELECTOR_BYTES));
+        let cut = sheet(CssRules::CURRENT, &css);
+        assert_eq!(style(&cut, &[], "h1", "", "").margin_top, px(5.0));
+        assert_eq!(style(&cut, &[], "div", "", "").margin_top, None, "`div p` cut to `div` is left out");
+        let alone = sheet(CssRules::CURRENT, &format!("div{}p {{ margin-top: 5px }}", " ".repeat(MAX_SELECTOR_BYTES)));
+        assert!(alone.is_empty());
+        // Version 1 kept what was left.
+        let version_1 = sheet(CssRules::VERSION_1, &css);
+        assert_eq!(style(&version_1, &[], "div", "", "").margin_top, px(5.0));
     }
 
     #[test]
