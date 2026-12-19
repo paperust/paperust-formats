@@ -533,8 +533,9 @@ pub struct HtmlSource {
     /// and pictures until the book ends. It is dropped after a lookup that failed as a card
     /// fails and when its file changed, and opened again at the next use.
     archive: Option<ZipArchive>,
-    /// The limits of the archive of an EPUB book, or of an HTML file in one.
-    zip: ZipLimits,
+    /// The limits of the archive of an EPUB book, or of an HTML file in one
+    /// ([`ZipLimits::DEFAULT`] unless [`crate::open`] sets them).
+    pub(crate) zip: ZipLimits,
     /// The paginator's direction, as the events left it.
     rtl: bool,
 
@@ -705,13 +706,6 @@ impl HtmlSource {
     /// The events of the documents of the EPUB book at `path`, one after the other.
     pub fn epub(path: impl Into<PathBuf>) -> Self {
         Self::new(path.into(), None, true)
-    }
-
-    /// Opens the archive of an EPUB book, or of an HTML file in one, within `limits`
-    /// ([`ZipLimits::DEFAULT`] unless set).
-    pub fn with_zip_limits(mut self, limits: ZipLimits) -> Self {
-        self.zip = limits;
-        self
     }
 
     /// Hands the pictures of an EPUB book to `sink`; without one they are placeholders.

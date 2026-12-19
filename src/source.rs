@@ -162,8 +162,7 @@ pub(crate) fn open_book_source(path: &Path, entry: Option<&str>, zip: ZipLimits)
         return Utf8Source::open(path);
     };
     let archive = ZipArchive::open_with(path, zip)?;
-    let entry =
-        archive.find(name)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
+    let entry = archive.entry(name)?;
     Utf8Source::new(Box::new(archive.read(&entry)?), entry.uncompressed_size)
 }
 

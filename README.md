@@ -116,11 +116,12 @@ zip archives, finds the cover of a book and reads its title and author, and
   central directory (in 2 KiB pieces) once, into an index of 8 bytes an entry: the 32-bit FNV-1a
   hash of its name and where its record is. `find` looks a name up by its hash and reads the
   records of the entries with that hash (one, but for a collision) for the name, the sizes and
-  where the data is; `entries` reads the directory again in order. The file stays open for the
-  lookups; every `read` opens it again, so entries can be read side by side. `ZipLimits` caps
-  the entries (8 bytes each, 10,000 by default) and the bytes of the directory (4 MiB, which
-  bound only the time to open it); `open_with` takes them, as do `open`, `find_cover` and
-  `book_metadata`, and the sources (`with_zip_limits`).
+  where the data is (`entry` is the same, with an error for a missing name); `entries` reads the
+  directory again in order. The file stays open for the lookups; every `read` opens it again, so
+  entries can be read side by side. `ZipLimits` caps the entries (8 bytes each, 10,000 by
+  default) and the bytes of the directory (4 MiB, which bound only the time to open it);
+  `open_with` takes them, as do `open` (for the sources it makes), `find_cover` and
+  `book_metadata`.
 - Pictures in EPUB and FB2 books: the sources hand each picture to the `ImageSink` by its key
   (an EPUB path, an FB2 binary id) with a `PictureBytes` that reads it only when the sink asks
   (an EPUB entry of type JPEG, PNG or BMP by its extension, in 4 KiB pieces; a decoded FB2
