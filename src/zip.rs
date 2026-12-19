@@ -308,19 +308,12 @@ impl ZipArchive {
     /// The first entry named `name`, if there is one. Reads the records of the entries whose
     /// names have the same hash, mostly that one; a name no hash matches reads nothing.
     pub fn find(&self, name: &str) -> io::Result<Option<ZipEntry>> {
-        let hash = name_hash(name.as_bytes());
-        let mut window = None;
-        for slot in self.slots.iter().filter(|slot| slot.hash == hash) {
-            let window = match &mut window {
-                Some(window) => window,
-                None => window.insert(self.window(RECORD_CHUNK)?),
-            };
-            let entry = self.record(window, *slot)?;
-            if entry.name == name {
-                return Ok(Some(entry));
-            }
-        }
-        Ok(None)
+        self.lookups().find(name)
+    }
+
+    /// Lookups that share one opening of the file, for many names at once.
+    pub fn lookups(&self) -> Lookups<'_> {
+        Lookups { archive: self, window: None }
     }
 
     /// The first entry named `name`, or an error of kind [`io::ErrorKind::NotFound`].
@@ -328,9 +321,13 @@ impl ZipArchive {
         self.find(name)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))
     }
 
-    /// The directory, through a buffer of `chunk` bytes, with the file opened again.
-    fn window(&self, chunk: usize) -> io::Result<Window> {
-        Ok(Window::new(File::open(&self.path)?, chunk, self.directory_offset + self.directory_size))
+    /// The directory in `kept`, or through a buffer of `chunk` bytes with the file opened again.
+    fn window<'w>(&self, kept: &'w mut Option<Window>, chunk: usize) -> io::Result<&'w mut Window> {
+        if let Some(window) = kept {
+            return Ok(window);
+        }
+        let end = self.directory_offset + self.directory_size;
+        Ok(kept.insert(Window::new(File::open(&self.path)?, chunk, end)))
     }
 
     /// The entry of `slot`, from its record. A record that is not where the index has it
@@ -385,6 +382,29 @@ impl ZipArchive {
     }
 }
 
+/// Lookups of names in an archive that share one opening of its file
+/// ([`ZipArchive::lookups`]).
+pub struct Lookups<'a> {
+    archive: &'a ZipArchive,
+    /// The directory, opened at the first record read.
+    window: Option<Window>,
+}
+
+impl Lookups<'_> {
+    /// As [`ZipArchive::find`].
+    pub fn find(&mut self, name: &str) -> io::Result<Option<ZipEntry>> {
+        let hash = name_hash(name.as_bytes());
+        for slot in self.archive.slots.iter().filter(|slot| slot.hash == hash) {
+            let window = self.archive.window(&mut self.window, RECORD_CHUNK)?;
+            let entry = self.archive.record(window, *slot)?;
+            if entry.name == name {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The entries of an archive, read from its directory one after the other
 /// ([`ZipArchive::entries`]).
 pub struct Entries<'a> {
@@ -399,10 +419,7 @@ impl Iterator for Entries<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let slot = *self.archive.slots.get(self.index)?;
-        let window = match &mut self.window {
-            Some(window) => Ok(window),
-            None => self.archive.window(DIRECTORY_CHUNK).map(|window| self.window.insert(window)),
-        };
+        let window = self.archive.window(&mut self.window, DIRECTORY_CHUNK);
         let entry = window.and_then(|window| self.archive.record(window, slot));
         self.index = if entry.is_ok() { self.index + 1 } else { usize::MAX };
         Some(entry)

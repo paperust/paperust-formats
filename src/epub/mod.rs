@@ -76,8 +76,9 @@ impl EpubBook {
         let toc = read_toc(archive, &package);
         let mut entries = Vec::with_capacity(package.spine.len());
         let mut sizes = Vec::with_capacity(package.spine.len());
+        let mut lookups = archive.lookups();
         for path in &package.spine {
-            let entry = package::find_entry(archive, path)?;
+            let entry = package::find_entry_in(&mut lookups, path)?;
             sizes.push(entry.as_ref().map_or(0, |entry| entry.uncompressed_size));
             entries.push(entry.map(|entry| entry.name));
         }

@@ -116,8 +116,8 @@ zip archives, finds the cover of a book and reads its title and author, and
   central directory (in 2 KiB pieces) once, into an index of 8 bytes an entry: the 32-bit FNV-1a
   hash of its name and where its record is. `find` looks a name up by its hash and reads the
   records of the entries with that hash (one, but for a collision) for the name, the sizes and
-  where the data is (`entry` is the same, with an error for a missing name); `entries` reads the
-  directory again in order. Only the index stays: each lookup and each `read` opens the file
+  where the data is (`entry` is the same, with an error for a missing name; `lookups` shares one
+  opening of the file among many names); `entries` reads the directory again in order. Only the index stays: each lookup and each `read` opens the file
   again, so entries can be read side by side and an archive kept for a book holds no file;
   `is_current` tells whether the file changed (its size and time) since it was opened.
   `ZipLimits` caps the entries (8 bytes each, 10,000 by default) and the bytes of the directory

@@ -13,7 +13,7 @@ use quick_xml::events::{BytesStart, Event};
 
 use crate::html::{attribute_text, reference_text};
 use crate::source::OpenElements;
-use crate::zip::{ZipArchive, ZipEntry};
+use crate::zip::{Lookups, ZipArchive, ZipEntry};
 
 /// Largest container, package or table of contents file read.
 pub(crate) const MAX_PACKAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -58,9 +58,14 @@ pub(crate) fn invalid(message: &str) -> io::Error {
 
 /// The entry at `path`, or at `path` with its `%XX` escapes decoded.
 pub(crate) fn find_entry(archive: &ZipArchive, path: &str) -> io::Result<Option<ZipEntry>> {
-    match archive.find(path)? {
+    find_entry_in(&mut archive.lookups(), path)
+}
+
+/// [`find_entry`] among lookups that share the file.
+pub(crate) fn find_entry_in(lookups: &mut Lookups, path: &str) -> io::Result<Option<ZipEntry>> {
+    match lookups.find(path)? {
         Some(entry) => Ok(Some(entry)),
-        None => percent_decode(path).map_or(Ok(None), |decoded| archive.find(&decoded)),
+        None => percent_decode(path).map_or(Ok(None), |decoded| lookups.find(&decoded)),
     }
 }
 
