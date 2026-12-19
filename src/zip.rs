@@ -65,6 +65,15 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// The error of a central directory that is not what its end record or the index says.
+const DAMAGED: &str = "the zip directory is damaged";
+/// The longest name an archive may have: names of books are far shorter, and a lookup reads a
+/// record with its name at once, so the buffer of the directory stays within a few KiB.
+const MAX_NAME_BYTES: usize = 1024;
+/// The most records of names with one hash that a lookup reads. Real names collide by chance,
+/// one pair in a few million; an archive made to collide would make every lookup read them all.
+const MAX_SAME_HASH: usize = 4;
+
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
@@ -98,7 +107,15 @@ impl Default for ZipLimits {
 /// checks the name of every entry with its hash, so a collision costs a read, never a wrong
 /// entry.
 fn name_hash(name: &[u8]) -> u32 {
-    name.iter().fold(0x811c_9dc5, |hash, byte| hash_step(hash, *byte))
+    finish(name.iter().fold(0x811c_9dc5, |hash, byte| hash_step(hash, *byte)))
+}
+
+/// The hash as the index keeps it; the tests can make every name collide.
+fn finish(hash: u32) -> u32 {
+    #[cfg(test)]
+    return hash & HASH_MASK.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    hash
 }
 
 fn hash_step(hash: u32, byte: u8) -> u32 {
@@ -111,10 +128,10 @@ fn stored_name_hash(raw: &[u8]) -> u32 {
     if std::str::from_utf8(raw).is_ok() {
         return name_hash(raw);
     }
-    raw.iter().fold(0x811c_9dc5, |hash, byte| match *byte {
+    finish(raw.iter().fold(0x811c_9dc5, |hash, byte| match *byte {
         ascii @ ..0x80 => hash_step(hash, ascii),
         high => hash_step(hash_step(hash, 0xC0 | high >> 6), 0x80 | (high & 0x3F)),
-    })
+    }))
 }
 
 /// A stored name: UTF-8, or the bytes read as Latin-1 when they are not valid UTF-8.
@@ -127,6 +144,8 @@ fn decode_name(raw: &[u8]) -> String {
 
 /// Reads `buffer.len()` bytes at `offset` of the file.
 fn read_at(mut file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    #[cfg(test)]
+    READS.with(|reads| reads.set(reads.get() + 1));
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buffer)
 }
@@ -150,9 +169,10 @@ impl Window {
     }
 
     /// The `count` bytes at `offset`; an error if they go past the end of the region.
+    #[inline(never)]
     fn get(&mut self, offset: u64, count: usize) -> io::Result<&[u8]> {
         let wanted_end = offset.checked_add(count as u64).filter(|end| *end <= self.end);
-        let Some(wanted_end) = wanted_end else { return Err(invalid("the zip directory is truncated")) };
+        let Some(wanted_end) = wanted_end else { return Err(invalid(DAMAGED)) };
         if offset < self.start || wanted_end > self.start + self.filled as u64 {
             let size = (count.max(self.chunk) as u64).min(self.end - offset) as usize;
             if self.buffer.len() < size {
@@ -212,6 +232,10 @@ struct Slot {
 thread_local! {
     /// Archives opened by this thread, for the tests that check how often a source opens one.
     pub(crate) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Reads of the file by this thread's archives.
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The bits of a name's hash the index keeps; fewer make names collide.
+    static HASH_MASK: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
 }
 
 /// An open zip archive: its path and the index of its directory.
@@ -259,7 +283,7 @@ impl ZipArchive {
             || directory_size > limits.max_directory_bytes
             || directory_offset + directory_size > size
         {
-            return Err(invalid("the zip directory is too large or damaged"));
+            return Err(invalid(DAMAGED));
         }
 
         // Every record takes at least its fixed part: a count beyond that is damage, and is
@@ -270,9 +294,12 @@ impl ZipArchive {
         for _ in 0..entry_count {
             let header = window.get(directory_offset + offset, RECORD_SIZE)?;
             if u32_at(header, 0) != CENTRAL_FILE_HEADER {
-                return Err(invalid("the zip directory is damaged"));
+                return Err(invalid(DAMAGED));
             }
             let name_len = usize::from(u16_at(header, 28));
+            if name_len > MAX_NAME_BYTES {
+                return Err(invalid("a name in the zip archive is too long"));
+            }
             let skip = u64::from(u16_at(header, 30)) + u64::from(u16_at(header, 32));
             let name = window.get(directory_offset + offset + RECORD_SIZE as u64, name_len)?;
             // The offset is within the directory, which is at most 4 GiB (a 32-bit size).
@@ -330,13 +357,19 @@ impl ZipArchive {
         Ok(kept.insert(Window::new(File::open(&self.path)?, chunk, end)))
     }
 
-    /// The entry of `slot`, from its record. A record that is not where the index has it
+    /// The entry of `slot`, from its record, or `None` if its name is longer than `longest`
+    /// bytes (as stored), which is not read then. A record that is not where the index has it
     /// means the file changed since it was opened.
-    fn record(&self, window: &mut Window, slot: Slot) -> io::Result<ZipEntry> {
+    #[inline(never)]
+    fn record(&self, window: &mut Window, slot: Slot, longest: usize) -> io::Result<Option<ZipEntry>> {
         let at = self.directory_offset + u64::from(slot.record);
         let header = window.get(at, RECORD_SIZE)?;
-        if u32_at(header, 0) != CENTRAL_FILE_HEADER {
-            return Err(invalid("the zip directory is damaged"));
+        let name_len = usize::from(u16_at(header, 28));
+        if u32_at(header, 0) != CENTRAL_FILE_HEADER || name_len > MAX_NAME_BYTES {
+            return Err(invalid(DAMAGED));
+        }
+        if name_len > longest {
+            return Ok(None);
         }
         let flags = u16_at(header, 8);
         // Bit 0 marks an encrypted entry; it stays listed but cannot be read.
@@ -345,9 +378,8 @@ impl ZipArchive {
         let uncompressed_size = u64::from(u32_at(header, 24));
         let crc32 = u32_at(header, 16);
         let header_offset = u64::from(u32_at(header, 42));
-        let name_len = usize::from(u16_at(header, 28));
         let name = decode_name(window.get(at + RECORD_SIZE as u64, name_len)?);
-        Ok(ZipEntry { name, compressed_size, uncompressed_size, crc32, method, header_offset })
+        Ok(Some(ZipEntry { name, compressed_size, uncompressed_size, crc32, method, header_offset }))
     }
 
     /// Opens an entry for sequential reading of its uncompressed content.
@@ -391,17 +423,25 @@ pub struct Lookups<'a> {
 }
 
 impl Lookups<'_> {
-    /// As [`ZipArchive::find`].
+    /// As [`ZipArchive::find`]. Reads at most [`MAX_SAME_HASH`] records; more names with the
+    /// hash of `name` before it is found make the directory damaged. A record whose stored name
+    /// is longer than `name` cannot hold it (a Latin-1 name only grows when decoded), and its
+    /// name is not read.
     pub fn find(&mut self, name: &str) -> io::Result<Option<ZipEntry>> {
         let hash = name_hash(name.as_bytes());
-        for slot in self.archive.slots.iter().filter(|slot| slot.hash == hash) {
+        let mut candidates = self.archive.slots.iter().filter(|slot| slot.hash == hash);
+        for slot in candidates.by_ref().take(MAX_SAME_HASH) {
             let window = self.archive.window(&mut self.window, RECORD_CHUNK)?;
-            let entry = self.archive.record(window, *slot)?;
-            if entry.name == name {
+            if let Some(entry) = self.archive.record(window, *slot, name.len())?
+                && entry.name == name
+            {
                 return Ok(Some(entry));
             }
         }
-        Ok(None)
+        match candidates.next() {
+            Some(_) => Err(invalid(DAMAGED)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -420,7 +460,9 @@ impl Iterator for Entries<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let slot = *self.archive.slots.get(self.index)?;
         let window = self.archive.window(&mut self.window, DIRECTORY_CHUNK);
-        let entry = window.and_then(|window| self.archive.record(window, slot));
+        let entry = window
+            .and_then(|window| self.archive.record(window, slot, MAX_NAME_BYTES))
+            .and_then(|entry| entry.ok_or_else(|| invalid(DAMAGED)));
         self.index = if entry.is_ok() { self.index + 1 } else { usize::MAX };
         Some(entry)
     }
@@ -807,7 +849,8 @@ pub(crate) mod tests {
 
     #[test]
     fn latin1_and_long_names_are_found_by_their_names() {
-        let long = "d/".repeat(1500) + "book.txt";
+        // As long as a name may be: four times a piece of a record, and short of 1 KiB.
+        let long = "d/".repeat(504) + "book.txt";
         let mut zip = build_zip(&[("cafe.txt", b"cafe", false), (long.as_str(), b"long", false)]);
         // Store the first name as Latin-1, which is not valid UTF-8: "caf\xE9.txt".
         while let Some(index) = zip.windows(8).position(|window| window == b"cafe.txt") {
@@ -819,7 +862,35 @@ pub(crate) mod tests {
         assert_eq!(names[0], "caf\u{e9}.txt");
         assert_eq!(names[1], long);
         assert!(archive.find("caf\u{e9}.txt").unwrap().is_some(), "found by the Latin-1 reading");
-        assert!(archive.find(&long).unwrap().is_some(), "a name longer than a piece of the directory");
+        assert!(archive.find(&long).unwrap().is_some(), "a name longer than a piece of a record");
+        std::fs::remove_file(&path).unwrap();
+        // A longer name refuses the archive.
+        let longer = long.clone() + &"x".repeat(MAX_NAME_BYTES + 1 - long.len());
+        let path = temp_zip("names-long", &build_zip(&[(longer.as_str(), b"long", false)]));
+        assert_eq!(ZipArchive::open(&path).err().map(|error| error.kind()), Some(io::ErrorKind::InvalidData));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn names_made_to_collide_cost_a_bounded_number_of_reads() {
+        // Every name has the same hash: as many as an archive made to collide.
+        HASH_MASK.with(|mask| mask.set(0));
+        let names: Vec<String> = (0..50).map(|index| format!("n{index:02}.txt")).collect();
+        let entries: Vec<(&str, &[u8], bool)> = names.iter().map(|name| (name.as_str(), &b"x"[..], false)).collect();
+        let path = temp_zip("collide", &build_zip(&entries));
+        let archive = ZipArchive::open(&path).unwrap();
+        // The first names with a hash are found among the records a lookup reads.
+        assert_eq!(archive.find("n00.txt").unwrap().unwrap().name, "n00.txt");
+        assert_eq!(archive.find("n03.txt").unwrap().unwrap().name, "n03.txt");
+        // A later one makes the directory damaged, after a few reads of the file.
+        let reads = READS.with(std::cell::Cell::get);
+        assert_eq!(archive.find("n40.txt").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let reads = READS.with(std::cell::Cell::get) - reads;
+        assert!(reads <= MAX_SAME_HASH, "{reads} reads");
+        // Records with names longer than the one looked up are skipped, and still counted.
+        assert_eq!(archive.find("n").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Listing reads every record, whatever its hash.
+        assert_eq!(archive.entries().count(), 50);
         std::fs::remove_file(&path).unwrap();
     }
 
