@@ -1140,6 +1140,10 @@ impl HtmlSource {
             return;
         }
         let break_after = Self::bit(self.break_after_at, self.depth);
+        // The indent of the element ends with it, also for the empty block below.
+        while self.indents.last().is_some_and(|(depth, _)| *depth >= self.depth) {
+            self.indents.pop();
+        }
         if block && !break_after && !self.block_words && self.block_align != Align::Default {
             // An empty block takes the reader's alignment again; its insets stay.
             (self.block_align, self.block_role) = (Align::Default, Role::Paragraph);
@@ -1168,9 +1172,6 @@ impl HtmlSource {
         }
         while self.lists.last().is_some_and(|(depth, ..)| *depth >= self.depth) {
             self.lists.pop();
-        }
-        while self.indents.last().is_some_and(|(depth, _)| *depth >= self.depth) {
-            self.indents.pop();
         }
         if self.header_depth == self.depth {
             // The last word, while it still counts as part of the title.
@@ -1268,8 +1269,12 @@ impl HtmlSource {
                 text.start += 2;
                 continue;
             }
-            // A change of emphasis ends the word; an empty element does not.
+            // A change of emphasis ends the word; an empty element does not. The no-break space
+            // of `nowrap` before it stays, at the end of the word it ends.
             if !self.word.is_empty() && (self.bold() != self.word_bold || self.italic() != self.word_italic) {
+                if std::mem::take(&mut self.nowrap_space) {
+                    self.word.extend_from_slice("\u{A0}".as_bytes());
+                }
                 self.flush_word();
             }
             if std::mem::take(&mut self.nowrap_space) {
@@ -2388,6 +2393,70 @@ mod tests {
         let shown = bare(&events);
         assert!(shown.iter().all(|shown| !shown.contains("indent") && !shown.contains("page")), "{shown:?}");
         assert!(shown.contains(&"o") && !shown.contains(&"w"), "no nowrap; `display: none` hid already");
+    }
+
+    #[test]
+    fn css_edge_cases() {
+        let css = ".nb { white-space: nowrap } .c { text-align: center; text-indent: 3em } .sub { display: block }
+                   .end { break-after: page }";
+        let body = "<p class=\"nb\">a b <b>c</b> d</p><div class=\"c\"></div>tail\
+                    <h1>Title <span class=\"sub\">sub</span> end</h1><p>x</p><div class=\"end\">last</div>";
+        let edges = styled("edges", css, body, CssRules::CURRENT);
+        let shown: Vec<&str> =
+            edges.iter().map(|event| event.split_once(':').map_or(event.as_str(), |(_, shown)| shown)).collect();
+        assert_eq!(
+            shown,
+            [
+                "lang ",
+                "<Paragraph Default>",
+                "<Paragraph Default>",
+                // `nowrap` keeps its no-break spaces where the emphasis changes.
+                "a\u{a0}b\u{a0}",
+                "**c\u{a0}**",
+                "d",
+                // An empty block takes the reader's alignment again, and the indent around it.
+                "<Paragraph Center indent 40>",
+                "<Paragraph Default>",
+                "tail",
+                // A block inside a heading is a block of its own, of the heading's alignment
+                // (in an EPUB book the table of contents names the chapters).
+                "<Heading(1) Center>",
+                "**Title**",
+                "<Paragraph Center>",
+                "**sub**",
+                "**end**",
+                "<Paragraph Default>",
+                "x",
+                // A break after the last element of a document: a block that starts a page, left
+                // empty; the paginator leaves out the page it would add.
+                "<Paragraph Default>",
+                "last",
+                "<Paragraph Default page>",
+                "</>",
+            ]
+        );
+        let heading = "<html><body><h1>Title <span style=\"display: block\">sub</span> end</h1><p>x</p></body></html>";
+        let events: Vec<String> =
+            events("heading", heading, usize::MAX).into_iter().filter(|e| !e.ends_with(":~")).collect();
+        // In a whole HTML file the heading still names one chapter by all its words, also those
+        // of the block inside it, until the heading ends.
+        assert_eq!(
+            events,
+            [
+                "0:<Paragraph Default>",
+                "12:<Heading(1) Center>",
+                "16:Chapter(\"\")",
+                "16:TitleStart",
+                "16:**Title**",
+                "22:<Paragraph Center>",
+                "51:**sub**",
+                "62:**end**",
+                "65:TitleEnd",
+                "70:<Paragraph Default>",
+                "73:x",
+                "92:</>",
+            ]
+        );
     }
 
     #[test]
