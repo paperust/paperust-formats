@@ -151,6 +151,13 @@ impl Read for Utf8Source {
 
 /// The error of a source whose picture could not be converted now ([`paperust_doc::Picture::Unavailable`]):
 /// the next pull asks for it again.
+/// An error that reading the document again would only repeat: a damaged archive entry or
+/// markup the XML reader cannot read (an event past its size limit included). Other errors, of
+/// the card, are worth another try.
+pub(crate) fn is_damage(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Unsupported)
+}
+
 pub(crate) fn unavailable() -> io::Error {
     io::Error::from(io::ErrorKind::Other)
 }

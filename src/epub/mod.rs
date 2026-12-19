@@ -22,16 +22,21 @@ use crate::html::css::{CssRules, MAX_STYLE_SHEET_BYTES, StyleSheet};
 use crate::zip::ZipArchive;
 
 /// The rules of all style sheets of the book, as `rules` read them, or none if one of the sheets
-/// cannot be used.
-fn load_style_sheets(archive: &ZipArchive, package: &EpubPackage, rules: CssRules) -> Option<Arc<StyleSheet>> {
+/// is missing, damaged or cannot be used. An error is the card's: a book laid out without its
+/// sheets would keep those pages.
+fn load_style_sheets(
+    archive: &ZipArchive,
+    package: &EpubPackage,
+    rules: CssRules,
+) -> std::io::Result<Option<Arc<StyleSheet>>> {
     let mut sheet = StyleSheet::new(rules);
     for path in &package.style_sheets {
-        let css = package::read_entry(archive, path, MAX_STYLE_SHEET_BYTES as u64).ok()?;
+        let Some(css) = package::read_optional(archive, path, MAX_STYLE_SHEET_BYTES as u64)? else { return Ok(None) };
         if !sheet.add(&css) {
-            return None;
+            return Ok(None);
         }
     }
-    (!sheet.is_empty()).then(|| Arc::new(sheet))
+    Ok((!sheet.is_empty()).then(|| Arc::new(sheet)))
 }
 
 /// What a book is made of once its package is read.
@@ -68,21 +73,32 @@ impl EpubBook {
     }
 
     /// Reads the package, the table of contents and the style sheets of the book in `archive`,
-    /// the latter as `rules` read them.
+    /// the latter as `rules` read them. `should_abort` is polled between the documents of the
+    /// spine, which may be thousands; an abort is an `Interrupted` error.
     // Once a book: kept out of the source's event loop, which would grow by a copy of it.
     #[inline(never)]
-    pub(crate) fn open(archive: &ZipArchive, rules: CssRules) -> std::io::Result<Self> {
+    pub(crate) fn open(
+        archive: &ZipArchive,
+        rules: CssRules,
+        should_abort: &mut dyn FnMut() -> bool,
+    ) -> std::io::Result<Self> {
         let package = read_package(archive)?;
-        let toc = read_toc(archive, &package);
+        let toc = read_toc(archive, &package)?;
         let mut entries = Vec::with_capacity(package.spine.len());
         let mut sizes = Vec::with_capacity(package.spine.len());
+        // The lookups keep the file open; it is let go before the style sheets are read, which
+        // open it for each sheet and its data.
         let mut lookups = archive.lookups();
         for path in &package.spine {
+            if should_abort() {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
             let entry = package::find_entry_in(&mut lookups, path)?;
             sizes.push(entry.as_ref().map_or(0, |entry| entry.uncompressed_size));
             entries.push(entry.map(|entry| entry.name));
         }
-        let style_sheet = load_style_sheets(archive, &package, rules);
+        drop(lookups);
+        let style_sheet = load_style_sheets(archive, &package, rules)?;
         Ok(Self { package, toc, entries, sizes, style_sheet })
     }
 
@@ -100,5 +116,44 @@ impl EpubBook {
     pub(crate) fn anchor_ids(&self, spine: u16) -> Vec<String> {
         let Some(path) = self.package.spine.get(usize::from(spine)) else { return Vec::new() };
         self.toc.iter().filter(|entry| entry.href == *path).filter_map(|entry| entry.fragment.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_error_is_not_a_book_without_its_style_sheets_or_contents() {
+        let dir = std::env::temp_dir().join(format!("paperust-epub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opf = "<package><manifest><item id=\"d\" href=\"d.xhtml\" media-type=\"application/xhtml+xml\"/>\
+                   <item id=\"s\" href=\"s.css\" media-type=\"text/css\"/>\
+                   <item id=\"n\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\
+                   </manifest><spine><itemref idref=\"d\"/></spine></package>";
+        let container = r#"<container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>"#;
+        let nav = r#"<html><body><nav epub:type="toc"><ol><li><a href="d.xhtml">d</a></li></ol></nav></body></html>"#;
+        let entries: [(&str, &[u8], bool); 5] = [
+            ("META-INF/container.xml", container.as_bytes(), true),
+            ("OPS/content.opf", opf.as_bytes(), true),
+            ("OPS/d.xhtml", b"<html><body><p>d</p></body></html>", true),
+            ("OPS/s.css", b"p { font-weight: bold }", true),
+            ("OPS/nav.xhtml", nav.as_bytes(), true),
+        ];
+        let path = dir.join("book.epub");
+        std::fs::write(&path, crate::zip::tests::build_zip(&entries)).unwrap();
+        let archive = ZipArchive::open(&path).unwrap();
+        let mut package = read_package(&archive).unwrap();
+        assert!(load_style_sheets(&archive, &package, CssRules::default()).unwrap().is_some());
+        assert_eq!(read_toc(&archive, &package).unwrap().len(), 1);
+        // A sheet the book does not have: the book goes without its sheets.
+        package.style_sheets.push("OPS/missing.css".into());
+        assert!(load_style_sheets(&archive, &package, CssRules::default()).unwrap().is_none());
+        // The card fails (the file is gone): an error, not a book without sheets or contents.
+        std::fs::remove_file(&path).unwrap();
+        let error = load_style_sheets(&archive, &package, CssRules::default()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(read_toc(&archive, &package).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
