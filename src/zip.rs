@@ -4,7 +4,8 @@
 //! multi-disk archives. Opening an archive reads its central directory once, through a small
 //! buffer, into a compact index: 8 bytes an entry, the hash of its name and where its record
 //! is. A name is looked up by its hash and checked against the record, read again from the
-//! directory; the records give the sizes and where the data is. An entry is decompressed as a
+//! directory; the records give the sizes and where the data is. Only the index stays in memory:
+//! the file is opened again for each lookup and each entry read. An entry is decompressed as a
 //! stream, so its size does not matter; the working memory is one inflate window of 32 KiB plus
 //! small buffers. How many entries an archive may have is the caller's ([`ZipLimits`]).
 
@@ -130,10 +131,9 @@ fn read_at(mut file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
     file.read_exact(buffer)
 }
 
-/// A region of a file read through a buffer. Every refill seeks first, so other reads of the
-/// same file in between do no harm.
-struct Window<'a> {
-    file: &'a File,
+/// A region of a file read through a buffer.
+struct Window {
+    file: File,
     buffer: Vec<u8>,
     /// What a refill reads at least.
     chunk: usize,
@@ -144,8 +144,8 @@ struct Window<'a> {
     end: u64,
 }
 
-impl<'a> Window<'a> {
-    fn new(file: &'a File, chunk: usize, end: u64) -> Self {
+impl Window {
+    fn new(file: File, chunk: usize, end: u64) -> Self {
         Self { file, buffer: Vec::new(), chunk, start: 0, filled: 0, end }
     }
 
@@ -158,7 +158,7 @@ impl<'a> Window<'a> {
             if self.buffer.len() < size {
                 self.buffer.resize(size, 0);
             }
-            read_at(self.file, offset, &mut self.buffer[..size])?;
+            read_at(&self.file, offset, &mut self.buffer[..size])?;
             (self.start, self.filled) = (offset, size);
         }
         let from = (offset - self.start) as usize;
@@ -214,13 +214,12 @@ thread_local! {
     pub(crate) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// An open zip archive: the file and the index of its directory.
+/// An open zip archive: its path and the index of its directory.
 ///
-/// The file stays open while the archive does, for the lookups; every entry read opens it
-/// again, so that entries can be read side by side.
+/// No file stays open: each lookup and each entry read opens the file, so that entries can be
+/// read side by side and an archive kept for a book holds no file of the card.
 pub struct ZipArchive {
     path: PathBuf,
-    file: File,
     /// The size and the time of the file when it was opened.
     size: u64,
     modified: Option<SystemTime>,
@@ -266,7 +265,7 @@ impl ZipArchive {
         // Every record takes at least its fixed part: a count beyond that is damage, and is
         // not allocated for.
         let mut slots = Vec::with_capacity(entry_count.min(directory_size as usize / RECORD_SIZE));
-        let mut window = Window::new(&file, DIRECTORY_CHUNK, directory_offset + directory_size);
+        let mut window = Window::new(file, DIRECTORY_CHUNK, directory_offset + directory_size);
         let mut offset = 0;
         for _ in 0..entry_count {
             let header = window.get(directory_offset + offset, RECORD_SIZE)?;
@@ -281,7 +280,7 @@ impl ZipArchive {
             offset += (RECORD_SIZE + name_len) as u64 + skip;
         }
         let slots = slots.into_boxed_slice();
-        Ok(Self { path: path.to_path_buf(), file, size, modified, directory_offset, directory_size, slots })
+        Ok(Self { path: path.to_path_buf(), size, modified, directory_offset, directory_size, slots })
     }
 
     /// Whether the file at the archive's path is still the one it was opened from, as far as
@@ -303,15 +302,20 @@ impl ZipArchive {
     /// The entries in the order of the directory, read from it as they are asked for. The
     /// first error ends them.
     pub fn entries(&self) -> Entries<'_> {
-        Entries { archive: self, window: self.window(DIRECTORY_CHUNK), index: 0 }
+        Entries { archive: self, window: None, index: 0 }
     }
 
     /// The first entry named `name`, if there is one. Reads the records of the entries whose
-    /// names have the same hash, mostly that one.
+    /// names have the same hash, mostly that one; a name no hash matches reads nothing.
     pub fn find(&self, name: &str) -> io::Result<Option<ZipEntry>> {
         let hash = name_hash(name.as_bytes());
+        let mut window = None;
         for slot in self.slots.iter().filter(|slot| slot.hash == hash) {
-            let entry = self.record(&mut self.window(RECORD_CHUNK), *slot)?;
+            let window = match &mut window {
+                Some(window) => window,
+                None => window.insert(self.window(RECORD_CHUNK)?),
+            };
+            let entry = self.record(window, *slot)?;
             if entry.name == name {
                 return Ok(Some(entry));
             }
@@ -324,8 +328,9 @@ impl ZipArchive {
         self.find(name)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))
     }
 
-    fn window(&self, chunk: usize) -> Window<'_> {
-        Window::new(&self.file, chunk, self.directory_offset + self.directory_size)
+    /// The directory, through a buffer of `chunk` bytes, with the file opened again.
+    fn window(&self, chunk: usize) -> io::Result<Window> {
+        Ok(Window::new(File::open(&self.path)?, chunk, self.directory_offset + self.directory_size))
     }
 
     /// The entry of `slot`, from its record. A record that is not where the index has it
@@ -384,7 +389,8 @@ impl ZipArchive {
 /// ([`ZipArchive::entries`]).
 pub struct Entries<'a> {
     archive: &'a ZipArchive,
-    window: Window<'a>,
+    /// The directory, opened at the first entry.
+    window: Option<Window>,
     index: usize,
 }
 
@@ -393,7 +399,11 @@ impl Iterator for Entries<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let slot = *self.archive.slots.get(self.index)?;
-        let entry = self.archive.record(&mut self.window, slot);
+        let window = match &mut self.window {
+            Some(window) => Ok(window),
+            None => self.archive.window(DIRECTORY_CHUNK).map(|window| self.window.insert(window)),
+        };
+        let entry = window.and_then(|window| self.archive.record(window, slot));
         self.index = if entry.is_ok() { self.index + 1 } else { usize::MAX };
         Some(entry)
     }
