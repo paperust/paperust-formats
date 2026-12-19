@@ -37,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
     std::fs::write(&path, &zip).expect("scratch file");
     let Ok(archive) = ZipArchive::open(&path) else { return };
     if let Ok(package) = read_package(&archive) {
-        read_toc(&archive, &package);
+        let _ = read_toc(&archive, &package);
     }
     common::read_book("toc-book.epub", &zip);
 });

@@ -33,25 +33,26 @@ zip archives, finds the cover of a book and reads its title and author, and
   for the same book; a page cache keys on it together with the settings of its layout. Version 2
   brought the style sheet support below; the decoded streams, and so the positions, stayed.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
-  (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read one
-  after the other, each from a new page (`PageBreak` between them; every document is a part of the
-  paginator's HTML rules and ends with a page of its own), with pages numbered through the book; the
-  position of an event is its document's index in the spine and its offset in it. The source emits
-  an `Anchor` for each id the table of contents points at, so that an entry with a fragment can
-  start on the page the paginator binds it to. The book language selects the hyphenation patterns.
-  Each document starts afresh (in a block of its own, left to right), so the source starts at any
-  document of the spine (`EventSource::seek_part`, before the first pull): the book's language,
-  then the events of the whole book from that document on, as a page cache that has the documents
-  before it laid out needs them. The manifest's style sheets apply to every document; a book with a style sheet that is missing or
-  larger than 64 KiB is read without any. The archive is opened once, for the package, and kept
-  (its index, below) for every document and picture until the book ends; before it is used it is
-  checked to be the same file by its size and time, and a changed one, or one whose lookup failed
-  as a card fails, is opened again. The pictures go to the image sink of `open`, which reads
-  the zip entry in 4 KiB pieces, polling `should_abort`. A picture that could not be converted for a
-  reason that may pass (a failing card) is an error of the batch, not a placeholder: the next batch
-  asks for it again. A document missing from the archive or damaged has no events; any other read
-  error (also an archive that cannot be opened) leaves the source where it was, and the next batch
-  opens the document again and skips to the last markup read.
+  (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read
+  one after the other, each from a new page (`PageBreak` between them; every document is a part of
+  the paginator's HTML rules and ends with a page of its own), with pages numbered through the
+  book; the position of an event is its document's index in the spine and its offset in it. The
+  source emits an `Anchor` for each id the table of contents points at, so that an entry with a
+  fragment can start on the page the paginator binds it to. The book language selects the
+  hyphenation patterns. Each document starts afresh (in a block of its own, left to right), so the
+  source starts at any document of the spine (`EventSource::seek_part`, before the first pull): the
+  book's language, then the events of the whole book from that document on, as a page cache that
+  has the documents before it laid out needs them. The manifest's style sheets apply to every
+  document; a book with a style sheet that is missing or larger than 64 KiB is read without any.
+  The archive is opened once, for the package, and kept (its index, below) for every document and
+  picture until the book ends; before it is used it is checked to be the same file by its size and
+  time, and a changed one, or one whose lookup failed (the document or picture is then tried
+  again), is opened again. The pictures go to the image sink of `open`, which reads the zip entry
+  in 4 KiB pieces, polling `should_abort`. A picture that could not be converted for a reason that
+  may pass (a failing card) is an error of the batch, not a placeholder: the next batch asks for it
+  again. A document missing from the archive or damaged has no events; any other read error (also
+  an archive that cannot be opened) leaves the source where it was, and the next batch opens the
+  document again and skips to the last markup read.
 - FB2 (`Fb2Source`), also from a zip archive, with the rule `LongBlocks::MovingMark` (a paragraph of
   more than 512 words is laid out by its complete lines as its words come). Read once, front to
   back, with continuous page numbers; every `<section>` starts a page and a chapter, named by its
@@ -111,18 +112,20 @@ zip archives, finds the cover of a book and reads its title and author, and
 - `Utf8Source`: text or XML in UTF-8, Windows-1251, KOI8-R or Windows-1252, from the XML
   declaration, an HTML `<meta charset>` or byte statistics; UTF-16 is not supported.
 - `ZipArchive`: stored and deflated entries (`miniz_oxide`), streamed with one 32 KiB inflate
-  window; the CRC-32 of every entry read to the end is checked. No zip64, encryption or
-  multi-disk archives. Opening reads the end record (searched backwards in 1 KiB pieces) and the
-  central directory (in 2 KiB pieces) once, into an index of 8 bytes an entry: the 32-bit FNV-1a
-  hash of its name and where its record is. `find` looks a name up by its hash and reads the
-  records of the entries with that hash (one, but for a collision) for the name, the sizes and
-  where the data is (`entry` is the same, with an error for a missing name; `lookups` shares one
-  opening of the file among many names); `entries` reads the directory again in order. Only the index stays: each lookup and each `read` opens the file
-  again, so entries can be read side by side and an archive kept for a book holds no file;
-  `is_current` tells whether the file changed (its size and time) since it was opened.
-  `ZipLimits` caps the entries (8 bytes each, 10,000 by default) and the bytes of the directory
-  (4 MiB, which bound only the time to open it); `open_with` takes them, as do `open` (for the
-  sources it makes), `find_cover` and `book_metadata`.
+  window; the CRC-32 of every entry read to the end is checked. No zip64, encryption or multi-disk
+  archives. Opening reads the end record (searched backwards in 1 KiB pieces) and the central
+  directory (in 2 KiB pieces) once, into an index of 8 bytes an entry: the 32-bit FNV-1a hash of
+  its name and where its record is (a name longer than 1 KiB refuses the archive). `find` looks a
+  name up by its hash and reads the records of the entries with that hash (one, but for a
+  collision; at most four, a fifth makes the directory damaged; a record with a longer stored name
+  is passed over unread) for the name, the sizes and where the data is (`entry` is the same, with
+  an error for a missing name; `lookups` shares one opening of the file among many names);
+  `entries` reads the directory again in order. Only the index stays: each lookup and each `read`
+  opens the file again, so entries can be read side by side and an archive kept for a book holds no
+  file; `is_current` tells whether the file changed (its size and time) since it was opened.
+  `ZipLimits` caps the entries (8 bytes each, 10,000 by default) and the bytes of the directory (4
+  MiB, which bound only the time to open it); `open_with` takes them, as do `open` (for the sources
+  it makes), `find_cover` and `book_metadata`.
 - Pictures in EPUB and FB2 books: the sources hand each picture to the `ImageSink` by its key
   (an EPUB path, an FB2 binary id) with a `PictureBytes` that reads it only when the sink asks
   (an EPUB entry of type JPEG, PNG or BMP by its extension, in 4 KiB pieces; a decoded FB2

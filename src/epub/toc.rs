@@ -8,7 +8,7 @@ use quick_xml::events::Event;
 
 use super::package::{
     EpubPackage, MAX_HREF_BYTES, MAX_PACKAGE_FILE_BYTES, append_bounded, attribute, clean_text, folder_of, local_name,
-    read_entry, resolve, xml_reader,
+    read_optional, resolve, xml_reader,
 };
 use crate::html::reference_text;
 use crate::source::OpenElements;
@@ -181,25 +181,27 @@ fn coverage(entries: &[TocEntry], spine: &[String]) -> usize {
     entries.iter().filter(|entry| spine.contains(&entry.href)).count()
 }
 
-/// The table of contents of a book; empty if it has none.
-pub fn read_toc(archive: &ZipArchive, package: &EpubPackage) -> Vec<TocEntry> {
-    let read = |path: &str, parse: fn(&[u8], &str) -> Option<Vec<TocEntry>>| {
-        read_entry(archive, path, MAX_PACKAGE_FILE_BYTES).ok().and_then(|data| parse(&data, folder_of(path)))
+/// The table of contents of a book; empty if it has none, or if its files are missing or
+/// damaged. An error is the card's: the table is to be read again.
+pub fn read_toc(archive: &ZipArchive, package: &EpubPackage) -> std::io::Result<Vec<TocEntry>> {
+    let read = |path: Option<&str>, parse: fn(&[u8], &str) -> Option<Vec<TocEntry>>| -> std::io::Result<_> {
+        let Some(path) = path else { return Ok(None) };
+        Ok(read_optional(archive, path, MAX_PACKAGE_FILE_BYTES)?.and_then(|data| parse(&data, folder_of(path))))
     };
-    let nav = package.toc_nav.as_deref().and_then(|path| read(path, parse_nav));
+    let nav = read(package.toc_nav.as_deref(), parse_nav)?;
     let nav_coverage = nav.as_deref().map_or(0, |entries| coverage(entries, &package.spine));
     if let Some(nav) = &nav
         && (package.toc_ncx.is_none() || (!package.spine.is_empty() && nav_coverage >= package.spine.len()))
     {
-        return nav.clone();
+        return Ok(nav.clone());
     }
-    let ncx = package.toc_ncx.as_deref().and_then(|path| read(path, parse_ncx));
-    match (nav, ncx) {
+    let ncx = read(package.toc_ncx.as_deref(), parse_ncx)?;
+    Ok(match (nav, ncx) {
         (Some(nav), Some(ncx)) if !nav.is_empty() && coverage(&ncx, &package.spine) <= nav_coverage => nav,
         (_, Some(ncx)) => ncx,
         (Some(nav), None) => nav,
         (None, None) => Vec::new(),
-    }
+    })
 }
 
 #[cfg(test)]

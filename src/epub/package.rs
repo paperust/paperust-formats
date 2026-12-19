@@ -12,7 +12,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::html::{attribute_text, reference_text};
-use crate::source::OpenElements;
+use crate::source::{OpenElements, is_damage};
 use crate::zip::{Lookups, ZipArchive, ZipEntry};
 
 /// Largest container, package or table of contents file read.
@@ -90,6 +90,23 @@ fn percent_decode(text: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// A file of the archive the book can do without, read whole: `None` if it is missing, damaged or
+/// larger than `limit`. Other errors are the card's, and the caller tries again later rather
+/// than go on without the file.
+pub(crate) fn read_optional(archive: &ZipArchive, path: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let skip_damage = |error: io::Error| if is_damage(error.kind()) { Ok(None) } else { Err(error) };
+    let entry = match find_entry(archive, path) {
+        Ok(Some(entry)) if entry.uncompressed_size <= limit => entry,
+        Ok(_) => return Ok(None),
+        Err(error) => return skip_damage(error),
+    };
+    let mut data = Vec::with_capacity(entry.uncompressed_size as usize);
+    match archive.read(&entry).and_then(|input| input.take(limit).read_to_end(&mut data)) {
+        Ok(_) => Ok(Some(data)),
+        Err(error) => skip_damage(error),
+    }
 }
 
 /// Reads a file of the archive whole, refusing one larger than `limit`.

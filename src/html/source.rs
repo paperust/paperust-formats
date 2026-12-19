@@ -86,7 +86,7 @@ use super::images::{MAX_IMAGE_FILE_BYTES, is_supported_image};
 use super::{attribute_text, reference_text};
 use crate::epub::{EpubBook, find_entry, folder_of, resolve};
 use crate::source::{
-    EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text, unavailable,
+    EventLimit, OpenElements, Utf8Source, document_reader, is_damage, open_book_source, restart, skip_text, unavailable,
 };
 use crate::zip::{ZipArchive, ZipLimits};
 
@@ -146,13 +146,6 @@ fn is_space(byte: u8) -> bool {
 
 fn interrupted() -> io::Error {
     io::Error::from(io::ErrorKind::Interrupted)
-}
-
-/// An error that reading the document again would only repeat: a damaged archive entry or
-/// markup the XML reader cannot read (an event past its size limit included). Other errors, of
-/// the card, are worth another try.
-fn is_damage(kind: io::ErrorKind) -> bool {
-    matches!(kind, io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::Unsupported)
 }
 
 /// How a document opened.
@@ -1390,10 +1383,17 @@ impl HtmlSource {
                 archive.read(&found).and_then(|input| Utf8Source::new(Box::new(input), found.uncompressed_size))
             }
             Ok(None) => return Ok(None),
-            Err(error) => Err(error),
+            Err(error) => {
+                // The directory read well when the archive was opened: a lookup that fails now,
+                // even as damage, is the card's or a changed file's, and the archive is opened
+                // again at the next try.
+                self.archive = None;
+                return Err(if is_damage(error.kind()) { unavailable() } else { error });
+            }
         };
         match opened {
             Ok(source) => Ok(Some(source)),
+            // A damaged entry stays damaged: the document is lost.
             Err(error) if is_damage(error.kind()) => Ok(None),
             Err(error) => {
                 // The card failed: the archive is opened again next time.
@@ -1521,7 +1521,7 @@ impl HtmlSource {
             Phase::Done => Ok(()),
             Phase::Package => {
                 let opened = ZipArchive::open_with(&self.path, self.zip)
-                    .and_then(|archive| Ok((EpubBook::open(&archive, self.css_rules)?, archive)));
+                    .and_then(|archive| Ok((EpubBook::open(&archive, self.css_rules, should_abort)?, archive)));
                 match opened {
                     Ok((book, archive)) => {
                         self.archive = Some(archive);
@@ -1794,7 +1794,10 @@ impl PictureBytes for EntryBytes<'_> {
         }
         // An unknown compression method or a damaged entry will not read any better next time.
         let failure = |error: io::Error| if is_damage(error.kind()) { broken() } else { io::Error::from(error.kind()) };
-        let Some(entry) = find_entry(self.archive, self.name).map_err(failure)? else { return Err(broken()) };
+        // A lookup that fails is not the picture's fault (as for a document): the picture is
+        // tried again, with the archive opened again.
+        let lookup = |error: io::Error| if is_damage(error.kind()) { unavailable() } else { error };
+        let Some(entry) = find_entry(self.archive, self.name).map_err(lookup)? else { return Err(broken()) };
         if entry.uncompressed_size > MAX_IMAGE_FILE_BYTES {
             return Err(broken());
         }
@@ -2630,6 +2633,39 @@ mod tests {
         let rest = drain(&mut source, usize::MAX);
         assert!(rest.iter().any(|event| event.ends_with(":other")));
         assert_eq!(opened() - before, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lookup_that_fails_after_the_opening_is_tried_again() {
+        let dir = scratch("lookup-fails");
+        let path = epub(&dir, &[("a", "<p>one</p>"), ("b", "<p>two</p>")], &[]);
+        let good = std::fs::read(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // The file keeps its size and its time, so the kept index is still taken as current.
+        let put = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        };
+        let mut source = HtmlSource::epub(&path);
+        pull_until(&mut source, ":one");
+        // The record of the second document in the directory (after its local header) breaks.
+        let name = b"OPS/b.xhtml";
+        let at = good.windows(name.len()).rposition(|window| window == name).unwrap();
+        let mut bad = good.clone();
+        bad[at - 46] ^= 0xFF;
+        put(&bad);
+        let error = loop {
+            match source.next_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the book ended without its second document"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Other, "a failure that may pass, not a lost document");
+        put(&good);
+        let rest = drain(&mut source, usize::MAX);
+        assert!(rest.iter().any(|event| event.ends_with(":two")), "{rest:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
