@@ -530,7 +530,7 @@ pub struct HtmlSource {
     /// ([`ZipLimits::DEFAULT`] unless [`crate::open`] sets them).
     pub(crate) zip: ZipLimits,
     /// The paginator's direction, as the events left it.
-    rtl: bool,
+    direction: Direction,
 
     // The document being read.
     reader: Option<HtmlReader>,
@@ -566,8 +566,9 @@ pub struct HtmlSource {
     skip_until_depth: i32,
     preformatted_until_depth: i32,
     rtl_until_depth: i32,
-    /// Direction of the next block.
-    pending_rtl: bool,
+    /// Direction of the next block: that of `dir` or `direction` of the outermost element open
+    /// that has one, else the text's own.
+    pending_direction: Direction,
     /// Bold and italic of the elements open at each depth, one bit per depth; bit zero is the
     /// document.
     bold_at: u128,
@@ -638,7 +639,7 @@ impl HtmlSource {
             images: None,
             archive: None,
             zip: ZipLimits::DEFAULT,
-            rtl: false,
+            direction: Direction::Auto,
             reader: None,
             open_elements: OpenElements::default(),
             started: false,
@@ -660,7 +661,7 @@ impl HtmlSource {
             skip_until_depth: NO_DEPTH,
             preformatted_until_depth: NO_DEPTH,
             rtl_until_depth: NO_DEPTH,
-            pending_rtl: false,
+            pending_direction: Direction::Auto,
             bold_at: 0,
             italic_at: 0,
             pre_at: 0,
@@ -862,10 +863,9 @@ impl HtmlSource {
 
     /// The direction of the block just started.
     fn set_direction(&mut self, at: u64) {
-        if self.rtl != self.pending_rtl {
-            self.rtl = self.pending_rtl;
-            let direction = if self.rtl { Direction::Rtl } else { Direction::Ltr };
-            self.push(Ready::Direction(direction), at);
+        if self.direction != self.pending_direction {
+            self.direction = self.pending_direction;
+            self.push(Ready::Direction(self.direction), at);
         }
     }
 
@@ -1012,7 +1012,7 @@ impl HtmlSource {
         }
 
         if let Some(rtl) = css.rtl {
-            self.pending_rtl = rtl;
+            self.pending_direction = if rtl { Direction::Rtl } else { Direction::Ltr };
             self.rtl_until_depth = self.rtl_until_depth.min(depth);
         }
         if let Some(indent) = css.text_indent {
@@ -1156,7 +1156,7 @@ impl HtmlSource {
         }
         if self.rtl_until_depth == self.depth {
             self.rtl_until_depth = NO_DEPTH;
-            self.pending_rtl = false;
+            self.pending_direction = Direction::Auto;
         }
         let bottom = self.current_box.bottom_inset();
         while self.box_stack.len() > 1 && self.box_stack.last().is_some_and(|(depth, _)| *depth >= self.depth) {
@@ -1429,7 +1429,7 @@ impl HtmlSource {
         self.box_stack.push((-1, root));
         (self.depth, self.skip_until_depth) = (0, NO_DEPTH);
         (self.preformatted_until_depth, self.rtl_until_depth) = (NO_DEPTH, NO_DEPTH);
-        (self.pending_rtl, self.bold_at, self.italic_at, self.pre_spaces) = (false, 0, 0, 0);
+        (self.pending_direction, self.bold_at, self.italic_at, self.pre_spaces) = (Direction::Auto, 0, 0, 0);
         (self.pre_at, self.pre_line_at, self.nowrap_at) = (0, 0, 0);
         (self.displayed_at, self.block_at, self.break_after_at) = (0, 0, 0);
         (self.break_pending, self.nowrap_space) = (false, false);
@@ -2073,7 +2073,7 @@ mod tests {
             "237:r",
             "238:~",
             "242:<Paragraph Default>",
-            "242:Ltr",
+            "242:Auto",
             "245:~",
             "245:l",
             "246:~",
@@ -2523,9 +2523,9 @@ mod tests {
             let mut expected = vec!["0:lang de".to_string()];
             let from = whole.iter().position(first).unwrap_or(whole.len());
             expected.extend(whole[from..].iter().cloned());
-            // A document starts with its block and the direction back to left to right.
-            if let Some(ltr) = expected.iter().take(4).position(|shown| shown.ends_with(":Ltr")) {
-                expected.remove(ltr);
+            // A document starts with its block and the direction back to the text's own.
+            if let Some(auto) = expected.iter().take(4).position(|shown| shown.ends_with(":Auto")) {
+                expected.remove(auto);
             }
             if spine == 0 {
                 assert_eq!(events, whole);
@@ -2741,6 +2741,22 @@ mod tests {
         let logged = log.borrow();
         let asked = logged.iter().find(|line| line.contains("Err")).unwrap();
         assert!(asked.ends_with("Err(InvalidData) 0") && asked.len() < MAX_SRC_BYTES + 40, "{asked}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `dir` and `direction` are what a source says: `ltr` holds even for a paragraph that
+    /// starts with a Hebrew letter, and after the element the direction is the text's again.
+    #[test]
+    fn explicit_directions_hold_and_end_with_their_element() {
+        let doc = r#"<div dir="ltr"><p>אב a</p></div><p>c</p><p style="direction: rtl">d</p><p>e</p>"#;
+        let dir = scratch("directions");
+        let path = epub(&dir, &[("a", doc)], &[]);
+        let events = drain(&mut HtmlSource::epub(&path), usize::MAX);
+        let directions: Vec<&str> = events
+            .iter()
+            .filter_map(|event| ["Ltr", "Rtl", "Auto"].into_iter().find(|name| event.ends_with(&format!(":{name}"))))
+            .collect();
+        assert_eq!(directions, ["Ltr", "Auto", "Rtl", "Auto"], "{events:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

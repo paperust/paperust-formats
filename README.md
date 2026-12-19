@@ -80,7 +80,8 @@ zip archives, finds the cover of a book and reads its title and author, and
   order, the `style` attribute after them and `!important` declarations last; tags match in any
   case. Other selectors (attributes, pseudo-classes, sibling combinators, a third compound) are
   left out rather than matched too widely. Properties: `text-align`, `font-style`, `font-weight`,
-  `direction`, `margin*` and `padding*` (block `Insets`), `display` (`none` hides, `block` and
+  `direction` (with the `dir` attribute: `Direction::Ltr` or `Rtl` to the end of the element,
+  then `Auto`), `margin*` and `padding*` (block `Insets`), `display` (`none` hides, `block` and
   `inline` make an element a block or keep it in the line), `text-indent` (`Block::indent`, also
   inherited; 0 after a line break; a hanging indent is none), `white-space` (`pre`, `pre-wrap`
   and `break-spaces` keep spaces and line breaks, `pre-line` line breaks, `nowrap` joins the words
