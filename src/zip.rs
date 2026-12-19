@@ -96,20 +96,24 @@ impl Default for ZipLimits {
 /// FNV-1a over the bytes of a name, 32 bits: the index has a few thousand names, and a lookup
 /// checks the name of every entry with its hash, so a collision costs a read, never a wrong
 /// entry.
-fn name_hash(bytes: impl IntoIterator<Item = u8>) -> u32 {
-    bytes.into_iter().fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+fn name_hash(name: &[u8]) -> u32 {
+    name.iter().fold(0x811c_9dc5, |hash, byte| hash_step(hash, *byte))
 }
 
-/// The hash of a name as stored, as [`decode_name`] gives it, without making the string.
+fn hash_step(hash: u32, byte: u8) -> u32 {
+    (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+}
+
+/// The hash of a name as stored, as [`decode_name`] gives it, without making the string: a byte
+/// of a Latin-1 name from 0x80 on is two bytes of UTF-8.
 fn stored_name_hash(raw: &[u8]) -> u32 {
     if std::str::from_utf8(raw).is_ok() {
-        return name_hash(raw.iter().copied());
+        return name_hash(raw);
     }
-    name_hash(raw.iter().flat_map(|byte| {
-        let mut utf8 = [0; 2];
-        let length = char::from(*byte).encode_utf8(&mut utf8).len();
-        utf8.into_iter().take(length)
-    }))
+    raw.iter().fold(0x811c_9dc5, |hash, byte| match *byte {
+        ascii @ ..0x80 => hash_step(hash, ascii),
+        high => hash_step(hash_step(hash, 0xC0 | high >> 6), 0x80 | (high & 0x3F)),
+    })
 }
 
 /// A stored name: UTF-8, or the bytes read as Latin-1 when they are not valid UTF-8.
@@ -305,7 +309,7 @@ impl ZipArchive {
     /// The first entry named `name`, if there is one. Reads the records of the entries whose
     /// names have the same hash, mostly that one.
     pub fn find(&self, name: &str) -> io::Result<Option<ZipEntry>> {
-        let hash = name_hash(name.bytes());
+        let hash = name_hash(name.as_bytes());
         for slot in self.slots.iter().filter(|slot| slot.hash == hash) {
             let entry = self.record(&mut self.window(RECORD_CHUNK), *slot)?;
             if entry.name == name {
@@ -313,6 +317,11 @@ impl ZipArchive {
             }
         }
         Ok(None)
+    }
+
+    /// The first entry named `name`, or an error of kind [`io::ErrorKind::NotFound`].
+    pub fn entry(&self, name: &str) -> io::Result<ZipEntry> {
+        self.find(name)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))
     }
 
     fn window(&self, chunk: usize) -> Window<'_> {
@@ -761,7 +770,7 @@ pub(crate) mod tests {
     #[test]
     fn names_with_the_same_hash_are_told_apart() {
         // A known pair of 32-bit FNV-1a collisions.
-        assert_eq!(name_hash(*b"costarring"), name_hash(*b"liquid"));
+        assert_eq!(name_hash(b"costarring"), name_hash(b"liquid"));
         let path = temp_zip("collision", &build_zip(&[("costarring", b"one", false), ("liquid", b"two", false)]));
         let archive = ZipArchive::open(&path).unwrap();
         assert_eq!(archive.find("liquid").unwrap().unwrap().name, "liquid");

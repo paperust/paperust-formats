@@ -69,6 +69,8 @@ impl EpubBook {
 
     /// Reads the package, the table of contents and the style sheets of the book in `archive`,
     /// the latter as `rules` read them.
+    // Once a book: kept out of the source's event loop, which would grow by a copy of it.
+    #[inline(never)]
     pub(crate) fn open(archive: &ZipArchive, rules: CssRules) -> std::io::Result<Self> {
         let package = read_package(archive)?;
         let toc = read_toc(archive, &package);

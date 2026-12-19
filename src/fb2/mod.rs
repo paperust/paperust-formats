@@ -214,8 +214,8 @@ pub struct Fb2Source {
     path: PathBuf,
     /// Name of the book inside the zip archive at `path`, if the book is in an archive.
     entry: Option<String>,
-    /// The limits of that archive.
-    zip: ZipLimits,
+    /// The limits of that archive ([`ZipLimits::DEFAULT`] unless [`crate::open`] sets them).
+    pub(crate) zip: ZipLimits,
     reader: Option<XmlReader>,
     open_elements: OpenElements,
     started: bool,
@@ -323,12 +323,6 @@ impl Fb2Source {
     /// The events of the FB2 book stored as `entry` in the zip archive at `path`.
     pub fn new_zip_entry(path: impl Into<PathBuf>, entry: impl Into<String>) -> Self {
         Self { entry: Some(entry.into()), ..Self::new(path) }
-    }
-
-    /// Opens the archive of a book in one within `limits` ([`ZipLimits::DEFAULT`] unless set).
-    pub fn with_zip_limits(mut self, limits: ZipLimits) -> Self {
-        self.zip = limits;
-        self
     }
 
     /// Hands the pictures of the book to `sink`; without one they are skipped.

@@ -150,9 +150,7 @@ const MAX_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
 /// Copies an archive entry to a file, so that a parser that seeks can read it.
 fn extract(source: &BookSource, entry_name: &str, target: &Path, zip: ZipLimits) -> io::Result<()> {
     let archive = ZipArchive::open_with(&source.path, zip)?;
-    let entry = archive
-        .find(entry_name)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file in the archive"))?;
+    let entry = archive.entry(entry_name)?;
     if entry.uncompressed_size > MAX_UNPACKED_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the file in the archive is too large"));
     }
@@ -261,29 +259,32 @@ const HTML: Rules = Rules { long_blocks: LongBlocks::MarkAtSoftBreak, html_block
 
 fn fb2_book(source: &BookSource, images: Option<Box<dyn ImageSink>>, zip: ZipLimits) -> OpenBook {
     let fb2 = match &source.entry {
-        Some(entry) => Fb2Source::new_zip_entry(&source.path, entry.clone()).with_zip_limits(zip),
+        Some(entry) => Fb2Source::new_zip_entry(&source.path, entry.clone()),
         None => Fb2Source::new(&source.path),
     };
-    let fb2 = match images {
+    let mut fb2 = match images {
         Some(sink) => fb2.with_images(sink),
         None => fb2,
     };
+    fb2.zip = zip;
     OpenBook::new(fb2, FB2)
 }
 
 /// An HTML file is a book whose headings are its chapters. Like the C++ firmware, it has no
 /// hyphenation language, no style sheet and no pictures.
 fn html_book(source: &BookSource, zip: ZipLimits) -> OpenBook {
-    let html = html::HtmlSource::html(&source.path, source.entry.clone()).with_zip_limits(zip);
-    OpenBook::new(html.with_header_sections(), HTML)
+    let mut html = html::HtmlSource::html(&source.path, source.entry.clone()).with_header_sections();
+    html.zip = zip;
+    OpenBook::new(html, HTML)
 }
 
 fn epub_book(path: PathBuf, images: Option<Box<dyn ImageSink>>, zip: ZipLimits) -> OpenBook {
-    let epub = html::HtmlSource::epub(path).with_zip_limits(zip);
-    let epub = match images {
+    let epub = html::HtmlSource::epub(path);
+    let mut epub = match images {
         Some(sink) => epub.with_images(sink),
         None => epub,
     };
+    epub.zip = zip;
     OpenBook::new(epub, HTML)
 }
 

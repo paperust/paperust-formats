@@ -38,8 +38,7 @@ pub(crate) struct BinaryIndex {
 fn open_raw(path: &Path, entry: Option<&str>, zip: ZipLimits) -> io::Result<Box<dyn Read>> {
     let Some(name) = entry else { return Ok(Box::new(File::open(path)?)) };
     let archive = ZipArchive::open_with(path, zip)?;
-    let entry = archive.find(name)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    Ok(Box::new(archive.read(&entry)?))
+    Ok(Box::new(archive.read(&archive.entry(name)?)?))
 }
 
 fn aborted() -> io::Error {
