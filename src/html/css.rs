@@ -1,20 +1,110 @@
-//! Style sheets: the few CSS properties the reader uses, for simple selectors.
+//! Style sheets: the CSS the reader uses, compiled once per book so that styling an element
+//! allocates nothing.
 //!
-//! Port of `CssParser.cpp` and `CssStyle.h` of the C++ firmware. Selectors are a tag (`p`), a
-//! class (`.note`) or both (`p.note`); several may share a rule. Anything else (descendants,
-//! ids, attributes, pseudo-classes) is ignored, and so are `@` rules. Properties:
-//! `text-align`, `font-style`, `font-weight`, `direction`, `margin*`, `padding*`, `display`.
+//! A selector is one compound selector, or two with a descendant (`div.poem p`) or a child
+//! combinator (`ol > li`) between them. A compound is a tag or `*`, at most two classes
+//! (`p.note.small`) and an id (`#title`). Each selector is compiled to the hashes of its tags,
+//! ids and classes, its specificity and its order, and kept in a bucket by the first class of
+//! its subject, else its id, else its tag, else in the universal bucket, so that an element looks
+//! only at the rules that can match it. Anything else leaves the selector out, so that no rule
+//! applies more widely than it is written: attribute selectors, pseudo-classes and
+//! pseudo-elements, the sibling combinators, escapes, a third compound. `@` rules are skipped.
+//!
+//! The cascade: the rules that match an element by specificity, then by order; then its `style`
+//! attribute; then the declarations marked `!important`, in the same order. Tags match in any
+//! case, classes and ids as written.
+//!
+//! Properties: `text-align`, `font-style`, `font-weight`, `direction`, `margin*`, `padding*`,
+//! `display` (`none`, and whether the element is a block or inline), `text-indent`,
+//! `white-space`, `break-before` and `break-after` with their `page-break-*` forms. Lengths
+//! are pixels, `em` and `rem` (the size of 1em that the source is given), `pt` and `%` (of the
+//! page width). `font-size` and `line-height` are not read: they come with the size steps of
+//! headings (see `docs/DOC_IR.md` of the firmware repository).
+//!
+//! [`CssRules`] turns each of these parts off; with all of them off ([`CssRules::VERSION_1`])
+//! the styles are those of parser version 1: a tag, a class or both, applied in that order for
+//! each class of the element (a port of `CssParser.cpp` of the C++ firmware), with the
+//! properties of the first line only.
+//!
+//! Memory: at most [`MAX_SELECTORS`] selectors of 28 bytes (and 16 bytes more for one with an
+//! ancestor) and [`MAX_DECLARATIONS`] declarations of 8 bytes for all style sheets of a book,
+//! whatever they hold: 38 KiB at most, a few KiB for a book's usual style sheet.
 
-use std::collections::HashMap;
-
-/// Most rules kept from all style sheets of a book.
-const MAX_RULES: usize = 512;
-/// Longest selector kept; the rest is cut.
-const MAX_SELECTOR_BYTES: usize = 256;
 /// Largest style sheet read; the C++ firmware refuses larger ones.
 pub const MAX_STYLE_SHEET_BYTES: usize = 64 * 1024;
+/// Longest selector list kept; the rest is cut.
+const MAX_SELECTOR_BYTES: usize = 256;
 /// Longest declaration block kept for one rule.
 const MAX_DECLARATIONS_BYTES: usize = 16 * 1024;
+/// Most selectors kept from all style sheets of a book: each selector of a list counts, and a
+/// rule with `!important` declarations counts twice. Later ones are left out.
+pub const MAX_SELECTORS: usize = 512;
+/// Most declarations kept from all style sheets of a book, a shorthand counting once per side.
+/// A rule whose declarations do not fit any more is left out.
+pub const MAX_DECLARATIONS: usize = 2048;
+/// Most classes in one compound selector; a selector with more is left out.
+const MAX_SELECTOR_CLASSES: usize = 2;
+/// Most classes of an element that selectors look at; later ones match nothing.
+pub const MAX_ELEMENT_CLASSES: usize = 8;
+/// Most classes of an open element that the ancestor of a selector looks at.
+const MAX_ANCESTOR_CLASSES: usize = 4;
+/// Most rules applied to one element; more are left out.
+const MAX_MATCHES: usize = 64;
+
+// The order of a selector fits the low bits of its priority.
+const _: () = assert!(MAX_SELECTORS < 1 << 12);
+
+/// The parts of the style sheet support that came with parser version 2, each of which can be
+/// turned off, so that a test shows which pages each one changes. With all of them off
+/// ([`CssRules::VERSION_1`]) the events are those of version 1; the reader has all of them on
+/// ([`CssRules::CURRENT`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CssRules {
+    /// Selectors with ids, `*`, two classes or an ancestor, ordered by specificity, `!important`,
+    /// and tags in any case. Off: a tag, a class or both, applied in that order for each class
+    /// of the element, and `!important` ignored, as in version 1.
+    pub cascade: bool,
+    /// `text-indent` gives the first-line indent of a block ([`paperust_doc::Block::indent`]);
+    /// a line after `<br>` in such a block is not indented. Off, every block takes the reader's
+    /// setting, as in version 1.
+    pub text_indent: bool,
+    /// `break-before`, `break-after` and `page-break-*` start a page before or after a block
+    /// ([`paperust_doc::Block::break_before`]). Off, only documents start pages, as in version 1.
+    pub page_breaks: bool,
+    /// `white-space`: `pre`, `pre-wrap` and `break-spaces` keep spaces and line breaks as `<pre>`
+    /// does, `pre-line` keeps line breaks, `nowrap` joins the words with no-break spaces. Off,
+    /// only `<pre>` keeps them, as in version 1.
+    pub white_space: bool,
+    /// `display: block` makes an element a block and `display: inline` keeps it in the line of
+    /// the block around it. Off, the tag decides, as in version 1. `display: none` hides either
+    /// way.
+    pub display: bool,
+}
+
+impl CssRules {
+    /// Every rule on: what the reader uses.
+    pub const CURRENT: Self =
+        Self { cascade: true, text_indent: true, page_breaks: true, white_space: true, display: true };
+    /// Every rule off: the events of parser version 1.
+    pub const VERSION_1: Self =
+        Self { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false };
+
+    /// The switches as bits, for a cache key.
+    pub fn bits(&self) -> u32 {
+        let Self { cascade, text_indent, page_breaks, white_space, display } = *self;
+        u32::from(cascade)
+            | u32::from(text_indent) << 1
+            | u32::from(page_breaks) << 2
+            | u32::from(white_space) << 3
+            | u32::from(display) << 4
+    }
+}
+
+impl Default for CssRules {
+    fn default() -> Self {
+        Self::CURRENT
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum CssUnit {
@@ -47,44 +137,54 @@ impl CssLength {
         self.to_pixels(em_size, container_width).round() as i16
     }
 
-    fn parse(value: &str) -> Self {
-        let value = value.trim().to_ascii_lowercase();
-        if value.is_empty() || value == "auto" || value == "inherit" || value == "initial" {
+    fn parse(value: &[u8]) -> Self {
+        let value = value.trim_ascii();
+        if value.is_empty() || is(value, "auto") || is(value, "inherit") || is(value, "initial") {
             return Self::default();
         }
         // The longest prefix that is a number, as `strtof` reads it: sign, digits, point,
         // exponent.
-        let bytes = value.as_bytes();
-        let mut number_end = usize::from(matches!(bytes.first(), Some(b'-' | b'+')));
-        while number_end < bytes.len() && (bytes[number_end].is_ascii_digit() || bytes[number_end] == b'.') {
+        let mut number_end = usize::from(matches!(value.first(), Some(b'-' | b'+')));
+        while number_end < value.len() && (value[number_end].is_ascii_digit() || value[number_end] == b'.') {
             number_end += 1;
         }
-        if matches!(bytes.get(number_end), Some(b'e' | b'E')) {
+        if matches!(value.get(number_end), Some(b'e' | b'E')) {
             let mut exponent_end = number_end + 1;
-            if matches!(bytes.get(exponent_end), Some(b'-' | b'+')) {
+            if matches!(value.get(exponent_end), Some(b'-' | b'+')) {
                 exponent_end += 1;
             }
             let digits_start = exponent_end;
-            while exponent_end < bytes.len() && bytes[exponent_end].is_ascii_digit() {
+            while exponent_end < value.len() && value[exponent_end].is_ascii_digit() {
                 exponent_end += 1;
             }
             if exponent_end > digits_start {
                 number_end = exponent_end;
             }
         }
-        let Ok(number) = value[..number_end].parse::<f32>() else { return Self::default() };
-        if !number.is_finite() {
+        // The prefix is ASCII.
+        let number = std::str::from_utf8(&value[..number_end]).ok().and_then(|number| number.parse::<f32>().ok());
+        let Some(number) = number.filter(|number| number.is_finite()) else {
             return Self::default();
-        }
-        let unit = match value[number_end..].trim() {
-            "em" => CssUnit::Em,
-            "rem" => CssUnit::Rem,
-            "pt" => CssUnit::Points,
-            "%" => CssUnit::Percent,
-            _ => CssUnit::Pixels,
+        };
+        let unit = value[number_end..].trim_ascii();
+        let unit = if is(unit, "em") {
+            CssUnit::Em
+        } else if is(unit, "rem") {
+            CssUnit::Rem
+        } else if is(unit, "pt") {
+            CssUnit::Points
+        } else if unit == b"%" {
+            CssUnit::Percent
+        } else {
+            CssUnit::Pixels
         };
         Self { value: number, unit }
     }
+}
+
+/// A keyword, in any case.
+fn is(value: &[u8], keyword: &str) -> bool {
+    value.eq_ignore_ascii_case(keyword.as_bytes())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +203,32 @@ pub enum Emphasis {
     Inherit,
 }
 
+/// `display`, as far as the reader tells its values apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    /// `none`: the element and what it holds are not shown.
+    Hidden,
+    /// `inline` and its kin: the element stays in the line of the block around it.
+    Inline,
+    /// `block`, `list-item` and the other values of boxes that start on a line of their own.
+    Block,
+    /// Any other value, and every value but `none` with [`CssRules::display`] off: the
+    /// element's tag decides.
+    Default,
+}
+
+/// `white-space`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    /// `pre`, `pre-wrap` and `break-spaces`: spaces and line breaks are kept, as in `<pre>`.
+    Pre,
+    /// `pre-line`: line breaks are kept, spaces collapse.
+    PreLine,
+    /// `nowrap`: spaces collapse into no-break spaces.
+    NoWrap,
+}
+
 /// The properties a rule or a `style` attribute sets; `None` for those it leaves alone.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CssStyle {
@@ -110,7 +236,7 @@ pub struct CssStyle {
     pub italic: Option<Emphasis>,
     pub bold: Option<Emphasis>,
     pub rtl: Option<bool>,
-    pub display_none: Option<bool>,
+    pub display: Option<Display>,
     pub margin_top: Option<CssLength>,
     pub margin_bottom: Option<CssLength>,
     pub margin_left: Option<CssLength>,
@@ -119,133 +245,439 @@ pub struct CssStyle {
     pub padding_bottom: Option<CssLength>,
     pub padding_left: Option<CssLength>,
     pub padding_right: Option<CssLength>,
+    pub text_indent: Option<CssLength>,
+    pub white_space: Option<WhiteSpace>,
+    /// A page starts before the element (`break-before: page` and the like), or not (`auto`,
+    /// `avoid`).
+    pub break_before: Option<bool>,
+    /// A page starts after the element.
+    pub break_after: Option<bool>,
 }
 
 impl CssStyle {
-    fn any_set(&self) -> bool {
-        *self != Self::default()
-    }
-
-    /// Takes every property that `other` sets.
-    pub fn apply_over(&mut self, other: &CssStyle) {
-        macro_rules! take {
-            ($($field:ident),*) => { $( if other.$field.is_some() { self.$field = other.$field; } )* };
-        }
-        take!(
-            text_align,
-            italic,
-            bold,
-            rtl,
-            display_none,
-            margin_top,
-            margin_bottom,
-            margin_left,
-            margin_right,
-            padding_top,
-            padding_bottom,
-            padding_left,
-            padding_right
-        );
-    }
-
-    /// Parses the declarations of a `style` attribute: `text-align: center; margin: 1em`.
-    pub fn parse_inline(declarations: &str) -> Self {
+    /// Parses the declarations of a `style` attribute (`text-align: center; margin: 1em`) that
+    /// `rules` read; those with `!important` come last.
+    pub fn parse_inline(declarations: &[u8], rules: CssRules) -> Self {
         let mut style = Self::default();
-        for declaration in declarations.split(';') {
-            if let Some((name, value)) = declaration.split_once(':') {
-                let name = name.trim();
-                if !name.is_empty() {
-                    style.set_property(&name.to_ascii_lowercase(), value);
-                }
-            }
+        style.apply_inline(declarations, rules, false);
+        if rules.cascade {
+            style.apply_inline(declarations, rules, true);
         }
         style
     }
 
-    fn set_property(&mut self, name: &str, raw_value: &str) {
-        let mut value = raw_value.trim().to_ascii_lowercase();
-        if let Some(important) = value.find("!important") {
-            value = value[..important].trim().to_string();
-        }
-        let value = value.as_str();
-        let emphasis = |on: &[&str]| match value {
-            "inherit" => Some(Emphasis::Inherit),
-            "initial" | "normal" => Some(Emphasis::Off),
-            _ if on.contains(&value) => Some(Emphasis::On),
-            _ => None,
-        };
-        match name {
-            "text-align" if value != "inherit" => {
-                self.text_align = Some(match value {
-                    "right" | "end" => TextAlign::Right,
-                    "center" => TextAlign::Center,
-                    "justify" => TextAlign::Justify,
-                    _ => TextAlign::Left,
-                });
+    /// Applies the declarations of a `style` attribute: with the cascade, those of `important`
+    /// only; without it, all of them.
+    fn apply_inline(&mut self, declarations: &[u8], rules: CssRules, important: bool) {
+        parse_declarations(declarations, rules, &mut |declaration, marked| {
+            if !rules.cascade || marked == important {
+                self.apply(declaration);
             }
-            "font-style" => {
-                if let Some(italic) = emphasis(&["italic", "oblique"]) {
-                    self.italic = Some(italic);
-                }
-            }
-            "font-weight" => {
-                let numeric = value.parse::<u32>().ok().filter(|weight| (100..=900).contains(weight));
-                let keyword = ["normal", "bold", "bolder", "lighter", "inherit", "initial"].contains(&value);
-                if numeric.is_some() || keyword {
-                    self.bold = emphasis(&["bold", "bolder", "700", "800", "900"]).or(Some(Emphasis::Off));
-                }
-            }
-            "direction" => match value {
-                "rtl" => self.rtl = Some(true),
-                "ltr" => self.rtl = Some(false),
-                _ => {}
-            },
-            "display" => self.display_none = Some(value == "none"),
-            "margin-top" => self.margin_top = Some(CssLength::parse(value)),
-            "margin-bottom" => self.margin_bottom = Some(CssLength::parse(value)),
-            "margin-left" => self.margin_left = Some(CssLength::parse(value)),
-            "margin-right" => self.margin_right = Some(CssLength::parse(value)),
-            "padding-top" => self.padding_top = Some(CssLength::parse(value)),
-            "padding-bottom" => self.padding_bottom = Some(CssLength::parse(value)),
-            "padding-left" => self.padding_left = Some(CssLength::parse(value)),
-            "padding-right" => self.padding_right = Some(CssLength::parse(value)),
-            "margin" | "padding" => {
-                let parts: Vec<CssLength> = value.split_ascii_whitespace().take(4).map(CssLength::parse).collect();
-                // One value for all sides; two: vertical, horizontal; three: top, horizontal, bottom.
-                let (top, right, bottom, left) = match parts.as_slice() {
-                    [] => return,
-                    [all] => (*all, *all, *all, *all),
-                    [vertical, horizontal] => (*vertical, *horizontal, *vertical, *horizontal),
-                    [top, horizontal, bottom] => (*top, *horizontal, *bottom, *horizontal),
-                    [top, right, bottom, left, ..] => (*top, *right, *bottom, *left),
+        });
+    }
+
+    fn apply(&mut self, declaration: Declaration) {
+        match declaration {
+            Declaration::TextAlign(align) => self.text_align = Some(align),
+            Declaration::Italic(italic) => self.italic = Some(italic),
+            Declaration::Bold(bold) => self.bold = Some(bold),
+            Declaration::Rtl(rtl) => self.rtl = Some(rtl),
+            Declaration::Display(display) => self.display = Some(display),
+            Declaration::WhiteSpace(white_space) => self.white_space = Some(white_space),
+            Declaration::BreakBefore(page) => self.break_before = Some(page),
+            Declaration::BreakAfter(page) => self.break_after = Some(page),
+            Declaration::Length { property, value, unit } => {
+                let field = match property {
+                    LengthProperty::MarginTop => &mut self.margin_top,
+                    LengthProperty::MarginRight => &mut self.margin_right,
+                    LengthProperty::MarginBottom => &mut self.margin_bottom,
+                    LengthProperty::MarginLeft => &mut self.margin_left,
+                    LengthProperty::PaddingTop => &mut self.padding_top,
+                    LengthProperty::PaddingRight => &mut self.padding_right,
+                    LengthProperty::PaddingBottom => &mut self.padding_bottom,
+                    LengthProperty::PaddingLeft => &mut self.padding_left,
+                    LengthProperty::TextIndent => &mut self.text_indent,
                 };
-                let sides = if name == "margin" {
-                    [&mut self.margin_top, &mut self.margin_right, &mut self.margin_bottom, &mut self.margin_left]
-                } else {
-                    [&mut self.padding_top, &mut self.padding_right, &mut self.padding_bottom, &mut self.padding_left]
-                };
-                for (side, length) in sides.into_iter().zip([top, right, bottom, left]) {
-                    *side = Some(length);
-                }
+                *field = Some(CssLength { value, unit });
             }
-            _ => {}
         }
     }
 }
 
-/// The rules of the style sheets of a book, by selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LengthProperty {
+    MarginTop,
+    MarginRight,
+    MarginBottom,
+    MarginLeft,
+    PaddingTop,
+    PaddingRight,
+    PaddingBottom,
+    PaddingLeft,
+    TextIndent,
+}
+
+const MARGINS: [LengthProperty; 4] =
+    [LengthProperty::MarginTop, LengthProperty::MarginRight, LengthProperty::MarginBottom, LengthProperty::MarginLeft];
+const PADDINGS: [LengthProperty; 4] = [
+    LengthProperty::PaddingTop,
+    LengthProperty::PaddingRight,
+    LengthProperty::PaddingBottom,
+    LengthProperty::PaddingLeft,
+];
+
+/// One property set to one value, as a rule keeps it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Declaration {
+    TextAlign(TextAlign),
+    Italic(Emphasis),
+    Bold(Emphasis),
+    Rtl(bool),
+    Display(Display),
+    /// A length, kept flat so that the declaration takes 8 bytes.
+    Length {
+        property: LengthProperty,
+        unit: CssUnit,
+        value: f32,
+    },
+    WhiteSpace(WhiteSpace),
+    BreakBefore(bool),
+    BreakAfter(bool),
+}
+
+impl Declaration {
+    fn length(property: LengthProperty, length: CssLength) -> Self {
+        Self::Length { property, unit: length.unit, value: length.value }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Declaration>() <= 8);
+const _: () = assert!(std::mem::size_of::<Selector>() <= 28);
+
+/// Calls `out` with each declaration of a block (`text-align: center; margin: 1em`) that `rules`
+/// read, and whether it is marked `!important`.
+fn parse_declarations(block: &[u8], rules: CssRules, out: &mut dyn FnMut(Declaration, bool)) {
+    for declaration in block.split(|byte| *byte == b';') {
+        let Some(colon) = declaration.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let name = declaration[..colon].trim_ascii();
+        if name.is_empty() {
+            continue;
+        }
+        let mut value = declaration[colon + 1..].trim_ascii();
+        let mut important = false;
+        if let Some(at) = value.windows(10).position(|window| is(window, "!important")) {
+            value = value[..at].trim_ascii();
+            important = true;
+        }
+        parse_property(name, value, rules, &mut |declaration| out(declaration, important));
+    }
+}
+
+fn parse_property(name: &[u8], value: &[u8], rules: CssRules, out: &mut dyn FnMut(Declaration)) {
+    // Property names are ASCII and short; a longer one is none the reader knows.
+    let mut lower = [0u8; 20];
+    let Some(lower) = lower.get_mut(..name.len()) else {
+        return;
+    };
+    lower.copy_from_slice(name);
+    lower.make_ascii_lowercase();
+    let emphasis = |on: &[&str]| {
+        if is(value, "inherit") {
+            Some(Emphasis::Inherit)
+        } else if is(value, "initial") || is(value, "normal") {
+            Some(Emphasis::Off)
+        } else {
+            on.iter().any(|keyword| is(value, keyword)).then_some(Emphasis::On)
+        }
+    };
+    let length = |property| Declaration::length(property, CssLength::parse(value));
+    match &*lower {
+        b"text-align" if !is(value, "inherit") => {
+            let align = if is(value, "right") || is(value, "end") {
+                TextAlign::Right
+            } else if is(value, "center") {
+                TextAlign::Center
+            } else if is(value, "justify") {
+                TextAlign::Justify
+            } else {
+                TextAlign::Left
+            };
+            out(Declaration::TextAlign(align));
+        }
+        b"font-style" => {
+            if let Some(italic) = emphasis(&["italic", "oblique"]) {
+                out(Declaration::Italic(italic));
+            }
+        }
+        b"font-weight" => {
+            let numeric = std::str::from_utf8(value)
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|weight| (100..=900).contains(weight));
+            let keyword = ["normal", "bold", "bolder", "lighter", "inherit", "initial"].iter().any(|k| is(value, k));
+            if numeric.is_some() || keyword {
+                let bold = emphasis(&["bold", "bolder", "700", "800", "900"]).unwrap_or(Emphasis::Off);
+                out(Declaration::Bold(bold));
+            }
+        }
+        b"direction" => {
+            if is(value, "rtl") {
+                out(Declaration::Rtl(true));
+            } else if is(value, "ltr") {
+                out(Declaration::Rtl(false));
+            }
+        }
+        b"display" => out(Declaration::Display(display(value, rules))),
+        b"margin-top" => out(length(LengthProperty::MarginTop)),
+        b"margin-bottom" => out(length(LengthProperty::MarginBottom)),
+        b"margin-left" => out(length(LengthProperty::MarginLeft)),
+        b"margin-right" => out(length(LengthProperty::MarginRight)),
+        b"padding-top" => out(length(LengthProperty::PaddingTop)),
+        b"padding-bottom" => out(length(LengthProperty::PaddingBottom)),
+        b"padding-left" => out(length(LengthProperty::PaddingLeft)),
+        b"padding-right" => out(length(LengthProperty::PaddingRight)),
+        b"margin" | b"padding" => {
+            let mut parts = [CssLength::default(); 4];
+            let mut count = 0;
+            for part in value.split(u8::is_ascii_whitespace).filter(|part| !part.is_empty()).take(4) {
+                parts[count] = CssLength::parse(part);
+                count += 1;
+            }
+            // One value for all sides; two: vertical, horizontal; three: top, horizontal, bottom.
+            let [top, right, bottom, left] = match (count, parts) {
+                (0, _) => return,
+                (1, [all, ..]) => [all; 4],
+                (2, [vertical, horizontal, ..]) => [vertical, horizontal, vertical, horizontal],
+                (3, [top, horizontal, bottom, _]) => [top, horizontal, bottom, horizontal],
+                (_, sides) => sides,
+            };
+            let properties = if &*lower == b"margin" { MARGINS } else { PADDINGS };
+            for (property, length) in properties.into_iter().zip([top, right, bottom, left]) {
+                out(Declaration::length(property, length));
+            }
+        }
+        b"text-indent" if rules.text_indent && !is(value, "inherit") => out(length(LengthProperty::TextIndent)),
+        b"white-space" if rules.white_space => {
+            let white_space = if is(value, "normal") {
+                WhiteSpace::Normal
+            } else if is(value, "pre") || is(value, "pre-wrap") || is(value, "break-spaces") {
+                WhiteSpace::Pre
+            } else if is(value, "pre-line") {
+                WhiteSpace::PreLine
+            } else if is(value, "nowrap") {
+                WhiteSpace::NoWrap
+            } else {
+                return;
+            };
+            out(Declaration::WhiteSpace(white_space));
+        }
+        b"break-before" | b"page-break-before" if rules.page_breaks => {
+            if let Some(page) = page_break(value) {
+                out(Declaration::BreakBefore(page));
+            }
+        }
+        b"break-after" | b"page-break-after" if rules.page_breaks => {
+            if let Some(page) = page_break(value) {
+                out(Declaration::BreakAfter(page));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn display(value: &[u8], rules: CssRules) -> Display {
+    const INLINE: [&str; 6] = ["inline", "inline-block", "inline-flex", "inline-grid", "inline-table", "contents"];
+    const BLOCK: [&str; 9] =
+        ["block", "list-item", "flex", "grid", "flow-root", "table", "table-row", "table-cell", "table-caption"];
+    if is(value, "none") {
+        Display::Hidden
+    } else if !rules.display {
+        Display::Default
+    } else if INLINE.iter().any(|keyword| is(value, keyword)) {
+        Display::Inline
+    } else if BLOCK.iter().any(|keyword| is(value, keyword)) {
+        Display::Block
+    } else {
+        Display::Default
+    }
+}
+
+/// Whether a value of `break-before` or `break-after` starts a page.
+fn page_break(value: &[u8]) -> Option<bool> {
+    if ["always", "page", "left", "right", "recto", "verso"].iter().any(|keyword| is(value, keyword)) {
+        Some(true)
+    } else if ["auto", "avoid", "avoid-page", "avoid-column", "column"].iter().any(|keyword| is(value, keyword)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A tag, class or id as selectors compare them: 32-bit FNV-1a, never 0 (which stands for none).
+fn name_hash(name: &[u8], lowercase: bool) -> u32 {
+    let hash = name.iter().fold(0x811c_9dc5u32, |hash, byte| {
+        let byte = if lowercase { byte.to_ascii_lowercase() } else { *byte };
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    hash.max(1)
+}
+
+/// A compound selector: a tag, an id and classes, each 0 for any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Compound {
+    tag: u32,
+    id: u32,
+    classes: [u32; MAX_SELECTOR_CLASSES],
+}
+
+impl Compound {
+    fn matches(&self, tag: u32, id: u32, classes: &[u32]) -> bool {
+        (self.tag == 0 || self.tag == tag)
+            && (self.id == 0 || self.id == id)
+            && self.classes.iter().all(|class| *class == 0 || classes.contains(class))
+    }
+
+    /// The bucket of a selector with this subject: its first class, else its id, else its tag;
+    /// 0 for `*`.
+    fn key(&self) -> u32 {
+        [self.classes[0], self.id, self.tag].into_iter().find(|hash| *hash != 0).unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Combinator {
+    None,
+    Descendant,
+    Child,
+}
+
+/// A selector of a rule, compiled. It is kept in the bucket of [`Compound::key`] of its subject.
+#[derive(Debug, Clone, Copy)]
+struct Selector {
+    subject: Compound,
+    /// The order the cascade applies it in: `!important` in the top bit, the specificity, then
+    /// the order of the rule in the style sheets.
+    priority: u32,
+    /// Its declarations: `StyleSheet::declarations[start..end]`.
+    start: u16,
+    end: u16,
+    /// The compound before the combinator, if there is one: `StyleSheet::ancestors[ancestor]`.
+    ancestor: u16,
+    combinator: Combinator,
+}
+
+impl Selector {
+    fn key(&self) -> u32 {
+        self.subject.key()
+    }
+
+    fn important(&self) -> bool {
+        self.priority >> 31 != 0
+    }
+}
+
+/// An element as selectors see it: the hashes of its tag, its id and its first classes.
+#[derive(Debug, Clone, Copy)]
+pub struct Element<'a> {
+    tag: u32,
+    id: u32,
+    classes: [u32; MAX_ELEMENT_CLASSES],
+    count: usize,
+    /// The `class` attribute, for version 1, which looked at every class in its order.
+    class: &'a [u8],
+}
+
+impl<'a> Element<'a> {
+    /// The element of tag `tag` with the `id` and `class` attributes given (empty if it has
+    /// none), as `rules` match it.
+    pub fn new(rules: CssRules, tag: &[u8], id: &[u8], class: &'a [u8]) -> Self {
+        let mut element = Self {
+            tag: name_hash(tag, rules.cascade),
+            id: if id.is_empty() { 0 } else { name_hash(id, false) },
+            classes: [0; MAX_ELEMENT_CLASSES],
+            count: 0,
+            class,
+        };
+        for class in class.split(u8::is_ascii_whitespace).filter(|class| !class.is_empty()).take(MAX_ELEMENT_CLASSES) {
+            element.classes[element.count] = name_hash(class, false);
+            element.count += 1;
+        }
+        element
+    }
+
+    fn classes(&self) -> &[u32] {
+        &self.classes[..self.count]
+    }
+}
+
+/// An open element, as the ancestor of a selector sees it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ancestor {
+    tag: u32,
+    id: u32,
+    classes: [u32; MAX_ANCESTOR_CLASSES],
+}
+
+impl Ancestor {
+    /// An element that matches no selector but `*`: one whose own entry was not kept.
+    pub const NONE: Self = Self { tag: 0, id: 0, classes: [0; MAX_ANCESTOR_CLASSES] };
+}
+
+impl From<&Element<'_>> for Ancestor {
+    fn from(element: &Element) -> Self {
+        let mut classes = [0; MAX_ANCESTOR_CLASSES];
+        let count = element.count.min(MAX_ANCESTOR_CLASSES);
+        classes[..count].copy_from_slice(&element.classes[..count]);
+        Self { tag: element.tag, id: element.id, classes }
+    }
+}
+
+/// The rules of the style sheets of a book, compiled.
 #[derive(Debug, Clone, Default)]
 pub struct StyleSheet {
-    rules: HashMap<String, CssStyle>,
+    rules: CssRules,
+    /// Sorted by bucket, then by priority.
+    selectors: Vec<Selector>,
+    declarations: Vec<Declaration>,
+    /// The compounds before the combinators of the selectors that have one.
+    ancestors: Vec<Compound>,
+    /// Version 1 only: the hashes of the selectors met, which it capped at [`MAX_SELECTORS`]
+    /// whether or not they could match.
+    seen: Vec<u64>,
+    /// The order of the next selector.
+    order: u32,
 }
 
 impl StyleSheet {
-    pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+    /// An empty sheet that reads style sheets as `rules` say.
+    pub fn new(rules: CssRules) -> Self {
+        Self { rules, ..Self::default() }
     }
 
+    /// The rules it reads by.
+    pub fn rules(&self) -> CssRules {
+        self.rules
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selectors.is_empty()
+    }
+
+    /// The number of selectors kept.
     pub fn len(&self) -> usize {
-        self.rules.len()
+        self.selectors.len()
+    }
+
+    /// The number of declarations kept.
+    pub fn declarations(&self) -> usize {
+        self.declarations.len()
+    }
+
+    /// Some selector has an ancestor, so the open elements matter.
+    pub fn has_ancestors(&self) -> bool {
+        !self.ancestors.is_empty()
     }
 
     /// Adds the rules of a style sheet; a sheet larger than [`MAX_STYLE_SHEET_BYTES`] is refused.
@@ -253,59 +685,59 @@ impl StyleSheet {
         if css.len() > MAX_STYLE_SHEET_BYTES {
             return false;
         }
-        let css = String::from_utf8_lossy(css);
-        let (mut selector, mut declarations) = (String::new(), String::new());
+        let (mut selector, mut declarations) = (Vec::new(), Vec::new());
         let (mut in_comment, mut in_at_rule, mut in_rule) = (false, false, false);
-        let mut quote: Option<char> = None;
+        let mut quote: Option<u8> = None;
         let mut braces = 0usize;
-        let mut chars = css.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if !in_comment && ch == '/' && chars.peek() == Some(&'*') {
-                chars.next();
+        let mut index = 0;
+        while let Some(&byte) = css.get(index) {
+            index += 1;
+            if !in_comment && byte == b'/' && css.get(index) == Some(&b'*') {
+                index += 1;
                 in_comment = true;
                 continue;
             }
             if in_comment {
-                if ch == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
+                if byte == b'*' && css.get(index) == Some(&b'/') {
+                    index += 1;
                     in_comment = false;
                 }
                 continue;
             }
-            if ch == '\r' {
+            if byte == b'\r' {
                 continue;
             }
             if !in_rule {
                 if in_at_rule {
-                    match ch {
-                        '{' => braces += 1,
-                        '}' if braces > 0 => {
+                    match byte {
+                        b'{' => braces += 1,
+                        b'}' if braces > 0 => {
                             braces -= 1;
                             in_at_rule = braces > 0;
                         }
-                        ';' if braces == 0 => in_at_rule = false,
+                        b';' if braces == 0 => in_at_rule = false,
                         _ => {}
                     }
-                } else if ch == '@' {
+                } else if byte == b'@' {
                     in_at_rule = true;
                     braces = 0;
-                } else if ch == '{' {
+                } else if byte == b'{' {
                     in_rule = true;
                     braces = 1;
                     declarations.clear();
                 } else if selector.len() < MAX_SELECTOR_BYTES {
-                    selector.push(ch);
+                    selector.push(byte);
                 }
                 continue;
             }
             match quote {
-                Some(open) if ch == open => quote = None,
-                None if ch == '"' || ch == '\'' => quote = Some(ch),
-                None if ch == '{' => braces += 1,
-                None if ch == '}' => {
+                Some(open) if byte == open => quote = None,
+                None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+                None if byte == b'{' => braces += 1,
+                None if byte == b'}' => {
                     braces -= 1;
                     if braces == 0 {
-                        self.add_rule(selector.trim(), &declarations);
+                        self.add_rule(selector.trim_ascii(), &declarations);
                         selector.clear();
                         declarations.clear();
                         in_rule = false;
@@ -315,54 +747,319 @@ impl StyleSheet {
                 _ => {}
             }
             if declarations.len() < MAX_DECLARATIONS_BYTES {
-                declarations.push(ch);
+                declarations.push(byte);
             }
         }
         // A rule cut off by the end of the file still counts.
         if in_rule {
-            self.add_rule(selector.trim(), &declarations);
+            self.add_rule(selector.trim_ascii(), &declarations);
         }
+        self.selectors.sort_unstable_by_key(|selector| (selector.key(), selector.priority));
+        self.selectors.shrink_to_fit();
+        self.declarations.shrink_to_fit();
+        self.ancestors.shrink_to_fit();
         true
     }
 
-    fn add_rule(&mut self, selectors: &str, declarations: &str) {
-        if selectors.is_empty() || declarations.is_empty() {
+    /// Keeps the declarations of a rule that `important` says (all of them without the
+    /// cascade): their range, empty if there are none or they do not fit.
+    fn keep_declarations(&mut self, block: &[u8], important: bool) -> (u16, u16) {
+        let start = self.declarations.len();
+        let (cascade, rules) = (self.rules.cascade, self.rules);
+        let declarations = &mut self.declarations;
+        parse_declarations(block, rules, &mut |declaration, marked| {
+            if (!cascade || marked == important) && declarations.len() <= MAX_DECLARATIONS {
+                declarations.push(declaration);
+            }
+        });
+        if self.declarations.len() > MAX_DECLARATIONS {
+            self.declarations.truncate(start);
+        }
+        // Both fit: MAX_DECLARATIONS is below u16::MAX.
+        (start as u16, self.declarations.len() as u16)
+    }
+
+    fn add_rule(&mut self, selectors: &[u8], block: &[u8]) {
+        if selectors.is_empty() || block.is_empty() {
             return;
         }
-        let style = CssStyle::parse_inline(declarations);
-        if !style.any_set() {
+        let normal = self.keep_declarations(block, false);
+        let important = if self.rules.cascade { self.keep_declarations(block, true) } else { (0, 0) };
+        if normal.0 == normal.1 && important.0 == important.1 {
             return;
         }
-        for selector in selectors.split(',').map(str::trim) {
-            // Only what the lookup can match: a tag, a class, or both.
-            if selector.is_empty() || selector.contains(['+', '>', '[', ':', '#', '~', '*', ' ', '\t', '\n']) {
+        for selector in selectors.split(|byte| *byte == b',').map(<[u8]>::trim_ascii) {
+            if selector.is_empty() {
                 continue;
             }
-            if let Some(existing) = self.rules.get_mut(selector) {
-                existing.apply_over(&style);
-            } else if self.rules.len() < MAX_RULES {
-                self.rules.insert(selector.to_string(), style);
+            let compiled = if self.rules.cascade {
+                parse_selector(selector)
+            } else {
+                self.parse_selector_version_1(selector)
+                    .map(|subject| (subject, Compound::default(), Combinator::None, 0))
+            };
+            let Some((subject, ancestor, combinator, specificity)) = compiled else {
+                continue;
+            };
+            for ((start, end), important) in [(normal, false), (important, true)] {
+                if start == end || self.selectors.len() >= MAX_SELECTORS {
+                    continue;
+                }
+                // Fits: there are at most MAX_SELECTORS ancestors.
+                let index = self.ancestors.len() as u16;
+                if combinator != Combinator::None {
+                    self.ancestors.push(ancestor);
+                }
+                self.selectors.push(Selector {
+                    subject,
+                    priority: u32::from(important) << 31 | specificity << 12 | self.order,
+                    start,
+                    end,
+                    ancestor: index,
+                    combinator,
+                });
+                self.order += 1;
             }
         }
     }
 
-    /// The style of an element: its tag's rule, then for each class the class rule and the
-    /// tag-and-class rule.
-    pub fn style_of(&self, tag: &str, classes: &str) -> CssStyle {
-        let mut style = CssStyle::default();
-        if let Some(rule) = self.rules.get(tag) {
-            style.apply_over(rule);
+    /// A selector as version 1 kept it: a tag, a class (`.note`) or both (`p.note`), as written.
+    /// It counted every selector without combinators, ids, attributes or pseudo-classes toward
+    /// its cap, also those that it could not match.
+    fn parse_selector_version_1(&mut self, selector: &[u8]) -> Option<Compound> {
+        if selector.iter().any(|byte| b"+>[:#~* \t\n".contains(byte)) {
+            return None;
         }
-        for class in classes.split_ascii_whitespace() {
-            if let Some(rule) = self.rules.get(&format!(".{class}")) {
-                style.apply_over(rule);
+        let hash = selector
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3));
+        if !self.seen.contains(&hash) {
+            if self.seen.len() >= MAX_SELECTORS {
+                return None;
             }
-            if let Some(rule) = self.rules.get(&format!("{tag}.{class}")) {
-                style.apply_over(rule);
-            }
+            self.seen.push(hash);
         }
-        style
+        let mut parts = selector.split(|byte| *byte == b'.');
+        let tag = parts.next().unwrap_or_default();
+        match (parts.next(), parts.next()) {
+            (None, None) => Some(Compound { tag: name_hash(tag, false), ..Compound::default() }),
+            (Some(class), None) if !class.is_empty() => Some(Compound {
+                tag: if tag.is_empty() { 0 } else { name_hash(tag, false) },
+                classes: [name_hash(class, false), 0],
+                ..Compound::default()
+            }),
+            _ => None,
+        }
     }
+
+    fn matches(&self, selector: &Selector, element: &Element, ancestors: &[Ancestor]) -> bool {
+        if !selector.subject.matches(element.tag, element.id, element.classes()) {
+            return false;
+        }
+        let Some(compound) = self.ancestors.get(usize::from(selector.ancestor)) else {
+            return selector.combinator == Combinator::None;
+        };
+        let ancestor = |open: &Ancestor| compound.matches(open.tag, open.id, &open.classes);
+        match selector.combinator {
+            Combinator::None => true,
+            Combinator::Child => ancestors.last().is_some_and(ancestor),
+            Combinator::Descendant => ancestors.iter().any(ancestor),
+        }
+    }
+
+    /// The selectors of the bucket `key`.
+    fn bucket(&self, key: u32) -> &[Selector] {
+        let start = self.selectors.partition_point(|selector| selector.key() < key);
+        let length = self.selectors[start..].partition_point(|selector| selector.key() == key);
+        &self.selectors[start..start + length]
+    }
+
+    fn apply_declarations(&self, selector: &Selector, style: &mut CssStyle) {
+        let declarations = self.declarations.get(usize::from(selector.start)..usize::from(selector.end));
+        for declaration in declarations.unwrap_or_default() {
+            style.apply(*declaration);
+        }
+    }
+
+    /// The rules that match an element, in the order of the cascade: their indexes in
+    /// `matched`, and how many.
+    fn matching(&self, element: &Element, ancestors: &[Ancestor], matched: &mut [u16; MAX_MATCHES]) -> usize {
+        let mut keys = [0u32; MAX_ELEMENT_CLASSES + 3];
+        keys[..element.count].copy_from_slice(element.classes());
+        let mut count = element.count;
+        for key in [element.id, element.tag, 0] {
+            keys[count] = key;
+            count += 1;
+        }
+        let keys = &mut keys[..count];
+        keys.sort_unstable();
+        let mut found = 0;
+        for (index, key) in keys.iter().enumerate() {
+            // An id of 0 is none; a key met before has its bucket looked at already.
+            if (*key == 0 && index > 0) || (index > 0 && keys[index - 1] == *key) {
+                continue;
+            }
+            let start = self.selectors.partition_point(|selector| selector.key() < *key);
+            for (offset, selector) in self.bucket(*key).iter().enumerate() {
+                if found < MAX_MATCHES && self.matches(selector, element, ancestors) {
+                    // Fits: there are at most MAX_SELECTORS selectors.
+                    matched[found] = (start + offset) as u16;
+                    found += 1;
+                }
+            }
+        }
+        matched[..found].sort_unstable_by_key(|index| self.selectors[usize::from(*index)].priority);
+        found
+    }
+
+    /// The styles of version 1: the tag's rules, then for each class the class's rules and
+    /// the tag-and-class rules, each in their order.
+    fn apply_version_1(&self, element: &Element, style: &mut CssStyle) {
+        let tag = element.tag;
+        for selector in self.bucket(tag) {
+            if selector.subject.tag == tag && selector.subject.classes[0] == 0 {
+                self.apply_declarations(selector, style);
+            }
+        }
+        for class in element.class.split(u8::is_ascii_whitespace).filter(|class| !class.is_empty()) {
+            let class = name_hash(class, false);
+            for wanted_tag in [0, tag] {
+                for selector in self.bucket(class) {
+                    if selector.subject.tag == wanted_tag && selector.subject.classes[0] == class {
+                        self.apply_declarations(selector, style);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The style of an element: the rules of `sheet` that match it, inside the open elements
+/// `ancestors` (outermost first), and its `style` attribute `inline`, in the order of the
+/// cascade. Allocates nothing.
+pub fn style_of(
+    sheet: Option<&StyleSheet>,
+    rules: CssRules,
+    element: &Element,
+    ancestors: &[Ancestor],
+    inline: &[u8],
+) -> CssStyle {
+    let mut style = CssStyle::default();
+    if !rules.cascade {
+        if let Some(sheet) = sheet {
+            sheet.apply_version_1(element, &mut style);
+        }
+        style.apply_inline(inline, rules, false);
+        return style;
+    }
+    let mut matched = [0u16; MAX_MATCHES];
+    let (sheet, found) = match sheet {
+        Some(sheet) => (sheet, sheet.matching(element, ancestors, &mut matched)),
+        None => return CssStyle::parse_inline(inline, rules),
+    };
+    let selector = |index: &u16| &sheet.selectors[usize::from(*index)];
+    let important = matched[..found].partition_point(|index| !selector(index).important());
+    for index in &matched[..important] {
+        sheet.apply_declarations(selector(index), &mut style);
+    }
+    style.apply_inline(inline, rules, false);
+    for index in &matched[important..found] {
+        sheet.apply_declarations(selector(index), &mut style);
+    }
+    style.apply_inline(inline, rules, true);
+    style
+}
+
+/// A selector of the cascade: its subject, the ancestor and the combinator before it, and its
+/// specificity (ids, classes and tags in groups of four bits); `None` for what the reader does
+/// not match.
+fn parse_selector(selector: &[u8]) -> Option<(Compound, Compound, Combinator, u32)> {
+    let mut compounds = [Compound::default(); 2];
+    let mut count = 0;
+    let mut specificity = 0;
+    let mut combinator = Combinator::None;
+    // The combinator after the last compound, if one came.
+    let mut pending: Option<Combinator> = None;
+    let mut index = 0;
+    loop {
+        let start = index;
+        while selector.get(index).is_some_and(u8::is_ascii_whitespace) {
+            index += 1;
+        }
+        if index > start && count > 0 && pending.is_none() {
+            pending = Some(Combinator::Descendant);
+        }
+        let Some(&byte) = selector.get(index) else {
+            break;
+        };
+        if byte == b'>' {
+            if count == 0 || pending == Some(Combinator::Child) {
+                return None;
+            }
+            pending = Some(Combinator::Child);
+            index += 1;
+            continue;
+        }
+        if count == 2 {
+            return None;
+        }
+        if count == 1 {
+            combinator = pending.take()?;
+        }
+        let (compound, weight) = parse_compound(selector, &mut index)?;
+        compounds[count] = compound;
+        count += 1;
+        specificity += weight;
+    }
+    if count == 0 || pending == Some(Combinator::Child) {
+        return None;
+    }
+    if count == 1 {
+        return Some((compounds[0], Compound::default(), Combinator::None, specificity));
+    }
+    Some((compounds[1], compounds[0], combinator, specificity))
+}
+
+/// A compound selector at `index`, which it moves past it, and its specificity.
+fn parse_compound(selector: &[u8], index: &mut usize) -> Option<(Compound, u32)> {
+    let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') || *byte >= 0x80;
+    let name = |index: &mut usize| {
+        let start = *index;
+        while selector.get(*index).is_some_and(is_name) {
+            *index += 1;
+        }
+        (*index > start).then(|| &selector[start..*index])
+    };
+    let start = *index;
+    let mut compound = Compound::default();
+    let mut specificity = 0;
+    if selector.get(*index) == Some(&b'*') {
+        *index += 1;
+    } else if let Some(tag) = name(index) {
+        compound.tag = name_hash(tag, true);
+        specificity += 1;
+    }
+    let mut classes = 0;
+    while let Some(&byte) = selector.get(*index) {
+        match byte {
+            b'.' => {
+                *index += 1;
+                let class = name(index)?;
+                *compound.classes.get_mut(classes)? = name_hash(class, false);
+                classes += 1;
+                specificity += 1 << 4;
+            }
+            b'#' if compound.id == 0 => {
+                *index += 1;
+                compound.id = name_hash(name(index)?, false);
+                specificity += 1 << 8;
+            }
+            b'>' => break,
+            _ if byte.is_ascii_whitespace() => break,
+            _ => return None,
+        }
+    }
+    (*index > start).then_some((compound, specificity))
 }
 
 #[cfg(test)]
@@ -377,67 +1074,211 @@ mod tests {
         Some(CssLength { value, unit: CssUnit::Em })
     }
 
+    fn sheet(rules: CssRules, css: &str) -> StyleSheet {
+        let mut sheet = StyleSheet::new(rules);
+        assert!(sheet.add(css.as_bytes()));
+        sheet
+    }
+
+    /// The style of an element `tag` with `classes` and `id`, inside `open` elements given as
+    /// `(tag, id, classes)`.
+    fn style(sheet: &StyleSheet, open: &[(&str, &str, &str)], tag: &str, id: &str, classes: &str) -> CssStyle {
+        let rules = sheet.rules();
+        let ancestors: Vec<Ancestor> = open
+            .iter()
+            .map(|(tag, id, classes)| {
+                Ancestor::from(&Element::new(rules, tag.as_bytes(), id.as_bytes(), classes.as_bytes()))
+            })
+            .collect();
+        let element = Element::new(rules, tag.as_bytes(), id.as_bytes(), classes.as_bytes());
+        style_of(Some(sheet), rules, &element, &ancestors, b"")
+    }
+
     #[test]
-    fn rules_by_tag_class_and_both() {
-        let mut sheet = StyleSheet::default();
-        assert!(sheet.add(
-            b"/* comment { */ @import url(x.css); @media print { p { display: none } }
+    fn rules_by_tag_class_and_both_in_version_1() {
+        let sheet = sheet(
+            CssRules::VERSION_1,
+            "/* comment { */ @import url(x.css); @media print { p { display: none } }
               p, .note { text-align: justify; margin: 0 }
               p.note { font-style: italic !important; }
               .center{text-align:center}
               div > p, a:hover, #id, * { font-weight: bold }
               h1 { font-weight: 700; padding: 1em 2px 3pt }
-              .empty { color: red }"
-        ));
+              .empty { color: red }
+              p { text-indent: 2em; white-space: pre; page-break-before: always }",
+        );
         assert_eq!(sheet.len(), 5, "p, .note, p.note, .center, h1; the rest is unsupported");
-        let style = sheet.style_of("p", "note  center");
+        let style = style(&sheet, &[], "p", "", "note  center");
         assert_eq!(style.text_align, Some(TextAlign::Center), "later classes win");
         assert_eq!(style.italic, Some(Emphasis::On));
         assert_eq!(style.margin_left, px(0.0));
-        assert_eq!(sheet.style_of("div", "").text_align, None);
-        let h1 = sheet.style_of("h1", "");
+        assert_eq!((style.text_indent, style.white_space, style.break_before), (None, None, None), "not read");
+        assert_eq!(self::style(&sheet, &[], "div", "", "").text_align, None);
+        let h1 = self::style(&sheet, &[], "h1", "", "");
         assert_eq!(h1.bold, Some(Emphasis::On));
         assert_eq!((h1.padding_top, h1.padding_left), (em(1.0), px(2.0)));
         assert_eq!(h1.padding_bottom, Some(CssLength { value: 3.0, unit: CssUnit::Points }));
-        assert_eq!(sheet.style_of("p", "").display_none, None, "rules inside @media are skipped");
+        assert_eq!(self::style(&sheet, &[], "p", "", "").display, None, "rules inside @media are skipped");
+        assert_eq!(self::style(&sheet, &[], "P", "", "").text_align, None, "tags as written");
+    }
+
+    #[test]
+    fn version_1_applies_each_class_in_its_order() {
+        let sheet =
+            sheet(CssRules::VERSION_1, "p.b { text-align: right } .a { text-align: center } p { text-align: left }");
+        // The tag first, then for each class its rule and the tag's: `.a` comes after `p.b`.
+        assert_eq!(style(&sheet, &[], "p", "", "b a").text_align, Some(TextAlign::Center));
+        assert_eq!(style(&sheet, &[], "p", "", "a b").text_align, Some(TextAlign::Right));
+    }
+
+    #[test]
+    fn the_cascade_orders_rules_by_specificity_then_order() {
+        let sheet = sheet(
+            CssRules::CURRENT,
+            "p.b { text-align: right } .a { text-align: center } P { text-align: left; font-style: italic }
+             #x { font-weight: bold } p#x.a.b { direction: rtl } * { margin-top: 1px } .a.b.c { margin: 9px }",
+        );
+        assert_eq!(sheet.len(), 6, "three classes are left out");
+        let p = style(&sheet, &[], "p", "x", "b a");
+        assert_eq!(p.text_align, Some(TextAlign::Right), "a tag and a class beat a class");
+        assert_eq!(p.italic, Some(Emphasis::On), "tags in any case");
+        assert_eq!((p.bold, p.rtl, p.margin_top), (Some(Emphasis::On), Some(true), px(1.0)));
+        assert_eq!(style(&sheet, &[], "p", "", "a").text_align, Some(TextAlign::Center));
+        assert_eq!(style(&sheet, &[], "div", "", "").margin_top, px(1.0), "`*` matches every element");
+        assert_eq!(style(&sheet, &[], "p", "y", "a b").rtl, None, "the id is part of the selector");
+    }
+
+    #[test]
+    fn descendants_and_children() {
+        let sheet = sheet(
+            CssRules::CURRENT,
+            "div.poem p { text-align: center } ol > li { font-style: italic } .x .y .z { margin: 1px }
+             body > { margin: 2px } > p { margin: 3px } a + b, a ~ b, p::first-line, p[x] { margin: 4px }",
+        );
+        assert_eq!(sheet.len(), 2);
+        assert!(sheet.has_ancestors());
+        let poem = [("body", "", ""), ("div", "", "poem"), ("blockquote", "", "")];
+        assert_eq!(style(&sheet, &poem, "p", "", "").text_align, Some(TextAlign::Center), "any ancestor");
+        assert_eq!(style(&sheet, &poem[..1], "p", "", "").text_align, None);
+        let list = [("ol", "", ""), ("li", "", "")];
+        assert_eq!(style(&sheet, &list[..1], "li", "", "").italic, Some(Emphasis::On));
+        assert_eq!(style(&sheet, &list, "li", "", "").italic, None, "only the parent");
+    }
+
+    #[test]
+    fn important_declarations_come_last() {
+        let sheet = sheet(CssRules::CURRENT, "p.a { text-align: right } p { text-align: center !IMPORTANT; }");
+        assert_eq!(sheet.len(), 2);
+        let element = Element::new(CssRules::CURRENT, b"p", b"", b"a");
+        let styled = |inline: &[u8]| style_of(Some(&sheet), CssRules::CURRENT, &element, &[], inline);
+        assert_eq!(styled(b"").text_align, Some(TextAlign::Center));
+        assert_eq!(styled(b"text-align: left").text_align, Some(TextAlign::Center));
+        assert_eq!(styled(b"text-align: left !important").text_align, Some(TextAlign::Left));
+        let version_1 = StyleSheet::new(CssRules::VERSION_1);
+        let styled =
+            style_of(Some(&version_1), CssRules::VERSION_1, &element, &[], b"margin: 1px !important; margin-top: 2px");
+        assert_eq!((styled.margin_top, styled.margin_left), (px(2.0), px(1.0)), "in their order");
     }
 
     #[test]
     fn values() {
         let style = CssStyle::parse_inline(
-            "TEXT-ALIGN: End; font-weight: 400; font-style: oblique; direction: rtl; margin: 1em 2em; display:block",
+            b"TEXT-ALIGN: End; font-weight: 400; font-style: oblique; direction: rtl; margin: 1em 2em; display:block",
+            CssRules::VERSION_1,
         );
         assert_eq!(style.text_align, Some(TextAlign::Right));
         assert_eq!(style.bold, Some(Emphasis::Off));
         assert_eq!(style.italic, Some(Emphasis::On));
         assert_eq!(style.rtl, Some(true));
         assert_eq!((style.margin_top, style.margin_right, style.margin_bottom), (em(1.0), em(2.0), em(1.0)));
-        assert_eq!(style.display_none, Some(false));
-        let style =
-            CssStyle::parse_inline("font-weight: heavy; font-style: wavy; margin-left: 50%; text-align: inherit");
+        assert_eq!(style.display, Some(Display::Default));
+        let style = CssStyle::parse_inline(
+            b"font-weight: heavy; font-style: wavy; margin-left: 50%; text-align: inherit",
+            CssRules::CURRENT,
+        );
         assert_eq!((style.bold, style.italic, style.text_align), (None, None, None));
         assert_eq!(style.margin_left, Some(CssLength { value: 50.0, unit: CssUnit::Percent }));
-        assert_eq!(CssLength::parse("-1.5rem"), CssLength { value: -1.5, unit: CssUnit::Rem });
-        assert_eq!(CssLength::parse("auto"), CssLength::default());
-        assert_eq!(CssLength::parse("1e999px"), CssLength::default(), "not finite");
-        assert_eq!(CssLength::parse("12").to_pixels_i16(10.0, 0.0), 12);
-        assert_eq!(CssLength::parse("2em").to_pixels_i16(10.0, 0.0), 20);
-        assert_eq!(CssLength::parse("1e30").to_pixels_i16(10.0, 0.0), i16::MAX, "saturates");
-        assert_eq!(CssLength::parse("2.5e1em"), CssLength { value: 25.0, unit: CssUnit::Em });
-        assert_eq!(CssLength::parse("3em").unit, CssUnit::Em, "an e that starts the unit is not an exponent");
+        assert_eq!(CssLength::parse(b"-1.5rem"), CssLength { value: -1.5, unit: CssUnit::Rem });
+        assert_eq!(CssLength::parse(b"auto"), CssLength::default());
+        assert_eq!(CssLength::parse(b"1e999px"), CssLength::default(), "not finite");
+        assert_eq!(CssLength::parse(b"12").to_pixels_i16(10.0, 0.0), 12);
+        assert_eq!(CssLength::parse(b"2EM").to_pixels_i16(10.0, 0.0), 20);
+        assert_eq!(CssLength::parse(b"1e30").to_pixels_i16(10.0, 0.0), i16::MAX, "saturates");
+        assert_eq!(CssLength::parse(b"2.5e1em"), CssLength { value: 25.0, unit: CssUnit::Em });
+        assert_eq!(CssLength::parse(b"3em").unit, CssUnit::Em, "an e that starts the unit is not an exponent");
+    }
+
+    #[test]
+    fn the_properties_of_version_2() {
+        let parse = |css: &str| CssStyle::parse_inline(css.as_bytes(), CssRules::CURRENT);
+        let style = parse("text-indent: 1.5em; white-space: pre-wrap; page-break-before: always; break-after: page");
+        assert_eq!(style.text_indent, Some(CssLength { value: 1.5, unit: CssUnit::Em }));
+        assert_eq!(
+            (style.white_space, style.break_before, style.break_after),
+            (Some(WhiteSpace::Pre), Some(true), Some(true))
+        );
+        let style = parse("text-indent: inherit; white-space: pre-line; break-before: avoid; page-break-after: x");
+        assert_eq!((style.text_indent, style.white_space), (None, Some(WhiteSpace::PreLine)));
+        assert_eq!((style.break_before, style.break_after), (Some(false), None));
+        assert_eq!(parse("white-space: nowrap").white_space, Some(WhiteSpace::NoWrap));
+        assert_eq!(parse("text-indent: 0").text_indent, px(0.0));
+        for (value, display) in [
+            ("none", Display::Hidden),
+            ("inline-block", Display::Inline),
+            ("list-item", Display::Block),
+            ("run-in", Display::Default),
+        ] {
+            assert_eq!(parse(&format!("display: {value}")).display, Some(display), "{value}");
+        }
+        let mut rules = CssRules::CURRENT;
+        rules.display = false;
+        assert_eq!(CssStyle::parse_inline(b"display: inline", rules).display, Some(Display::Default));
+        assert_eq!(CssStyle::parse_inline(b"display: NONE", rules).display, Some(Display::Hidden));
+    }
+
+    #[test]
+    fn a_rule_of_unread_properties_is_not_kept() {
+        let sheet = sheet(CssRules::VERSION_1, "p { text-indent: 1em } .a { color: red }");
+        assert!(sheet.is_empty());
+        let sheet = self::sheet(CssRules::CURRENT, "p { text-indent: 1em } .a { color: red }");
+        assert_eq!(sheet.len(), 1);
     }
 
     #[test]
     fn hostile_style_sheets_are_bounded() {
-        let mut sheet = StyleSheet::default();
-        assert!(!sheet.add(&vec![b'a'; MAX_STYLE_SHEET_BYTES + 1]), "too large");
-        let many: String = (0..2000).map(|n| format!(".c{n} {{ margin: 1px }}")).collect();
-        let mut sheet = StyleSheet::default();
-        sheet.add(&many.as_bytes()[..many.len().min(MAX_STYLE_SHEET_BYTES)]);
-        assert_eq!(sheet.len(), MAX_RULES);
-        for garbage in ["{{{{}}}}}}}", "p { margin: ", "\"'{", "/* never closed", "@media {", "}}}} p{x:y}"] {
-            let mut sheet = StyleSheet::default();
-            sheet.add(garbage.as_bytes());
+        for rules in [CssRules::CURRENT, CssRules::VERSION_1] {
+            let mut sheet = StyleSheet::new(rules);
+            assert!(!sheet.add(&vec![b'a'; MAX_STYLE_SHEET_BYTES + 1]), "too large");
+            let many: String = (0..2000).map(|n| format!(".c{n} {{ margin: 1px }}")).collect();
+            let mut sheet = StyleSheet::new(rules);
+            sheet.add(&many.as_bytes()[..many.len().min(MAX_STYLE_SHEET_BYTES)]);
+            assert_eq!(sheet.len(), MAX_SELECTORS);
+            let wide: String = (0..300).map(|n| format!(".w{n} {{ margin: 1px 2px; padding: 3px }}")).collect();
+            let mut sheet = StyleSheet::new(rules);
+            sheet.add(wide.as_bytes());
+            assert!(sheet.declarations() <= MAX_DECLARATIONS);
+            assert_eq!(sheet.len(), MAX_DECLARATIONS / 8, "a rule that does not fit is left out");
+            for garbage in
+                ["{{{{}}}}}}}", "p { margin: ", "\"'{", "/* never closed", "@media {", "}}}} p{x:y}", "> > {a:b}"]
+            {
+                let mut sheet = StyleSheet::new(rules);
+                sheet.add(garbage.as_bytes());
+            }
         }
+        // An element that many rules match takes the first MAX_MATCHES that it finds.
+        let many: String = (0..100).map(|n| format!("p.a, p.a {{ margin-top: {n}px }}")).collect();
+        let sheet = sheet(CssRules::CURRENT, &many);
+        assert_eq!(sheet.len(), 200);
+        assert!(style(&sheet, &[], "p", "", "a").margin_top.is_some());
+    }
+
+    #[test]
+    fn version_1_caps_the_selectors_it_met() {
+        let many: String = (0..600).map(|n| format!("p.a.c{n} {{ margin: 1px }}")).collect();
+        let capped = sheet(CssRules::VERSION_1, &format!("{many} p {{ margin: 2px }}"));
+        assert!(capped.is_empty(), "p.a.b selectors count toward the cap but never match");
+        let merged = sheet(CssRules::VERSION_1, "p { margin: 1px } p { margin-top: 2px }");
+        let p = style(&merged, &[], "p", "", "");
+        assert_eq!((p.margin_top, p.margin_left), (px(2.0), px(1.0)));
     }
 }

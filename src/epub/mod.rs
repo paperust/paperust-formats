@@ -19,12 +19,13 @@ pub use package::{EpubPackage, read_package};
 pub(crate) use package::{append_bounded, attribute, find_entry, folder_of, local_name, read_entry, resolve};
 pub use toc::{MAX_TOC_ENTRIES, TocEntry, read_toc};
 
-use crate::html::css::{MAX_STYLE_SHEET_BYTES, StyleSheet};
+use crate::html::css::{CssRules, MAX_STYLE_SHEET_BYTES, StyleSheet};
 use crate::zip::ZipArchive;
 
-/// The rules of all style sheets of the book, or none if one of them cannot be used.
-fn load_style_sheets(archive: &ZipArchive, package: &EpubPackage) -> Option<Arc<StyleSheet>> {
-    let mut sheet = StyleSheet::default();
+/// The rules of all style sheets of the book, as `rules` read them, or none if one of the sheets
+/// cannot be used.
+fn load_style_sheets(archive: &ZipArchive, package: &EpubPackage, rules: CssRules) -> Option<Arc<StyleSheet>> {
+    let mut sheet = StyleSheet::new(rules);
     for path in &package.style_sheets {
         let css = package::read_entry(archive, path, MAX_STYLE_SHEET_BYTES as u64).ok()?;
         if !sheet.add(&css) {
@@ -67,8 +68,9 @@ impl EpubBook {
         self.entries.get(usize::from(spine)).is_some_and(Option::is_some)
     }
 
-    /// Reads the package, the table of contents and the style sheets of the book at `path`.
-    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+    /// Reads the package, the table of contents and the style sheets of the book at `path`, the
+    /// latter as `rules` read them.
+    pub(crate) fn open(path: &Path, rules: CssRules) -> std::io::Result<Self> {
         let archive = ZipArchive::open(path)?;
         let package = read_package(&archive)?;
         let toc = read_toc(&archive, &package);
@@ -76,7 +78,7 @@ impl EpubBook {
             package.spine.iter().map(|path| package::find_entry(&archive, path)).collect();
         let entries = found.iter().map(|entry| entry.map(|entry| entry.name.clone())).collect();
         let sizes = found.iter().map(|entry| entry.map_or(0, |entry| entry.uncompressed_size)).collect();
-        let style_sheet = load_style_sheets(&archive, &package);
+        let style_sheet = load_style_sheets(&archive, &package, rules);
         Ok(Self { package, toc, entries, sizes, style_sheet })
     }
 

@@ -1203,5 +1203,82 @@ fn generated_epubs(docs: &[(String, String)], images: &Path) -> Vec<(String, Vec
         let toc = [("text/b.xhtml", "B"), ("text/a.xhtml#a", "A id"), ("text/c.xhtml#c", "C"), ("text/d.xhtml#b", "D")];
         books.push((format!("random book {index}.epub"), epub(&named, &toc, Some(css), images)));
     }
+    let (style_sheet, documents) = css_book();
+    let documents: Vec<(&str, String)> = documents.iter().map(|(name, text)| (*name, text.clone())).collect();
+    let toc = [
+        ("text/selectors.xhtml", "Selectors"),
+        ("text/breaks.xhtml#two", "Part two"),
+        ("text/display.xhtml", "Display"),
+    ];
+    books.push(("css.epub".into(), epub(&documents, &toc, Some(style_sheet), images)));
     books
+}
+
+/// A style sheet with every kind of selector and property the reader reads (parser version 2),
+/// and documents that use them: descendants and children, ids, two classes, `*`, specificity,
+/// `!important`, tags in capitals, `text-indent` (also inherited and 0 after a heading), page
+/// breaks before and after blocks, `white-space` (`pre-line`, `pre-wrap`, `nowrap`) and
+/// `display` (`block`, `inline`, `none`).
+pub fn css_book() -> (&'static str, Vec<(&'static str, String)>) {
+    let style_sheet = "div.chapter p { text-indent: 1.5em } div.chapter > p.first, h1 + p { text-indent: 0 }
+        body.book div.chapter p { text-align: right }
+        #intro { text-align: center } p.note.small { font-style: italic } .note { font-weight: bold }
+        p { font-weight: normal; margin: 0 } P.LOUD { text-align: right } * { margin-right: 0 }
+        p.force { text-align: left !important } h2 { page-break-before: always; text-align: left }
+        div.end { break-after: page } .poem { white-space: pre-line; text-indent: 0 } .keep { white-space: pre-wrap }
+        span.nb { white-space: nowrap } span.blockish { display: block; text-align: center }
+        div.inline, p.inline, li.inline { display: inline } ul.menu { display: block } .gone { display: none }
+        section.flat { text-indent: 0 } a:hover, p::first-line, p + p, p[lang] { margin-left: 9em }";
+    let words = |count: usize, word: &str| vec![word; count].join(" ");
+    let prose = |count: usize| {
+        (0..count).map(|at| format!("<p>{} {at}</p>", words(30 + at % 4 * 25, "dolor"))).collect::<String>()
+    };
+    let document = |body: String| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head>\
+             <title>t</title><link rel=\"stylesheet\" href=\"../style.css\"/></head><body class=\"book\">{body}</body></html>"
+        )
+    };
+    let selectors = document(format!(
+        "<div class=\"chapter\"><h1>Selectors</h1><p class=\"first\">{}</p>{}<p id=\"intro\">centred by its id</p>\
+         <p class=\"note small\">a small note in italic and bold</p><p class=\"note\">a bold note</p>\
+         <p class=\"LOUD\">loud to the right</p><p class=\"force\" style=\"text-align: center\">forced to the left</p>\
+         <div><p>{}</p></div></div><p>{}</p><section class=\"flat\"><p>{}</p></section>",
+        words(40, "first"),
+        prose(12),
+        words(60, "nested"),
+        words(60, "outside"),
+        words(60, "flat"),
+    ));
+    let breaks = document(format!(
+        "<h2>Part one</h2>{}<div class=\"end\"><p>{}</p></div><p>{}</p><h2 id=\"two\">Part two</h2>{}\
+         <p style=\"page-break-before: always\">{}</p><p style=\"break-after: avoid\">{}</p><h2>Part three</h2>",
+        prose(4),
+        words(20, "last"),
+        words(20, "after"),
+        prose(3),
+        words(20, "inline"),
+        words(20, "avoid"),
+    ));
+    let white_space = document(format!(
+        "<p class=\"poem\">\n  Roses are red,\n  violets are blue,\n\n  sugar is sweet\n</p>\
+         <div class=\"keep\">  two  spaces   kept\nand\ta line</div>\
+         <p>words <span class=\"nb\">kept together on one line</span> and {}</p>\
+         <pre class=\"keep\">code   line\n  indented</pre><p style=\"white-space: nowrap\">{}</p>\
+         <div class=\"poem\"><p>a paragraph\nin a poem</p>{}</div>",
+        words(50, "more"),
+        words(60, "nowrap"),
+        prose(6),
+    ));
+    let display = document(format!(
+        "<p>before <span class=\"blockish\">a span as a block</span> after</p><div class=\"inline\">an inline div</div> \
+         <p class=\"inline\">an inline paragraph</p> joined text<ul class=\"menu\"><li class=\"inline\">one</li>\
+         <li class=\"inline\">two</li></ul><ol><li>first</li><li>second</li></ol><p class=\"gone\">hidden</p>\
+         <p>visible <span style=\"display: none\">gone</span> end</p><h3 style=\"display: inline\">inline heading</h3> {}{}",
+        words(40, "tail"),
+        prose(8),
+    ));
+    let documents =
+        vec![("selectors", selectors), ("breaks", breaks), ("white-space", white_space), ("display", display)];
+    (style_sheet, documents)
 }
