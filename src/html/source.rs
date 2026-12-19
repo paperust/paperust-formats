@@ -67,7 +67,7 @@
 
 use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paperust_doc::{
@@ -88,7 +88,7 @@ use crate::epub::{EpubBook, find_entry, folder_of, resolve};
 use crate::source::{
     EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text, unavailable,
 };
-use crate::zip::ZipArchive;
+use crate::zip::{ZipArchive, ZipLimits};
 
 /// A run of this many bytes without whitespace is cut into separate words.
 const MAX_WORD_BYTES: usize = 200;
@@ -529,9 +529,12 @@ pub struct HtmlSource {
     em: f32,
     page_width: f32,
     images: Option<Box<dyn ImageSink>>,
-    /// The archive of the EPUB book, opened for the pictures of the document being read until
-    /// the batch or the document ends (boxed: most sources never open it).
-    archive: Option<Box<ZipArchive>>,
+    /// The archive of the EPUB book: opened once to read its package and kept for its documents
+    /// and pictures until the book ends. It is dropped after a lookup that failed as a card
+    /// fails and when its file changed, and opened again at the next use.
+    archive: Option<ZipArchive>,
+    /// The limits of the archive of an EPUB book, or of an HTML file in one.
+    zip: ZipLimits,
     /// The paginator's direction, as the events left it.
     rtl: bool,
 
@@ -640,6 +643,7 @@ impl HtmlSource {
             page_width: 0.0,
             images: None,
             archive: None,
+            zip: ZipLimits::DEFAULT,
             rtl: false,
             reader: None,
             open_elements: OpenElements::default(),
@@ -701,6 +705,13 @@ impl HtmlSource {
     /// The events of the documents of the EPUB book at `path`, one after the other.
     pub fn epub(path: impl Into<PathBuf>) -> Self {
         Self::new(path.into(), None, true)
+    }
+
+    /// Opens the archive of an EPUB book, or of an HTML file in one, within `limits`
+    /// ([`ZipLimits::DEFAULT`] unless set).
+    pub fn with_zip_limits(mut self, limits: ZipLimits) -> Self {
+        self.zip = limits;
+        self
     }
 
     /// Hands the pictures of an EPUB book to `sink`; without one they are placeholders.
@@ -1342,7 +1353,7 @@ impl HtmlSource {
                 None => return Ok(Opened::Lost),
             }
         } else {
-            match open_book_source(&self.path, entry) {
+            match open_book_source(&self.path, entry, self.zip) {
                 Ok(source) => source,
                 Err(error) if is_damage(error.kind()) => return Ok(Opened::Lost),
                 Err(error) => return Err(error),
@@ -1376,22 +1387,25 @@ impl HtmlSource {
     }
 
     /// The document `entry` of the EPUB archive as text, or `None` if the archive does not have
-    /// it or it is damaged. The archive is opened again unless a picture of the document keeps it.
+    /// it or it is damaged.
     fn open_epub_entry(&mut self, entry: Option<&str>) -> io::Result<Option<Utf8Source>> {
         let Some(name) = entry else { return Ok(None) };
-        let opened;
-        let archive = match &self.archive {
-            Some(archive) => archive,
-            None => {
-                opened = ZipArchive::open(&self.path)?;
-                &opened
+        let archive = current_archive(&mut self.archive, &self.path, self.zip)?;
+        let opened = match archive.find(name) {
+            Ok(Some(found)) => {
+                archive.read(&found).and_then(|input| Utf8Source::new(Box::new(input), found.uncompressed_size))
             }
+            Ok(None) => return Ok(None),
+            Err(error) => Err(error),
         };
-        let Some(found) = archive.entries().iter().find(|found| found.name == name) else { return Ok(None) };
-        match archive.read(found).and_then(|input| Utf8Source::new(Box::new(input), found.uncompressed_size)) {
+        match opened {
             Ok(source) => Ok(Some(source)),
             Err(error) if is_damage(error.kind()) => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => {
+                // The card failed: the archive is opened again next time.
+                self.archive = None;
+                Err(error)
+            }
         }
     }
 
@@ -1468,6 +1482,7 @@ impl HtmlSource {
     /// Ends the book: what was kept for reading is given back.
     fn finish(&mut self) {
         self.phase = Phase::Done;
+        self.archive = None;
         self.buffer = Vec::new();
         self.ancestors = Vec::new();
         self.indents = Vec::new();
@@ -1483,7 +1498,6 @@ impl HtmlSource {
         };
         self.consumed_before += book.size(self.spine);
         self.consumed = 0;
-        self.archive = None;
         self.box_stack = Vec::new();
         self.lists = Vec::new();
         self.indents = Vec::new();
@@ -1512,8 +1526,11 @@ impl HtmlSource {
         match self.phase {
             Phase::Done => Ok(()),
             Phase::Package => {
-                match EpubBook::open(&self.path, self.css_rules) {
-                    Ok(book) => {
+                let opened = ZipArchive::open_with(&self.path, self.zip)
+                    .and_then(|archive| Ok((EpubBook::open(&archive, self.css_rules)?, archive)));
+                match opened {
+                    Ok((book, archive)) => {
+                        self.archive = Some(archive);
                         // The documents before the first one read count as read.
                         self.spine = self.first_spine;
                         self.consumed_before = (0..self.first_spine).map(|spine| book.size(spine)).sum();
@@ -1679,12 +1696,8 @@ impl HtmlSource {
         } else {
             let document = self.document_entry(self.spine).flatten().unwrap_or_default();
             let resolved = resolve(folder_of(&document), &String::from_utf8_lossy(src));
-            // The archive stays open for the next pictures of the document; one that cannot be
-            // opened is the card's failure, not the picture's.
-            let archive = match self.archive {
-                Some(ref archive) => archive,
-                None => self.archive.insert(Box::new(ZipArchive::open(&self.path)?)),
-            };
+            // An archive that cannot be opened is the card's failure, not the picture's.
+            let archive = current_archive(&mut self.archive, &self.path, self.zip)?;
             let mut bytes = EntryBytes { archive, name: &resolved, overlong: picture.overlong };
             match self.images.as_mut() {
                 Some(images) => images.picture(resolved.as_bytes(), &mut bytes, &mut watched),
@@ -1695,8 +1708,10 @@ impl HtmlSource {
         if watched() {
             return Err(interrupted());
         }
-        // A failure that may pass leaves the picture for the next pull.
+        // A failure that may pass leaves the picture for the next pull, which opens the archive
+        // again in case the card failed.
         if outcome == Picture::Unavailable {
+            self.archive = None;
             return Err(unavailable());
         }
         let Some(picture) = self.picture.take() else { return Ok(()) };
@@ -1752,6 +1767,18 @@ impl HtmlSource {
     }
 }
 
+/// The archive at `path` that `kept` holds, opened again if it was dropped or its file changed
+/// since.
+fn current_archive<'a>(kept: &'a mut Option<ZipArchive>, path: &Path, zip: ZipLimits) -> io::Result<&'a ZipArchive> {
+    if kept.as_ref().is_some_and(|archive| !archive.is_current()) {
+        *kept = None;
+    }
+    match *kept {
+        Some(ref archive) => Ok(archive),
+        None => Ok(kept.insert(ZipArchive::open_with(path, zip)?)),
+    }
+}
+
 /// The bytes of a picture of an EPUB book: an entry of its archive, read only when the image
 /// sink needs them.
 struct EntryBytes<'a> {
@@ -1771,13 +1798,13 @@ impl PictureBytes for EntryBytes<'_> {
         if self.overlong {
             return Err(broken());
         }
-        let Some(entry) = find_entry(self.archive, self.name) else { return Err(broken()) };
+        // An unknown compression method or a damaged entry will not read any better next time.
+        let failure = |error: io::Error| if is_damage(error.kind()) { broken() } else { io::Error::from(error.kind()) };
+        let Some(entry) = find_entry(self.archive, self.name).map_err(failure)? else { return Err(broken()) };
         if entry.uncompressed_size > MAX_IMAGE_FILE_BYTES {
             return Err(broken());
         }
-        // An unknown compression method or a damaged entry will not read any better next time.
-        let failure = |error: io::Error| if is_damage(error.kind()) { broken() } else { io::Error::from(error.kind()) };
-        let mut input = self.archive.read(entry).map_err(failure)?;
+        let mut input = self.archive.read(&entry).map_err(failure)?;
         let mut buffer = vec![0; COPY_CHUNK];
         loop {
             if should_abort() {
@@ -1833,7 +1860,6 @@ impl EventSource for HtmlSource {
     }
 
     fn pause(&mut self) {
-        self.archive = None;
         match self.text {
             // The rest of a text a batch stopped in waits, as small as it is.
             Some(text) if !text.reference && text.start > 0 => {
@@ -2585,6 +2611,31 @@ mod tests {
         let without_b: Vec<_> = drain(&mut HtmlSource::epub(&path), usize::MAX);
         assert_eq!(got, without_b);
         assert!(got.iter().any(|event| event.ends_with(":three")) && !got.iter().any(|event| event.ends_with(":two")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_book_opens_its_archive_once() {
+        let dir = scratch("archive-once");
+        let picture = r#"<p>a <img src="pic.png" alt="pic"/>b</p>"#;
+        let path = epub(&dir, &[("a", picture), ("b", picture), ("c", "<p>three</p>")], &["a.xhtml", "c.xhtml"]);
+        let opened = || crate::zip::OPENED.with(std::cell::Cell::get);
+        let before = opened();
+        let log = std::rc::Rc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        // Paused after every event, as the reader pauses after every batch.
+        let events = drain(&mut source, 1);
+        assert!(!log.borrow().is_empty(), "the pictures were read");
+        assert!(events.iter().any(|event| event.ends_with(":three")));
+        assert_eq!(opened() - before, 1, "the package, three documents and two pictures from one index");
+        // A changed file is indexed again before it is used.
+        let mut source = HtmlSource::epub(&path);
+        pull_until(&mut source, "PageBreak");
+        let before = opened();
+        epub(&dir, &[("a", picture), ("b", "<p>other</p>"), ("c", "<p>three</p>")], &[]);
+        let rest = drain(&mut source, usize::MAX);
+        assert!(rest.iter().any(|event| event.ends_with(":other")));
+        assert_eq!(opened() - before, 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

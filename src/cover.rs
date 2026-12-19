@@ -29,7 +29,7 @@ use crate::epub::attribute;
 use crate::epub::{EpubPackage, find_entry, read_package, resolve};
 use crate::html::attribute_text;
 use crate::source::{EventLimit, OpenElements, document_reader, open_book_source, skip_text};
-use crate::zip::ZipArchive;
+use crate::zip::{ZipArchive, ZipLimits};
 use crate::{BookSource, Format};
 
 /// Where an image of an archive is copied for the converter; removed after the search.
@@ -87,6 +87,8 @@ pub type Convert<'a> = dyn FnMut(&Path, &mut dyn FnMut() -> bool) -> CoverStep +
 
 struct Search<'a> {
     work_dir: &'a Path,
+    /// The limits of the book's archive.
+    zip: ZipLimits,
     convert: &'a mut Convert<'a>,
     should_abort: &'a mut dyn FnMut() -> bool,
 }
@@ -355,12 +357,12 @@ impl EpubCovers<'_, '_> {
         if self.search.aborted() {
             return Step::Cancelled;
         }
-        let Some(entry) = find_entry(&self.archive, path) else { return Step::NotFound };
+        let Ok(Some(entry)) = find_entry(&self.archive, path) else { return Step::NotFound };
         if entry.uncompressed_size == 0 || entry.uncompressed_size > MAX_COVER_IMAGE_BYTES {
             return Step::NotFound;
         }
         let source = self.search.source_path();
-        let copied = self.archive.read(entry).and_then(|mut input| {
+        let copied = self.archive.read(&entry).and_then(|mut input| {
             let mut output = File::create(&source)?;
             io::copy(&mut input, &mut output)?;
             output.sync_all()
@@ -398,7 +400,7 @@ impl EpubCovers<'_, '_> {
         if self.search.aborted() {
             return Step::Cancelled;
         }
-        let Some(page) = find_entry(&self.archive, &href) else { return Step::NotFound };
+        let Ok(Some(page)) = find_entry(&self.archive, &href) else { return Step::NotFound };
         if page.uncompressed_size == 0 || page.uncompressed_size > MAX_COVER_PAGE_BYTES {
             return Step::NotFound;
         }
@@ -446,7 +448,7 @@ impl EpubCovers<'_, '_> {
                 }
             }
             if let Some(nav) = package.toc_nav.as_deref().and_then(|nav| cover_href("", nav))
-                && let Some(entry) = find_entry(&self.archive, &nav)
+                && let Ok(Some(entry)) = find_entry(&self.archive, &nav)
                 && entry.uncompressed_size <= MAX_COVER_PAGE_BYTES
                 && let Ok(data) = crate::epub::read_entry(&self.archive, &nav, MAX_COVER_PAGE_BYTES)
             {
@@ -473,7 +475,7 @@ impl EpubCovers<'_, '_> {
         for folder in COMMON_COVER_FOLDERS {
             for extension in SIDECAR_EXTENSIONS {
                 let path = format!("{folder}cover.{extension}");
-                if self.archive.entries().iter().any(|entry| entry.name == path) {
+                if matches!(self.archive.find(&path), Ok(Some(_))) {
                     match self.try_item(&path) {
                         Step::NotFound => {}
                         other => return other,
@@ -507,21 +509,23 @@ pub struct BookMetadata {
 }
 
 /// `loadMetadataOnly` of `Epub` and `Fb2`; the other formats, and an EPUB book inside an
-/// archive, are named by their file, as `Txt` names a book. Reads only the description.
-pub fn book_metadata(source: &BookSource) -> BookMetadata {
+/// archive, are named by their file, as `Txt` names a book. Reads only the description; an
+/// archive beyond `zip` names the book by its file too.
+pub fn book_metadata(source: &BookSource, zip: ZipLimits) -> BookMetadata {
     let name = source.name();
     let stem = file_stem(&name).to_string();
     let by_name = BookMetadata { title: stem.clone(), author: String::new() };
     match source.format() {
         Some(Format::Epub) if source.entry.is_none() => {
-            match ZipArchive::open(&source.path).ok().and_then(|archive| read_package(&archive).ok()) {
+            match ZipArchive::open_with(&source.path, zip).ok().and_then(|archive| read_package(&archive).ok()) {
                 Some(package) => BookMetadata { title: package.title, author: package.author },
                 None => by_name,
             }
         }
         Some(Format::Fb2) => {
             let (mut never, mut no_converter) = (|| false, |_: &Path, _: &mut dyn FnMut() -> bool| Step::NotFound);
-            let mut search = Search { work_dir: Path::new(""), convert: &mut no_converter, should_abort: &mut never };
+            let mut search =
+                Search { work_dir: Path::new(""), zip, convert: &mut no_converter, should_abort: &mut never };
             let (description, _) = read_fb2(source, None, None, true, &mut search);
             // C++ names the book by its file until a `<book-title>` says otherwise, then trims
             // it (`isspace`, with the vertical tab) and turns line breaks into spaces. Unknown
@@ -558,7 +562,9 @@ fn read_fb2(
     search: &mut Search,
 ) -> (Fb2Description, Step) {
     let mut found = Fb2Description::default();
-    let Ok(input) = open_book_source(&source.path, source.entry.as_deref()) else { return (found, Step::NotFound) };
+    let Ok(input) = open_book_source(&source.path, source.entry.as_deref(), search.zip) else {
+        return (found, Step::NotFound);
+    };
     let mut reader = document_reader(EventLimit::new(BufReader::new(input), MAX_EVENT_BYTES));
     let mut open = OpenElements::default();
     let mut buffer = Vec::new();
@@ -765,15 +771,16 @@ fn file_stem(name: &str) -> &str {
 /// Looks for the cover of the book and gives each image it finds, in the order of the C++
 /// firmware, to `convert` until one converts. Images inside the book are copied into `work_dir`
 /// for the converter (and an EPUB book inside an archive is unpacked there for the search); the
-/// copies are removed before it returns.
+/// copies are removed before it returns. An archive beyond `zip` is not searched.
 pub fn find_cover(
     source: &BookSource,
     work_dir: &Path,
     convert: &mut Convert<'_>,
     should_abort: &mut dyn FnMut() -> bool,
+    zip: ZipLimits,
 ) -> CoverStep {
     let Some(format) = source.format() else { return Step::NotFound };
-    let mut search = Search { work_dir, convert, should_abort };
+    let mut search = Search { work_dir, zip, convert, should_abort };
     let search = &mut search;
     let folder = source.path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let name = source.name();
@@ -828,13 +835,13 @@ fn epub_cover(source: &BookSource, search: &mut Search) -> Step {
     let path = match &source.entry {
         None => source.path.clone(),
         Some(entry) => {
-            if crate::extract(source, entry, &unpacked).is_err() {
+            if crate::extract(source, entry, &unpacked, search.zip).is_err() {
                 return Step::NotFound;
             }
             unpacked.clone()
         }
     };
-    let step = match ZipArchive::open(&path) {
+    let step = match ZipArchive::open_with(&path, search.zip) {
         Ok(archive) => {
             let package = read_package(&archive).ok();
             let mut covers = EpubCovers { archive, search: &mut *search };

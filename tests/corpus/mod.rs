@@ -178,12 +178,12 @@ fn txt_files(books: &Path, dir: &Path) -> Vec<(String, PathBuf)> {
             } else if name.ends_with(".txt") {
                 files.push((name, path));
             } else if let Some(archive) = name.ends_with(".zip").then(|| ZipArchive::open(&path).ok()).flatten() {
-                for (index, entry) in archive.entries().iter().enumerate() {
+                for (index, entry) in archive.entries().map_while(Result::ok).enumerate() {
                     if !entry.name.ends_with(".txt") || entry.uncompressed_size > 1 << 20 {
                         continue;
                     }
                     let mut bytes = Vec::new();
-                    let Ok(mut reader) = archive.read(entry) else { continue };
+                    let Ok(mut reader) = archive.read(&entry) else { continue };
                     if std::io::Read::read_to_end(&mut reader, &mut bytes).is_err() {
                         continue;
                     }
@@ -310,12 +310,12 @@ fn markdown_files(books: &Path, dir: &Path) -> Vec<(String, PathBuf)> {
             } else if is_markdown(&name) {
                 files.push((name, path));
             } else if let Some(archive) = name.ends_with(".zip").then(|| ZipArchive::open(&path).ok()).flatten() {
-                for (index, entry) in archive.entries().iter().enumerate() {
+                for (index, entry) in archive.entries().map_while(Result::ok).enumerate() {
                     if !is_markdown(&entry.name) || entry.uncompressed_size > 8 << 20 {
                         continue;
                     }
                     let mut bytes = Vec::new();
-                    let Ok(mut reader) = archive.read(entry) else { continue };
+                    let Ok(mut reader) = archive.read(&entry) else { continue };
                     if std::io::Read::read_to_end(&mut reader, &mut bytes).is_err() {
                         continue;
                     }
@@ -510,7 +510,7 @@ fn fb2_files(books: &Path) -> Vec<Book> {
             } else if is_fb2(&name) {
                 found.push(Book { name, path, entry: None, epub: false });
             } else if let Some(archive) = name.ends_with(".zip").then(|| ZipArchive::open(&path).ok()).flatten() {
-                for entry in archive.entries() {
+                for entry in archive.entries().map_while(Result::ok) {
                     if is_fb2(&entry.name) {
                         let name = format!("{name}:{}", entry.name);
                         found.push(Book { name, path: path.clone(), entry: Some(entry.name.clone()), epub: false });
@@ -832,7 +832,7 @@ fn html_files(books: &Path) -> Vec<Book> {
             } else if name.to_lowercase().ends_with(".epub") {
                 found.push(Book { name, path, entry: None, epub: true });
             } else if let Some(archive) = name.ends_with(".zip").then(|| ZipArchive::open(&path).ok()).flatten() {
-                for entry in archive.entries() {
+                for entry in archive.entries().map_while(Result::ok) {
                     if is_html(&entry.name) {
                         let name = format!("{name}:{}", entry.name);
                         found.push(Book { name, path: path.clone(), entry: Some(entry.name.clone()), epub: false });

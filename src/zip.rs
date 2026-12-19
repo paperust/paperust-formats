@@ -1,12 +1,17 @@
 //! Reading files from zip archives.
 //!
 //! Supports what book archives use: stored and deflated entries, without zip64, encryption or
-//! multi-disk archives. An entry is decompressed as a stream, so its size does not matter;
-//! the working memory is one inflate window of 32 KiB plus small buffers.
+//! multi-disk archives. Opening an archive reads its central directory once, through a small
+//! buffer, into a compact index: 8 bytes an entry, the hash of its name and where its record
+//! is. A name is looked up by its hash and checked against the record, read again from the
+//! directory; the records give the sizes and where the data is. An entry is decompressed as a
+//! stream, so its size does not matter; the working memory is one inflate window of 32 KiB plus
+//! small buffers. How many entries an archive may have is the caller's ([`ZipLimits`]).
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
@@ -17,9 +22,14 @@ const LOCAL_FILE_HEADER: u32 = 0x0403_4b50;
 /// Fixed part of the end record; a comment of up to 64 KiB may follow it.
 const END_RECORD_SIZE: usize = 22;
 const MAX_COMMENT_SIZE: usize = 0xFFFF;
-/// Limits that keep a damaged or hostile archive from using much memory.
-const MAX_ENTRIES: usize = 10_000;
-const MAX_DIRECTORY_SIZE: u64 = 4 * 1024 * 1024;
+/// Fixed part of a record of the central directory; the name, an extra field and a comment
+/// follow it.
+const RECORD_SIZE: usize = 46;
+/// The pieces in which the end of the file is searched for the end record, the directory is
+/// read, and a record is read for a lookup (most names are shorter than its rest).
+const TAIL_CHUNK: usize = 1024;
+const DIRECTORY_CHUNK: usize = 2048;
+const RECORD_CHUNK: usize = 256;
 const INPUT_CHUNK: usize = 4096;
 
 const METHOD_STORED: u16 = 0;
@@ -62,6 +72,118 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
 }
 
+/// How large an archive may be. An archive beyond them does not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZipLimits {
+    /// Entries of the directory; the index takes 8 bytes each, at once.
+    pub max_entries: usize,
+    /// Bytes of the central directory, which opening reads whole (but not into memory): it
+    /// bounds the time to open an archive.
+    pub max_directory_bytes: u64,
+}
+
+impl ZipLimits {
+    /// 10,000 entries, an index of 80 KB, and a directory of 4 MiB: enough for any book.
+    pub const DEFAULT: Self = Self { max_entries: 10_000, max_directory_bytes: 4 * 1024 * 1024 };
+}
+
+impl Default for ZipLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// FNV-1a over the bytes of a name, 32 bits: the index has a few thousand names, and a lookup
+/// checks the name of every entry with its hash, so a collision costs a read, never a wrong
+/// entry.
+fn name_hash(bytes: impl IntoIterator<Item = u8>) -> u32 {
+    bytes.into_iter().fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+}
+
+/// The hash of a name as stored, as [`decode_name`] gives it, without making the string.
+fn stored_name_hash(raw: &[u8]) -> u32 {
+    if std::str::from_utf8(raw).is_ok() {
+        return name_hash(raw.iter().copied());
+    }
+    name_hash(raw.iter().flat_map(|byte| {
+        let mut utf8 = [0; 2];
+        let length = char::from(*byte).encode_utf8(&mut utf8).len();
+        utf8.into_iter().take(length)
+    }))
+}
+
+/// A stored name: UTF-8, or the bytes read as Latin-1 when they are not valid UTF-8.
+fn decode_name(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(name) => name.to_string(),
+        Err(_) => raw.iter().map(|byte| char::from(*byte)).collect(),
+    }
+}
+
+/// Reads `buffer.len()` bytes at `offset` of the file.
+fn read_at(mut file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buffer)
+}
+
+/// A region of a file read through a buffer. Every refill seeks first, so other reads of the
+/// same file in between do no harm.
+struct Window<'a> {
+    file: &'a File,
+    buffer: Vec<u8>,
+    /// What a refill reads at least.
+    chunk: usize,
+    /// The offset in the file of the buffer's first byte, and the bytes it holds.
+    start: u64,
+    filled: usize,
+    /// The end of the region: nothing past it is read.
+    end: u64,
+}
+
+impl<'a> Window<'a> {
+    fn new(file: &'a File, chunk: usize, end: u64) -> Self {
+        Self { file, buffer: Vec::new(), chunk, start: 0, filled: 0, end }
+    }
+
+    /// The `count` bytes at `offset`; an error if they go past the end of the region.
+    fn get(&mut self, offset: u64, count: usize) -> io::Result<&[u8]> {
+        let wanted_end = offset.checked_add(count as u64).filter(|end| *end <= self.end);
+        let Some(wanted_end) = wanted_end else { return Err(invalid("the zip directory is truncated")) };
+        if offset < self.start || wanted_end > self.start + self.filled as u64 {
+            let size = (count.max(self.chunk) as u64).min(self.end - offset) as usize;
+            if self.buffer.len() < size {
+                self.buffer.resize(size, 0);
+            }
+            read_at(self.file, offset, &mut self.buffer[..size])?;
+            (self.start, self.filled) = (offset, size);
+        }
+        let from = (offset - self.start) as usize;
+        Ok(&self.buffer[from..from + count])
+    }
+}
+
+/// Where the end record of a file of `size` bytes starts: the last place, at most a comment's
+/// length before the end, that holds its signature. The end is searched backwards in pieces.
+fn find_end_record(file: &File, size: u64) -> io::Result<u64> {
+    let lowest = size - (END_RECORD_SIZE + MAX_COMMENT_SIZE).min(size as usize) as u64;
+    // The signature at the last place the record can start at ends here.
+    let mut piece_end = size - END_RECORD_SIZE as u64 + 4;
+    let mut buffer = vec![0; TAIL_CHUNK];
+    loop {
+        let piece_start = piece_end.saturating_sub(TAIL_CHUNK as u64).max(lowest);
+        let piece = &mut buffer[..(piece_end - piece_start) as usize];
+        read_at(file, piece_start, piece)?;
+        if let Some(at) = (0..=piece.len() - 4).rev().find(|at| u32_at(piece, *at) == END_OF_CENTRAL_DIRECTORY) {
+            return Ok(piece_start + at as u64);
+        }
+        if piece_start == lowest {
+            return Err(invalid("not a zip archive"));
+        }
+        // The next piece overlaps this one by three bytes, a signature that straddles both.
+        piece_end = piece_start + 3;
+    }
+}
+
 /// A file inside an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipEntry {
@@ -75,78 +197,146 @@ pub struct ZipEntry {
     header_offset: u64,
 }
 
-/// The directory of a zip archive.
+/// An entry of the index: the hash of its name and where its record starts in the directory.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    hash: u32,
+    record: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Archives opened by this thread, for the tests that check how often a source opens one.
+    pub(crate) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An open zip archive: the file and the index of its directory.
+///
+/// The file stays open while the archive does, for the lookups; every entry read opens it
+/// again, so that entries can be read side by side.
 pub struct ZipArchive {
     path: PathBuf,
-    entries: Vec<ZipEntry>,
+    file: File,
+    /// The size and the time of the file when it was opened.
+    size: u64,
+    modified: Option<SystemTime>,
+    directory_offset: u64,
+    directory_size: u64,
+    /// One slot an entry, in the order of the directory.
+    slots: Box<[Slot]>,
 }
 
 impl ZipArchive {
+    /// Opens the archive at `path` within [`ZipLimits::DEFAULT`].
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = File::open(path)?;
-        let size = file.metadata()?.len();
+        Self::open_with(path, ZipLimits::DEFAULT)
+    }
+
+    /// Opens the archive at `path`, refusing one beyond `limits`.
+    pub fn open_with(path: &Path, limits: ZipLimits) -> io::Result<Self> {
+        #[cfg(test)]
+        OPENED.with(|opened| opened.set(opened.get() + 1));
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        let (size, modified) = (metadata.len(), metadata.modified().ok());
         if size < END_RECORD_SIZE as u64 {
             return Err(invalid("not a zip archive"));
         }
 
         // The end record is at the very end, before an optional comment.
-        let tail_size = (END_RECORD_SIZE + MAX_COMMENT_SIZE).min(size as usize);
-        let mut tail = vec![0; tail_size];
-        file.seek(SeekFrom::Start(size - tail_size as u64))?;
-        file.read_exact(&mut tail)?;
-        let end = (0..=tail.len().saturating_sub(END_RECORD_SIZE))
-            .rev()
-            .find(|offset| u32_at(&tail, *offset) == END_OF_CENTRAL_DIRECTORY)
-            .ok_or_else(|| invalid("not a zip archive"))?;
-        let record = &tail[end..];
-        let entry_count = usize::from(u16_at(record, 10));
-        let directory_size = u64::from(u32_at(record, 12));
-        let directory_offset = u64::from(u32_at(record, 16));
+        let mut record = [0; END_RECORD_SIZE];
+        read_at(&file, find_end_record(&file, size)?, &mut record)?;
+        let entry_count = usize::from(u16_at(&record, 10));
+        let directory_size = u64::from(u32_at(&record, 12));
+        let directory_offset = u64::from(u32_at(&record, 16));
         if entry_count == 0xFFFF || directory_offset == 0xFFFF_FFFF {
             return Err(invalid("zip64 archives are not supported"));
         }
-        if entry_count > MAX_ENTRIES || directory_size > MAX_DIRECTORY_SIZE || directory_offset + directory_size > size
+        if entry_count > limits.max_entries
+            || directory_size > limits.max_directory_bytes
+            || directory_offset + directory_size > size
         {
             return Err(invalid("the zip directory is too large or damaged"));
         }
 
-        let mut directory = vec![0; directory_size as usize];
-        file.seek(SeekFrom::Start(directory_offset))?;
-        file.read_exact(&mut directory)?;
-        let mut entries = Vec::with_capacity(entry_count);
+        // Every record takes at least its fixed part: a count beyond that is damage, and is
+        // not allocated for.
+        let mut slots = Vec::with_capacity(entry_count.min(directory_size as usize / RECORD_SIZE));
+        let mut window = Window::new(&file, DIRECTORY_CHUNK, directory_offset + directory_size);
         let mut offset = 0;
         for _ in 0..entry_count {
-            let header = directory.get(offset..offset + 46).ok_or_else(|| invalid("the zip directory is truncated"))?;
+            let header = window.get(directory_offset + offset, RECORD_SIZE)?;
             if u32_at(header, 0) != CENTRAL_FILE_HEADER {
                 return Err(invalid("the zip directory is damaged"));
             }
-            let flags = u16_at(header, 8);
             let name_len = usize::from(u16_at(header, 28));
-            let skip = usize::from(u16_at(header, 30)) + usize::from(u16_at(header, 32));
-            let name_bytes = directory
-                .get(offset + 46..offset + 46 + name_len)
-                .ok_or_else(|| invalid("the zip directory is truncated"))?;
-            let name = match std::str::from_utf8(name_bytes) {
-                Ok(name) => name.to_string(),
-                Err(_) => name_bytes.iter().map(|byte| char::from(*byte)).collect(),
-            };
-            // Bit 0 marks an encrypted entry; it stays listed but cannot be read.
-            let method = if flags & 1 != 0 { u16::MAX } else { u16_at(header, 10) };
-            entries.push(ZipEntry {
-                name,
-                compressed_size: u64::from(u32_at(header, 20)),
-                uncompressed_size: u64::from(u32_at(header, 24)),
-                crc32: u32_at(header, 16),
-                method,
-                header_offset: u64::from(u32_at(header, 42)),
-            });
-            offset += 46 + name_len + skip;
+            let skip = u64::from(u16_at(header, 30)) + u64::from(u16_at(header, 32));
+            let name = window.get(directory_offset + offset + RECORD_SIZE as u64, name_len)?;
+            // The offset is within the directory, which is at most 4 GiB (a 32-bit size).
+            slots.push(Slot { hash: stored_name_hash(name), record: offset as u32 });
+            offset += (RECORD_SIZE + name_len) as u64 + skip;
         }
-        Ok(Self { path: path.to_path_buf(), entries })
+        let slots = slots.into_boxed_slice();
+        Ok(Self { path: path.to_path_buf(), file, size, modified, directory_offset, directory_size, slots })
     }
 
-    pub fn entries(&self) -> &[ZipEntry] {
-        &self.entries
+    /// Whether the file at the archive's path is still the one it was opened from, as far as
+    /// its size and its time tell: an archive kept open for long checks before it is used.
+    pub fn is_current(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .is_ok_and(|metadata| metadata.len() == self.size && metadata.modified().ok() == self.modified)
+    }
+
+    /// The number of entries.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// The entries in the order of the directory, read from it as they are asked for. The
+    /// first error ends them.
+    pub fn entries(&self) -> Entries<'_> {
+        Entries { archive: self, window: self.window(DIRECTORY_CHUNK), index: 0 }
+    }
+
+    /// The first entry named `name`, if there is one. Reads the records of the entries whose
+    /// names have the same hash, mostly that one.
+    pub fn find(&self, name: &str) -> io::Result<Option<ZipEntry>> {
+        let hash = name_hash(name.bytes());
+        for slot in self.slots.iter().filter(|slot| slot.hash == hash) {
+            let entry = self.record(&mut self.window(RECORD_CHUNK), *slot)?;
+            if entry.name == name {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    fn window(&self, chunk: usize) -> Window<'_> {
+        Window::new(&self.file, chunk, self.directory_offset + self.directory_size)
+    }
+
+    /// The entry of `slot`, from its record. A record that is not where the index has it
+    /// means the file changed since it was opened.
+    fn record(&self, window: &mut Window, slot: Slot) -> io::Result<ZipEntry> {
+        let at = self.directory_offset + u64::from(slot.record);
+        let header = window.get(at, RECORD_SIZE)?;
+        if u32_at(header, 0) != CENTRAL_FILE_HEADER {
+            return Err(invalid("the zip directory is damaged"));
+        }
+        let flags = u16_at(header, 8);
+        // Bit 0 marks an encrypted entry; it stays listed but cannot be read.
+        let method = if flags & 1 != 0 { u16::MAX } else { u16_at(header, 10) };
+        let compressed_size = u64::from(u32_at(header, 20));
+        let uncompressed_size = u64::from(u32_at(header, 24));
+        let crc32 = u32_at(header, 16);
+        let header_offset = u64::from(u32_at(header, 42));
+        let name_len = usize::from(u16_at(header, 28));
+        let name = decode_name(window.get(at + RECORD_SIZE as u64, name_len)?);
+        Ok(ZipEntry { name, compressed_size, uncompressed_size, crc32, method, header_offset })
     }
 
     /// Opens an entry for sequential reading of its uncompressed content.
@@ -178,6 +368,25 @@ impl ZipArchive {
             expected_crc: entry.crc32,
             verified: false,
         })
+    }
+}
+
+/// The entries of an archive, read from its directory one after the other
+/// ([`ZipArchive::entries`]).
+pub struct Entries<'a> {
+    archive: &'a ZipArchive,
+    window: Window<'a>,
+    index: usize,
+}
+
+impl Iterator for Entries<'_> {
+    type Item = io::Result<ZipEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let slot = *self.archive.slots.get(self.index)?;
+        let entry = self.archive.record(&mut self.window, slot);
+        self.index = if entry.is_ok() { self.index + 1 } else { usize::MAX };
+        Some(entry)
     }
 }
 
@@ -321,6 +530,11 @@ pub(crate) mod tests {
         out
     }
 
+    /// The entry `index` of the directory.
+    fn nth(archive: &ZipArchive, index: usize) -> ZipEntry {
+        archive.entries().nth(index).unwrap().unwrap()
+    }
+
     fn temp_zip(name: &str, bytes: &[u8]) -> PathBuf {
         let path = std::env::temp_dir().join(format!("paperust-zip-{}-{name}.zip", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
@@ -333,12 +547,12 @@ pub(crate) mod tests {
         let zip = build_zip(&[("a.txt", b"hello", false), ("папка/книга.fb2", &big, true), ("empty", b"", true)]);
         let path = temp_zip("read", &zip);
         let archive = ZipArchive::open(&path).unwrap();
-        let names: Vec<&str> = archive.entries().iter().map(|entry| entry.name.as_str()).collect();
+        let names: Vec<String> = archive.entries().map(|entry| entry.unwrap().name).collect();
         assert_eq!(names, ["a.txt", "папка/книга.fb2", "empty"]);
 
         let read = |index: usize| {
             let mut content = Vec::new();
-            archive.read(&archive.entries()[index]).unwrap().read_to_end(&mut content).unwrap();
+            archive.read(&nth(&archive, index)).unwrap().read_to_end(&mut content).unwrap();
             content
         };
         assert_eq!(read(0), b"hello");
@@ -352,7 +566,7 @@ pub(crate) mod tests {
         let text = "строка текста\n".repeat(5000);
         let path = temp_zip("pieces", &build_zip(&[("t.txt", text.as_bytes(), true)]));
         let archive = ZipArchive::open(&path).unwrap();
-        let mut reader = archive.read(&archive.entries()[0]).unwrap();
+        let mut reader = archive.read(&nth(&archive, 0)).unwrap();
         let mut content = Vec::new();
         let mut piece = [0u8; 7];
         loop {
@@ -390,7 +604,7 @@ pub(crate) mod tests {
         let path = temp_zip("corrupt", &zip);
         let archive = ZipArchive::open(&path).unwrap();
         let mut content = Vec::new();
-        let result = archive.read(&archive.entries()[0]).unwrap().read_to_end(&mut content);
+        let result = archive.read(&nth(&archive, 0)).unwrap().read_to_end(&mut content);
         assert!(result.is_err() || content != text.as_bytes(), "damaged data must not pass as the original");
         assert!(content.len() <= text.len(), "never more output than the directory states");
         std::fs::remove_file(&path).unwrap();
@@ -407,7 +621,7 @@ pub(crate) mod tests {
     fn read_entry(zip: &[u8], name: &str, piece: usize) -> (Vec<u8>, io::Result<()>) {
         let path = temp_zip(name, zip);
         let archive = ZipArchive::open(&path).unwrap();
-        let mut reader = archive.read(&archive.entries()[0]).unwrap();
+        let mut reader = archive.read(&nth(&archive, 0)).unwrap();
         let mut content = Vec::new();
         let mut buffer = vec![0u8; piece];
         let result = loop {
@@ -490,7 +704,7 @@ pub(crate) mod tests {
         zip[field] ^= 1;
         let path = temp_zip("keeps-failing", &zip);
         let archive = ZipArchive::open(&path).unwrap();
-        let mut reader = archive.read(&archive.entries()[0]).unwrap();
+        let mut reader = archive.read(&nth(&archive, 0)).unwrap();
         let mut buffer = [0u8; 16];
         assert!(reader.read(&mut buffer).is_err());
         assert!(reader.read(&mut buffer).is_err(), "the next call must not report a clean end");
@@ -506,8 +720,116 @@ pub(crate) mod tests {
         let path = temp_zip("early", &zip);
         let archive = ZipArchive::open(&path).unwrap();
         let mut buffer = [0u8; 100];
-        let count = archive.read(&archive.entries()[0]).unwrap().read(&mut buffer).unwrap();
+        let count = archive.read(&nth(&archive, 0)).unwrap().read(&mut buffer).unwrap();
         assert_eq!(&buffer[..count], &text.as_bytes()[..count]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The archive with its comment replaced by `comment`.
+    fn with_comment(mut zip: Vec<u8>, comment: &[u8]) -> Vec<u8> {
+        zip.truncate(zip.len() - 2 - b"comment".len());
+        zip.extend((comment.len() as u16).to_le_bytes());
+        zip.extend(comment);
+        zip
+    }
+
+    #[test]
+    fn the_index_finds_every_entry_and_the_first_of_a_name() {
+        let names: Vec<String> = (0..3000).map(|index| format!("OEBPS/images/fig{index:04}.png")).collect();
+        let mut entries: Vec<(&str, &[u8], bool)> =
+            names.iter().map(|name| (name.as_str(), name.as_bytes(), false)).collect();
+        entries.push(("OEBPS/images/fig0007.png", b"second", false));
+        let path = temp_zip("index", &build_zip(&entries));
+        let archive = ZipArchive::open(&path).unwrap();
+        assert_eq!(archive.len(), 3001);
+        for name in names.iter().step_by(97) {
+            let entry = archive.find(name).unwrap().unwrap();
+            let mut content = Vec::new();
+            archive.read(&entry).unwrap().read_to_end(&mut content).unwrap();
+            assert_eq!(content, name.as_bytes());
+        }
+        let first = archive.find("OEBPS/images/fig0007.png").unwrap().unwrap();
+        assert_eq!(first.uncompressed_size, 24, "the first entry of a name, as the directory orders them");
+        assert_eq!(archive.find("OEBPS/images/fig3000.png").unwrap(), None);
+        assert_eq!(archive.find("").unwrap(), None);
+        let listed: Vec<String> = archive.entries().map(|entry| entry.unwrap().name).collect();
+        assert_eq!(listed.len(), 3001);
+        assert!(listed[..3000] == names[..]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn names_with_the_same_hash_are_told_apart() {
+        // A known pair of 32-bit FNV-1a collisions.
+        assert_eq!(name_hash(*b"costarring"), name_hash(*b"liquid"));
+        let path = temp_zip("collision", &build_zip(&[("costarring", b"one", false), ("liquid", b"two", false)]));
+        let archive = ZipArchive::open(&path).unwrap();
+        assert_eq!(archive.find("liquid").unwrap().unwrap().name, "liquid");
+        assert_eq!(archive.find("costarring").unwrap().unwrap().name, "costarring");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn latin1_and_long_names_are_found_by_their_names() {
+        let long = "d/".repeat(1500) + "book.txt";
+        let mut zip = build_zip(&[("cafe.txt", b"cafe", false), (long.as_str(), b"long", false)]);
+        // Store the first name as Latin-1, which is not valid UTF-8: "caf\xE9.txt".
+        while let Some(index) = zip.windows(8).position(|window| window == b"cafe.txt") {
+            zip[index + 3] = 0xE9;
+        }
+        let path = temp_zip("names", &zip);
+        let archive = ZipArchive::open(&path).unwrap();
+        let names: Vec<String> = archive.entries().map(|entry| entry.unwrap().name).collect();
+        assert_eq!(names[0], "caf\u{e9}.txt");
+        assert_eq!(names[1], long);
+        assert!(archive.find("caf\u{e9}.txt").unwrap().is_some(), "found by the Latin-1 reading");
+        assert!(archive.find(&long).unwrap().is_some(), "a name longer than a piece of the directory");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_end_record_is_found_behind_a_long_comment() {
+        // Comments of every length around the pieces the end is searched in, one with the
+        // signature cut by a piece's edge.
+        for length in [0, 1, 1000, 1021, 1022, 1023, 3000, MAX_COMMENT_SIZE] {
+            let zip = with_comment(build_zip(&[("a.txt", b"hello", false)]), &vec![b'x'; length]);
+            let path = temp_zip(&format!("comment-{length}"), &zip);
+            let archive = ZipArchive::open(&path).unwrap_or_else(|error| panic!("{length}: {error}"));
+            assert_eq!(archive.entries().next().unwrap().unwrap().name, "a.txt");
+            std::fs::remove_file(&path).unwrap();
+        }
+        // A comment longer than any allowed hides the end record.
+        let mut zip = with_comment(build_zip(&[("a.txt", b"hello", false)]), &[]);
+        zip.extend(vec![b'x'; MAX_COMMENT_SIZE + 1]);
+        let path = temp_zip("comment-over", &zip);
+        assert!(ZipArchive::open(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn archives_beyond_the_limits_do_not_open() {
+        let names: Vec<String> = (0..100).map(|index| format!("{index:03}.txt")).collect();
+        let entries: Vec<(&str, &[u8], bool)> = names.iter().map(|name| (name.as_str(), &b""[..], false)).collect();
+        let path = temp_zip("limits", &build_zip(&entries));
+        let directory = 100 * (RECORD_SIZE as u64 + 7);
+        let open = |max_entries, max_directory_bytes| {
+            ZipArchive::open_with(&path, ZipLimits { max_entries, max_directory_bytes }).map(|archive| archive.len())
+        };
+        assert_eq!(open(100, directory).unwrap(), 100);
+        assert!(open(99, directory).is_err());
+        assert!(open(100, directory - 1).is_err());
+        assert_eq!(ZipArchive::open(&path).unwrap().len(), 100);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_changed_file_is_no_longer_current() {
+        let path = temp_zip("current", &build_zip(&[("a.txt", b"hello", false)]));
+        let archive = ZipArchive::open(&path).unwrap();
+        assert!(archive.is_current());
+        std::fs::write(&path, build_zip(&[("a.txt", b"hello", false), ("b.txt", b"", false)])).unwrap();
+        assert!(!archive.is_current());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!archive.is_current());
     }
 }

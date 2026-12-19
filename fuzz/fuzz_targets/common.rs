@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use paperust_doc::{
     Event, EventSource, Image, ImageHandle, ImageSink, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
 };
-use paperust_formats::BookSource;
+use paperust_formats::{BookSource, ZipLimits};
 
 /// Events pulled from one input. A seed of a hundred kilobytes can unpack to a hundred megabytes
 /// of text, a legitimate book of millions of events; this many stay well inside `-timeout`,
@@ -57,7 +57,7 @@ pub fn read_book(name: &str, data: &[u8]) {
 /// then as the paginator does between batches: the positions never go back and the runs stay
 /// within `MAX_RUN_BYTES`.
 pub fn read_source(source: &BookSource, work: &std::path::Path) {
-    let Ok(mut book) = paperust_formats::open(source, work, Some(Box::new(Reading))) else { return };
+    let Ok(mut book) = paperust_formats::open(source, work, Some(Box::new(Reading)), ZipLimits::DEFAULT) else { return };
     book.events.set_em(20, 464);
     let mut last = SourcePos::default();
     for events in 1..=MAX_EVENTS {

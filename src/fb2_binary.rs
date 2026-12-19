@@ -14,7 +14,7 @@ use std::path::Path;
 use crate::base64::Base64;
 use crate::encoding::Encoding;
 use crate::html::{Failure, MAX_IMAGE_FILE_BYTES, fnv1a64};
-use crate::zip::ZipArchive;
+use crate::zip::{ZipArchive, ZipLimits};
 
 /// Binaries noted in the index; later ones are not found.
 const MAX_BINARIES: usize = 1000;
@@ -35,15 +35,11 @@ pub(crate) struct BinaryIndex {
 }
 
 /// The book as raw bytes: the file, or the entry of the archive.
-fn open_raw(path: &Path, entry: Option<&str>) -> io::Result<Box<dyn Read>> {
+fn open_raw(path: &Path, entry: Option<&str>, zip: ZipLimits) -> io::Result<Box<dyn Read>> {
     let Some(name) = entry else { return Ok(Box::new(File::open(path)?)) };
-    let archive = ZipArchive::open(path)?;
-    let entry = archive
-        .entries()
-        .iter()
-        .find(|entry| entry.name == name)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    Ok(Box::new(archive.read(entry)?))
+    let archive = ZipArchive::open_with(path, zip)?;
+    let entry = archive.find(name)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    Ok(Box::new(archive.read(&entry)?))
 }
 
 fn aborted() -> io::Error {
@@ -90,10 +86,11 @@ impl BinaryIndex {
     pub fn build(
         path: &Path,
         entry: Option<&str>,
+        zip: ZipLimits,
         encoding: Encoding,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> io::Result<Self> {
-        let mut input = BufReader::with_capacity(BUFFER_BYTES, open_raw(path, entry)?);
+        let mut input = BufReader::with_capacity(BUFFER_BYTES, open_raw(path, entry, zip)?);
         let mut index = Self::default();
         let (mut position, mut checked) = (0u64, 0u64);
         let mut tag = Vec::new();
@@ -182,13 +179,14 @@ impl BinaryReader {
         &mut self,
         path: &Path,
         entry: Option<&str>,
+        zip: ZipLimits,
         offset: u64,
         target: &Path,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
         use std::io::Write as _;
         let mut output = io::BufWriter::new(File::create(target).map_err(|_| Failure::Transient)?);
-        self.extract(path, entry, offset, &mut |piece| output.write_all(piece), should_abort)?;
+        self.extract(path, entry, zip, offset, &mut |piece| output.write_all(piece), should_abort)?;
         output.flush().map_err(|_| Failure::Transient)
     }
 
@@ -197,11 +195,12 @@ impl BinaryReader {
         &mut self,
         path: &Path,
         entry: Option<&str>,
+        zip: ZipLimits,
         offset: u64,
         output: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         should_abort: &mut dyn FnMut() -> bool,
     ) -> Result<(), Failure> {
-        let result = self.extract_inner(path, entry, offset, output, should_abort);
+        let result = self.extract_inner(path, entry, zip, offset, output, should_abort);
         if result.is_err() {
             // After a failure the position is not to be trusted.
             self.entry = None;
@@ -213,6 +212,7 @@ impl BinaryReader {
         &mut self,
         path: &Path,
         entry: Option<&str>,
+        zip: ZipLimits,
         offset: u64,
         output: &mut dyn FnMut(&[u8]) -> io::Result<()>,
         should_abort: &mut dyn FnMut() -> bool,
@@ -228,7 +228,7 @@ impl BinaryReader {
             }
             Some(_) => {
                 if self.entry.as_ref().is_none_or(|(_, position)| *position > offset) {
-                    self.entry = Some((open_raw(path, entry).map_err(transient)?, 0));
+                    self.entry = Some((open_raw(path, entry, zip).map_err(transient)?, 0));
                 }
                 let Some((input, position)) = self.entry.as_mut() else { return Err(Failure::Transient) };
                 let mut buffer = vec![0; BUFFER_BYTES];
@@ -310,14 +310,14 @@ mod tests {
                     <binary id=\"o&#110;e\">R0hJ\n</binary></FictionBook>";
         let raw: Vec<u8> = book.chars().map(|ch| if ch == '\u{442}' { 0xF2 } else { ch as u8 }).collect();
         std::fs::write(&path, &raw).unwrap();
-        let index = BinaryIndex::build(&path, None, Encoding::Windows1251, &mut || false).unwrap();
+        let index = BinaryIndex::build(&path, None, ZipLimits::DEFAULT, Encoding::Windows1251, &mut || false).unwrap();
         assert_eq!(index.len(), 3);
         // Of equal ids, the last counts.
         assert!(index.offset("т") < index.offset("one"));
         let decode = |id: &str| {
             let target = dir.join("out");
             BinaryReader::default()
-                .extract_to_file(&path, None, index.offset(id).unwrap(), &target, &mut || false)
+                .extract_to_file(&path, None, ZipLimits::DEFAULT, index.offset(id).unwrap(), &target, &mut || false)
                 .ok()?;
             std::fs::read(&target).ok()
         };
@@ -328,13 +328,22 @@ mod tests {
         // The same from an archive.
         let zipped = dir.join("book.fb2.zip");
         std::fs::write(&zipped, crate::zip::tests::build_zip(&[("b.fb2", &raw, true)])).unwrap();
-        let index = BinaryIndex::build(&zipped, Some("b.fb2"), Encoding::Windows1251, &mut || false).unwrap();
+        let index =
+            BinaryIndex::build(&zipped, Some("b.fb2"), ZipLimits::DEFAULT, Encoding::Windows1251, &mut || false)
+                .unwrap();
         // One open entry serves pictures in order, and one before the last after it.
         let mut reader = BinaryReader::default();
         let target = dir.join("out-zip");
         for (id, content) in [("т", b"DEF"), ("one", b"GHI"), ("т", b"DEF")] {
             reader
-                .extract_to_file(&zipped, Some("b.fb2"), index.offset(id).unwrap(), &target, &mut || false)
+                .extract_to_file(
+                    &zipped,
+                    Some("b.fb2"),
+                    ZipLimits::DEFAULT,
+                    index.offset(id).unwrap(),
+                    &target,
+                    &mut || false,
+                )
                 .ok()
                 .unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), content);
