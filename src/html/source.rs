@@ -2338,7 +2338,12 @@ mod tests {
             ]
         );
         // Version 1 knew a tag, a class or both, as written, and no `!important`.
-        let events = styled("cascade-1", css, body, CssRules::VERSION_1);
+        let events = styled(
+            "cascade-1",
+            css,
+            body,
+            CssRules { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false },
+        );
         let shown = bare(&events);
         assert_eq!(shown[1], "in", "no descendants: {shown:?}");
         assert!(shown.contains(&"in") && shown.contains(&"i"), "no child combinator, tags as written");
@@ -2412,7 +2417,12 @@ mod tests {
             ]
         );
         // Version 1 read none of these.
-        let events = styled("properties-1", css, body, CssRules::VERSION_1);
+        let events = styled(
+            "properties-1",
+            css,
+            body,
+            CssRules { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false },
+        );
         let shown = bare(&events);
         assert!(shown.iter().all(|shown| !shown.contains("indent") && !shown.contains("page")), "{shown:?}");
         assert!(shown.contains(&"o") && !shown.contains(&"w"), "no nowrap; `display: none` hid already");

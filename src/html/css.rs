@@ -21,8 +21,8 @@
 //! page width). `font-size` and `line-height` are not read: they come with the size steps of
 //! headings (see `docs/DOC_IR.md` of the firmware repository).
 //!
-//! [`CssRules`] turns each of these parts off; with all of them off ([`CssRules::VERSION_1`])
-//! the styles are those of parser version 1: a tag, a class or both, applied in that order for
+//! [`CssRules`] turns each of these parts off; with all of them off the styles are those of
+//! parser version 1: a tag, a class or both, applied in that order for
 //! each class of the element, with the properties of the first line only, a behaviour modelled
 //! on the CSS parser of PapyriX (attributed in `NOTICE`). That holds for style sheets within the
 //! caps below; past them version 2 keeps what fits differently (the bounds of the declarations
@@ -57,9 +57,9 @@ const MAX_MATCHES: usize = 64;
 const _: () = assert!(MAX_SELECTORS < 1 << 12);
 
 /// The parts of the style sheet support that came with parser version 2, each of which can be
-/// turned off, so that a test shows which pages each one changes. With all of them off
-/// ([`CssRules::VERSION_1`]) the events are those of version 1; the reader has all of them on
-/// ([`CssRules::CURRENT`]).
+/// turned off, so that a test shows which pages each one changes. With all of them off the
+/// events are those of version 1 (no longer kept as a baseline: the tests of layout version 4
+/// compare with version 3 of the layout); the reader has all of them on ([`CssRules::CURRENT`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CssRules {
     /// Selectors with ids, `*`, two classes or an ancestor, ordered by specificity, `!important`,
@@ -87,9 +87,6 @@ impl CssRules {
     /// Every rule on: what the reader uses.
     pub const CURRENT: Self =
         Self { cascade: true, text_indent: true, page_breaks: true, white_space: true, display: true };
-    /// Every rule off: the events of parser version 1.
-    pub const VERSION_1: Self =
-        Self { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false };
 
     /// The switches as bits, for a cache key.
     pub fn bits(&self) -> u32 {
@@ -1126,6 +1123,10 @@ fn parse_compound(selector: &[u8], index: &mut usize) -> Option<(Compound, u32)>
 mod tests {
     use super::*;
 
+    /// Every rule off: the styles of parser version 1.
+    const RULES_OFF: CssRules =
+        CssRules { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false };
+
     fn px(value: f32) -> Option<CssLength> {
         Some(CssLength { value, unit: CssUnit::Pixels })
     }
@@ -1157,7 +1158,7 @@ mod tests {
     #[test]
     fn rules_by_tag_class_and_both_in_version_1() {
         let sheet = sheet(
-            CssRules::VERSION_1,
+            RULES_OFF,
             "/* comment { */ @import url(x.css); @media print { p { display: none } }
               p, .note { text-align: justify; margin: 0 }
               p.note { font-style: italic !important; }
@@ -1184,8 +1185,7 @@ mod tests {
 
     #[test]
     fn version_1_applies_each_class_in_its_order() {
-        let sheet =
-            sheet(CssRules::VERSION_1, "p.b { text-align: right } .a { text-align: center } p { text-align: left }");
+        let sheet = sheet(RULES_OFF, "p.b { text-align: right } .a { text-align: center } p { text-align: left }");
         // The tag first, then for each class its rule and the tag's: `.a` comes after `p.b`.
         assert_eq!(style(&sheet, &[], "p", "", "b a").text_align, Some(TextAlign::Center));
         assert_eq!(style(&sheet, &[], "p", "", "a b").text_align, Some(TextAlign::Right));
@@ -1234,9 +1234,8 @@ mod tests {
         assert_eq!(styled(b"").text_align, Some(TextAlign::Center));
         assert_eq!(styled(b"text-align: left").text_align, Some(TextAlign::Center));
         assert_eq!(styled(b"text-align: left !important").text_align, Some(TextAlign::Left));
-        let version_1 = StyleSheet::new(CssRules::VERSION_1);
-        let styled =
-            style_of(Some(&version_1), CssRules::VERSION_1, &element, &[], b"margin: 1px !important; margin-top: 2px");
+        let version_1 = StyleSheet::new(RULES_OFF);
+        let styled = style_of(Some(&version_1), RULES_OFF, &element, &[], b"margin: 1px !important; margin-top: 2px");
         assert_eq!((styled.margin_top, styled.margin_left), (px(2.0), px(1.0)), "in their order");
     }
 
@@ -1244,7 +1243,7 @@ mod tests {
     fn values() {
         let style = CssStyle::parse_inline(
             b"TEXT-ALIGN: End; font-weight: 400; font-style: oblique; direction: rtl; margin: 1em 2em; display:block",
-            CssRules::VERSION_1,
+            RULES_OFF,
         );
         assert_eq!(style.text_align, Some(TextAlign::Right));
         assert_eq!(style.bold, Some(Emphasis::Off));
@@ -1298,7 +1297,7 @@ mod tests {
 
     #[test]
     fn a_rule_of_unread_properties_is_not_kept() {
-        let sheet = sheet(CssRules::VERSION_1, "p { text-indent: 1em } .a { color: red }");
+        let sheet = sheet(RULES_OFF, "p { text-indent: 1em } .a { color: red }");
         assert!(sheet.is_empty());
         let sheet = self::sheet(CssRules::CURRENT, "p { text-indent: 1em } .a { color: red }");
         assert_eq!(sheet.len(), 1);
@@ -1316,7 +1315,7 @@ mod tests {
 
     #[test]
     fn hostile_style_sheets_are_bounded() {
-        for rules in [CssRules::CURRENT, CssRules::VERSION_1] {
+        for rules in [CssRules::CURRENT, RULES_OFF] {
             let mut sheet = StyleSheet::new(rules);
             assert!(!sheet.add(&vec![b'a'; MAX_STYLE_SHEET_BYTES + 1]), "too large");
             let many: String = (0..2000).map(|n| format!(".c{n} {{ margin: 1px }}")).collect();
@@ -1371,16 +1370,16 @@ mod tests {
         let alone = sheet(CssRules::CURRENT, &format!("div{}p {{ margin-top: 5px }}", " ".repeat(MAX_SELECTOR_BYTES)));
         assert!(alone.is_empty());
         // Version 1 kept what was left.
-        let version_1 = sheet(CssRules::VERSION_1, &css);
+        let version_1 = sheet(RULES_OFF, &css);
         assert_eq!(style(&version_1, &[], "div", "", "").margin_top, px(5.0));
     }
 
     #[test]
     fn version_1_caps_the_selectors_it_met() {
         let many: String = (0..600).map(|n| format!("p.a.c{n} {{ margin: 1px }}")).collect();
-        let capped = sheet(CssRules::VERSION_1, &format!("{many} p {{ margin: 2px }}"));
+        let capped = sheet(RULES_OFF, &format!("{many} p {{ margin: 2px }}"));
         assert!(capped.is_empty(), "p.a.b selectors count toward the cap but never match");
-        let merged = sheet(CssRules::VERSION_1, "p { margin: 1px } p { margin-top: 2px }");
+        let merged = sheet(RULES_OFF, "p { margin: 1px } p { margin-top: 2px }");
         let p = style(&merged, &[], "p", "", "");
         assert_eq!((p.margin_top, p.margin_left), (px(2.0), px(1.0)));
     }

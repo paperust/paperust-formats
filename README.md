@@ -86,7 +86,7 @@ zip archives, finds the cover of a book and reads its title and author, and
   and `break-spaces` keep spaces and line breaks, `pre-line` line breaks, `nowrap` joins the words
   with no-break spaces) and `break-before`, `break-after` and `page-break-*` (`Block::break_before`).
   `font-size` and `line-height` wait for the size steps of headings. `CssRules` turns each part
-  off; `CssRules::VERSION_1` gives the events of parser version 1 (`BookEvents::set_css_rules`).
+  off (`BookEvents::set_css_rules`).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and
@@ -270,8 +270,7 @@ through git's environment variables; then `nix develop -c just check` runs offli
   the positions never go back and that runs and markers are at most `MAX_RUN_BYTES`, and what
   `open` gives for each format. A change of the events fails here on purpose; the digests are
   not blessed, a change that alters them updates them by hand, with the reason. The HTML and EPUB
-  books are read twice: with `CssRules::VERSION_1` against the digests of parser version 1,
-  unchanged, and with the current rules.
+  books are read with the current rules.
 
 The pages of these books, laid out with the reader font, are kept by the page tests of
 paperust-app (`crates/paperust-app/tests`): the page snapshots of the reference books and the
