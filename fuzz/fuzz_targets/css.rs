@@ -5,16 +5,25 @@ mod common;
 
 use libfuzzer_sys::fuzz_target;
 
-use paperust_formats::html::css::{CssStyle, StyleSheet};
+use paperust_formats::html::css::{self, Ancestor, CssRules, CssStyle, Element, MAX_DECLARATIONS, MAX_SELECTORS, StyleSheet};
 
-// A style sheet, the same text as a style attribute, and lookups of its rules.
+// A style sheet read by the current rules and by those of version 1, within its caps, and the
+// styles of elements inside open elements, with the input as their `style` attribute too.
 fuzz_target!(|data: &[u8]| {
-    let mut sheet = StyleSheet::default();
-    sheet.add(data);
-    sheet.add(data);
-    for (tag, classes) in [("p", ""), ("h1", "title"), ("div", "a b c"), ("span", "x")] {
-        let style = sheet.style_of(tag, classes);
-        let mut inline = CssStyle::parse_inline(&String::from_utf8_lossy(data));
-        inline.apply_over(&style);
+    for rules in [CssRules::CURRENT, CssRules::VERSION_1] {
+        let mut sheet = StyleSheet::new(rules);
+        sheet.add(data);
+        sheet.add(data);
+        assert!(sheet.len() <= MAX_SELECTORS && sheet.declarations() <= MAX_DECLARATIONS);
+        // Elements named by the words of the input, so that its selectors can match them.
+        let mut words = data.split(|byte| !byte.is_ascii_alphanumeric() && *byte != b'-').filter(|w| !w.is_empty());
+        let mut next = || words.next().unwrap_or(b"p");
+        let mut ancestors = Vec::new();
+        for (tag, id, classes) in [(&b"div"[..], &b""[..], &b"a b"[..]), (next(), next(), next()), (next(), b"", next())] {
+            let element = Element::new(rules, tag, id, classes);
+            let _ = css::style_of(Some(&sheet), rules, &element, &ancestors, data);
+            ancestors.push(Ancestor::from(&element));
+        }
+        let _ = CssStyle::parse_inline(data, rules);
     }
 });

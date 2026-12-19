@@ -20,7 +20,15 @@
 //!   and italic, direction, `display: none`, and margins and paddings, which become the insets
 //!   of the blocks ([`Insets`]) and the space below them ([`Event::SpaceBelow`]), in pixels of
 //!   the size of 1em that [`HtmlSource::set_em`] gives. Horizontal insets add up through nested
-//!   blocks, at most two line heights per block; vertical ones are at most four line heights;
+//!   blocks, at most two line heights per block; vertical ones are at most four line heights.
+//!   Parser version 2 added, each a switch of [`CssRules`]: `display: block` and `inline`, which
+//!   make an element a block or keep it in the line of the block around it (`br` and `pre` stay
+//!   themselves); `text-indent`, inherited, as [`Block::indent`] (at most two line heights; a
+//!   hanging indent is none; the line after a line break has none); the page breaks before and
+//!   after a block as [`Block::break_before`] (after one, the block that follows starts the
+//!   page); `white-space`, inherited: `pre`, `pre-wrap` and `break-spaces` keep spaces and line
+//!   breaks as `pre` does, but in a block of the element's own kind, `pre-line` keeps the line
+//!   breaks and `nowrap` joins words with no-break spaces;
 //! - a paragraph longer than the layout window is laid out by complete lines where the filler
 //!   checked its size ([`LongBlocks::MarkAtSoftBreak`]): after a word that white space ends and
 //!   at the end of each text of the markup, where the source emits [`Event::SoftBreak`];
@@ -57,6 +65,7 @@
 //! [`Rules::html_blocks`]: crate::Rules::html_blocks
 //! [`LongBlocks::MarkAtSoftBreak`]: crate::LongBlocks::MarkAtSoftBreak
 
+use std::borrow::Cow;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,7 +79,9 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event as Xml};
 
 use super::Html5Normalizer;
-use super::css::{CssLength, CssStyle, Emphasis, StyleSheet, TextAlign};
+use super::css::{
+    self, Ancestor, CssLength, CssRules, CssStyle, Display, Element, Emphasis, StyleSheet, TextAlign, WhiteSpace,
+};
 use super::images::{MAX_IMAGE_FILE_BYTES, is_supported_image};
 use super::{attribute_text, reference_text};
 use crate::epub::{EpubBook, find_entry, folder_of, resolve};
@@ -124,6 +135,11 @@ const BOLD_TAGS: [&[u8]; 2] = [b"b", b"strong"];
 /// Monospace tags are italic: there is no monospace font.
 const ITALIC_TAGS: [&[u8]; 6] = [b"i", b"em", b"code", b"tt", b"kbd", b"samp"];
 
+/// Elements that start a block by their tag.
+fn is_block_tag(name: &[u8]) -> bool {
+    HEADER_TAGS.contains(&name) || BLOCK_TAGS.contains(&name)
+}
+
 fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\r' | b'\n' | b'\t')
 }
@@ -156,9 +172,9 @@ fn xml_error(error: quick_xml::Error) -> io::Error {
     }
 }
 
-/// The attributes the parser looks at.
+/// The attributes the parser looks at; `class`, `id` and `style` borrow from the element.
 #[derive(Default)]
-struct Attributes {
+struct Attributes<'a> {
     hidden: bool,
     /// At most [`MAX_SRC_BYTES`]; whether the whole is of a type the reader converts, and whether
     /// it was longer.
@@ -170,15 +186,29 @@ struct Attributes {
     rtl: Option<bool>,
     page_break: bool,
     aria_hidden: bool,
-    id: Vec<u8>,
-    class: String,
-    style: String,
+    /// Empty if longer than [`MAX_ID_BYTES`].
+    id: &'a [u8],
+    /// At most [`MAX_CLASS_BYTES`].
+    class: &'a [u8],
+    /// With its references expanded, at most [`MAX_STYLE_BYTES`].
+    style: Cow<'a, [u8]>,
 }
 
-fn read_attributes(element: &BytesStart) -> Attributes {
+/// A value cut to `limit` bytes, at the start of a character that the limit would split.
+fn cut_value(value: &[u8], limit: usize) -> &[u8] {
+    let mut cut = value.len().min(limit);
+    while cut > 0 && cut < value.len() && value[cut] & 0xC0 == 0x80 {
+        cut -= 1;
+    }
+    &value[..cut]
+}
+
+fn read_attributes<'a>(element: &'a BytesStart) -> Attributes<'a> {
     let mut found = Attributes::default();
     for attribute in element.attributes().with_checks(false).flatten() {
-        let value: &[u8] = attribute.value.as_bytes();
+        // The reader lends every value from the markup; it copies none it does not unescape.
+        let Cow::Borrowed(value) = attribute.value else { continue };
+        let value = value.as_bytes();
         match attribute.key.as_ref().as_bytes() {
             b"hidden" => found.hidden = true,
             b"src" => {
@@ -193,9 +223,10 @@ fn read_attributes(element: &BytesStart) -> Attributes {
             b"role" if value == b"doc-pagebreak" => found.page_break = true,
             b"epub:type" if value == b"pagebreak" => found.page_break = true,
             b"aria-hidden" if value == b"true" => found.aria_hidden = true,
-            b"id" if value.len() <= MAX_ID_BYTES => found.id = value.to_vec(),
-            b"class" => found.class = String::from_utf8_lossy(&value[..value.len().min(MAX_CLASS_BYTES)]).into_owned(),
-            b"style" => found.style = String::from_utf8_lossy(&attribute_text(value, MAX_STYLE_BYTES)).into_owned(),
+            b"id" if value.len() <= MAX_ID_BYTES => found.id = value,
+            b"class" => found.class = &value[..value.len().min(MAX_CLASS_BYTES)],
+            b"style" if value.contains(&b'&') => found.style = Cow::Owned(attribute_text(value, MAX_STYLE_BYTES)),
+            b"style" => found.style = Cow::Borrowed(cut_value(value, MAX_STYLE_BYTES)),
             _ => {}
         }
     }
@@ -462,18 +493,6 @@ struct PendingPicture {
     at: u64,
 }
 
-/// The end of an element that is empty (`<br/>`), which comes in the step after its start.
-#[derive(Debug, Clone, Copy)]
-struct End {
-    block: bool,
-}
-
-impl End {
-    fn of(name: &[u8]) -> Self {
-        Self { block: HEADER_TAGS.contains(&name) || BLOCK_TAGS.contains(&name) }
-    }
-}
-
 /// Where the source is in the book.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -536,7 +555,14 @@ pub struct HtmlSource {
     wanted: Vec<String>,
     style_sheet: Option<Arc<StyleSheet>>,
     picture: Option<Box<PendingPicture>>,
-    end: Option<End>,
+    /// The end of an element that is empty (`<br/>`) comes in the step after its start; whether
+    /// its tag is that of a block.
+    empty_end: Option<bool>,
+    /// The parts of the style sheet support in use ([`HtmlSource::set_css_rules`]).
+    css_rules: CssRules,
+    /// The open elements as selectors with an ancestor see them, while the style sheet has such
+    /// selectors: entry `d` is the element at depth `d`.
+    ancestors: Vec<Ancestor>,
 
     // Position in the document, as the filler before the events kept it.
     depth: i32,
@@ -549,6 +575,22 @@ pub struct HtmlSource {
     /// document.
     bold_at: u128,
     italic_at: u128,
+    /// `white-space` of the text at each depth, one bit per depth for `pre` (and `pre-wrap`),
+    /// `pre-line` and `nowrap`.
+    pre_at: u128,
+    pre_line_at: u128,
+    nowrap_at: u128,
+    /// The element that starts at each depth is a block or not by its `display` rather than by
+    /// its tag, and whether it is; and it asked for a page after it (`break-after`). One bit per
+    /// depth.
+    displayed_at: u128,
+    block_at: u128,
+    break_after_at: u128,
+    /// The next block starts a page (`break-before`, or a `break-after` before it).
+    break_pending: bool,
+    /// The first-line indents that the blocks inherit (`text-indent`): the depth of the element
+    /// that set one, and its pixels.
+    indents: Vec<(i32, u16)>,
     /// Spaces of `pre` text waiting to be put in front of the next word.
     pre_spaces: u8,
     /// Styles of the open blocks with the depth of their element; the first entry is the
@@ -565,12 +607,17 @@ pub struct HtmlSource {
 
     /// The word being collected, its style and its position.
     word: Vec<u8>,
+    /// A space of `white-space: nowrap` text follows the word: a no-break space joins it to
+    /// the next, unless the word ends first.
+    nowrap_space: bool,
     word_bold: bool,
     word_italic: bool,
     word_start: u64,
     /// The open block has words not laid out to its end, and its alignment.
     block_words: bool,
     block_align: Align,
+    /// The role of the open block, for a line break of `white-space` that goes on in it.
+    block_role: Role,
     /// The word of a `Run` and the text of a `Marker` waiting in the queue.
     run: Vec<u8>,
     marker: Vec<u8>,
@@ -608,7 +655,9 @@ impl HtmlSource {
             wanted: Vec::new(),
             style_sheet: None,
             picture: None,
-            end: None,
+            empty_end: None,
+            css_rules: CssRules::CURRENT,
+            ancestors: Vec::new(),
             depth: 0,
             skip_until_depth: NO_DEPTH,
             preformatted_until_depth: NO_DEPTH,
@@ -616,6 +665,14 @@ impl HtmlSource {
             pending_rtl: false,
             bold_at: 0,
             italic_at: 0,
+            pre_at: 0,
+            pre_line_at: 0,
+            nowrap_at: 0,
+            displayed_at: 0,
+            block_at: 0,
+            break_after_at: 0,
+            break_pending: false,
+            indents: Vec::new(),
             pre_spaces: 0,
             box_stack: Vec::new(),
             current_box: BoxStyle::default(),
@@ -623,11 +680,13 @@ impl HtmlSource {
             header_depth: NO_DEPTH,
             title: Title::None,
             word: Vec::new(),
+            nowrap_space: false,
             word_bold: false,
             word_italic: false,
             word_start: 0,
             block_words: false,
             block_align: Align::Default,
+            block_role: Role::Paragraph,
             run: Vec::new(),
             marker: Vec::new(),
             ready: Queue::EMPTY,
@@ -661,6 +720,12 @@ impl HtmlSource {
     /// CSS lengths are resolved with. It should not change within a book.
     pub fn set_em(&mut self, em: u16, page_width: u16) {
         (self.em, self.page_width) = (f32::from(em), f32::from(page_width));
+    }
+
+    /// Reads style sheets by `rules` ([`CssRules::CURRENT`] unless set). Only before the first
+    /// pull.
+    pub fn set_css_rules(&mut self, rules: CssRules) {
+        self.css_rules = rules;
     }
 
     /// The source reads an EPUB book.
@@ -731,6 +796,7 @@ impl HtmlSource {
 
     /// Moves the collected word into the open block: it waits in `run` for its event.
     fn flush_word(&mut self) {
+        self.nowrap_space = false;
         if self.word.is_empty() {
             return;
         }
@@ -780,10 +846,20 @@ impl HtmlSource {
             // A heading whose block ended without a word has no chapter.
             self.title = Title::None;
         }
-        self.block_align = align;
-        let block = Block::new(role, align).with_insets(self.current_box.insets());
+        (self.block_align, self.block_role) = (align, role);
+        let block = Block::new(role, align)
+            .with_insets(self.current_box.insets())
+            .with_indent(self.block_indent(line_break))
+            .with_break_before(std::mem::take(&mut self.break_pending));
         self.push_block(block, at);
         self.set_direction(at);
+    }
+
+    /// The first-line indent of a block, if a style sheet set one: none for a line that goes on
+    /// after a line break (`continued`), which is not a first line.
+    fn block_indent(&self, continued: bool) -> Option<u16> {
+        let (_, pixels) = self.indents.last()?;
+        Some(if continued { 0 } else { *pixels })
     }
 
     /// The direction of the block just started.
@@ -838,9 +914,15 @@ impl HtmlSource {
             self.depth += 1;
             return;
         }
-        let (bold, italic) = (Self::bit(self.bold_at, depth), Self::bit(self.italic_at, depth));
-        Self::set_bit(&mut self.bold_at, depth + 1, bold);
-        Self::set_bit(&mut self.italic_at, depth + 1, italic);
+        // What the text inside inherits, and what the element at this depth has not said yet.
+        for bits in
+            [&mut self.bold_at, &mut self.italic_at, &mut self.pre_at, &mut self.pre_line_at, &mut self.nowrap_at]
+        {
+            let inherited = Self::bit(*bits, depth);
+            Self::set_bit(bits, depth + 1, inherited);
+        }
+        Self::set_bit(&mut self.displayed_at, depth, false);
+        Self::set_bit(&mut self.break_after_at, depth, false);
         if self.skip_until_depth < depth {
             self.depth += 1;
             return;
@@ -848,6 +930,22 @@ impl HtmlSource {
         let name = element.name();
         let name = name.as_ref().as_bytes();
         let attributes = read_attributes(element);
+        let rules = self.css_rules;
+        let selected = Element::new(rules, name, attributes.id, attributes.class);
+        let ancestors = (depth as usize).min(self.ancestors.len());
+        let mut css = css::style_of(
+            self.style_sheet.as_deref(),
+            rules,
+            &selected,
+            &self.ancestors[..ancestors],
+            &attributes.style,
+        );
+        if self.style_sheet.as_ref().is_some_and(|sheet| sheet.has_ancestors()) {
+            // Every element the text inside of which is read takes its place, so that an entry
+            // below the depth is always an open element.
+            self.ancestors.resize(depth as usize, Ancestor::NONE);
+            self.ancestors.push(Ancestor::from(&selected));
+        }
 
         let skip = attributes.hidden
             || name == b"head"
@@ -858,16 +956,17 @@ impl HtmlSource {
             if !attributes.src.is_empty() && self.images.is_some() && self.is_epub {
                 // Converted in a step of its own, which a request to stop can interrupt.
                 let Attributes { src, src_overlong, alt, id, .. } = attributes;
+                let id = id.to_vec();
                 self.picture = Some(Box::new(PendingPicture { src, overlong: src_overlong, alt, id, at }));
             } else {
-                self.placeholder(&attributes.alt, &attributes.id, at);
+                self.placeholder(&attributes.alt, attributes.id, at);
             }
             self.depth += 1;
             return;
         }
         if name == b"table" && !attributes.hidden {
             self.flush_word();
-            self.defer_anchor(&attributes.id, at);
+            self.defer_anchor(attributes.id, at);
             self.start_new_block(Align::Center, Role::Paragraph, false, at);
             self.add_whole_word(b"[Table omitted]", InlineStyle::ITALIC, at);
             self.skip_until_depth = depth;
@@ -877,7 +976,7 @@ impl HtmlSource {
         if skip {
             if name == b"img" {
                 // An image that is left out gives its id to the next visible word.
-                self.defer_anchor(&attributes.id, at);
+                self.defer_anchor(attributes.id, at);
             } else {
                 self.skip_until_depth = depth;
             }
@@ -885,17 +984,11 @@ impl HtmlSource {
             return;
         }
 
-        // The tag's rule and its classes' rules, then the `style` attribute, then `dir`.
-        let tag = String::from_utf8_lossy(name);
-        let mut css =
-            self.style_sheet.as_ref().map(|sheet| sheet.style_of(&tag, &attributes.class)).unwrap_or_default();
-        if !attributes.style.is_empty() {
-            css.apply_over(&CssStyle::parse_inline(&attributes.style));
-        }
+        // The style sheets' rules and the `style` attribute, then `dir`.
         if attributes.rtl.is_some() {
             css.rtl = attributes.rtl;
         }
-        if css.display_none == Some(true) {
+        if css.display == Some(Display::Hidden) {
             self.skip_until_depth = depth;
             self.depth += 1;
             return;
@@ -914,10 +1007,36 @@ impl HtmlSource {
         let italic = resolve(ITALIC_TAGS.contains(&name), parent_italic, css.italic);
         Self::set_bit(&mut self.bold_at, depth + 1, bold);
         Self::set_bit(&mut self.italic_at, depth + 1, italic);
+        if let Some(white_space) = css.white_space {
+            Self::set_bit(&mut self.pre_at, depth + 1, white_space == WhiteSpace::Pre);
+            Self::set_bit(&mut self.pre_line_at, depth + 1, white_space == WhiteSpace::PreLine);
+            Self::set_bit(&mut self.nowrap_at, depth + 1, white_space == WhiteSpace::NoWrap);
+        }
 
         if let Some(rtl) = css.rtl {
             self.pending_rtl = rtl;
             self.rtl_until_depth = self.rtl_until_depth.min(depth);
+        }
+        if let Some(indent) = css.text_indent {
+            // At most as wide as a horizontal inset; a hanging indent is none.
+            let limit = (self.em * MAX_HORIZONTAL_INSET_EM) as i16;
+            let pixels = indent.to_pixels_i16(self.em, self.page_width).clamp(0, limit.max(0));
+            self.indents.push((depth, pixels as u16));
+        }
+
+        // A block or not: the tag says, unless `display` does; `br` and `pre` are themselves.
+        let tag_block = is_block_tag(name);
+        let block = match css.display {
+            _ if name == b"br" || name == b"pre" => true,
+            Some(Display::Block) => true,
+            Some(Display::Inline) => false,
+            _ => tag_block,
+        };
+        Self::set_bit(&mut self.displayed_at, depth, block != tag_block);
+        Self::set_bit(&mut self.block_at, depth, block);
+        if block && name != b"br" {
+            self.break_pending |= css.break_before == Some(true);
+            Self::set_bit(&mut self.break_after_at, depth, css.break_after == Some(true));
         }
 
         // An empty block before this one collapses its vertical margins with this one's.
@@ -925,7 +1044,7 @@ impl HtmlSource {
         let own_box = BoxStyle::from_css(&css, self.em, self.page_width);
         let parent_box = self.box_stack.last().map_or_else(BoxStyle::default, |(_, style)| *style);
 
-        if is_header {
+        if is_header && block {
             let mut header_box = own_box;
             header_box.alignment_defined = true;
             if css.text_align.is_none() {
@@ -955,7 +1074,7 @@ impl HtmlSource {
             self.box_stack.push((depth, accumulated));
             self.start_new_block(Align::Left, Role::Preformatted, false, at);
             self.apply_box(accumulated, collapse_vertical);
-        } else if BLOCK_TAGS.contains(&name) {
+        } else if block {
             let accumulated = parent_box.combined(&own_box, true);
             self.box_stack.push((depth, accumulated));
             let role = match name {
@@ -972,11 +1091,12 @@ impl HtmlSource {
                 let marker = if *ordered { format!("{counter}.").into_bytes() } else { "\u{2022}".as_bytes().to_vec() };
                 self.add_whole_word(&marker, InlineStyle::REGULAR, at);
             }
-        } else if name == b"ul" || name == b"ol" {
+        }
+        if name == b"ul" || name == b"ol" {
             self.lists.push((depth, name == b"ol", 0));
         }
         // The id takes the page of the element's first content, which can come after a page break.
-        self.defer_anchor(&attributes.id, at);
+        self.defer_anchor(attributes.id, at);
         self.depth += 1;
     }
 
@@ -993,7 +1113,10 @@ impl HtmlSource {
         self.add_whole_word(&placeholder, InlineStyle::ITALIC, at);
     }
 
-    fn on_end(&mut self, end: End, at: u64) {
+    /// The end of the element at the depth before; `block_tag` if the closing tag names a block
+    /// (which broken markup may close for an inline element), as the tag of an element that is
+    /// a block or not by its own tag counts.
+    fn on_end(&mut self, block_tag: bool, at: u64) {
         // A closing tag with nothing open is ignored: depth never goes below the document.
         if self.depth == 0 {
             return;
@@ -1002,9 +1125,11 @@ impl HtmlSource {
             self.depth -= 1;
             return;
         }
+        let element = self.depth - 1;
+        let block = if Self::bit(self.displayed_at, element) { Self::bit(self.block_at, element) } else { block_tag };
         // A skipped element never opened a style, so ending it does not end the word around it.
         let closing_skipped = self.skip_until_depth < self.depth;
-        if !closing_skipped && !self.word.is_empty() && (end.block || self.depth == 1) {
+        if !closing_skipped && !self.word.is_empty() && (block || self.depth == 1) {
             self.flush_word_bounded(at);
         }
         self.depth -= 1;
@@ -1014,10 +1139,13 @@ impl HtmlSource {
             }
             return;
         }
-        if end.block && !self.block_words && self.block_align != Align::Default {
+        let break_after = Self::bit(self.break_after_at, self.depth);
+        if block && !break_after && !self.block_words && self.block_align != Align::Default {
             // An empty block takes the reader's alignment again; its insets stay.
-            self.block_align = Align::Default;
-            let block = Block::new(Role::Paragraph, Align::Default).with_insets(self.current_box.insets());
+            (self.block_align, self.block_role) = (Align::Default, Role::Paragraph);
+            let block = Block::new(Role::Paragraph, Align::Default)
+                .with_insets(self.current_box.insets())
+                .with_indent(self.block_indent(false));
             self.push_block(block, at);
         }
         if self.preformatted_until_depth == self.depth {
@@ -1041,6 +1169,9 @@ impl HtmlSource {
         while self.lists.last().is_some_and(|(depth, ..)| *depth >= self.depth) {
             self.lists.pop();
         }
+        while self.indents.last().is_some_and(|(depth, _)| *depth >= self.depth) {
+            self.indents.pop();
+        }
         if self.header_depth == self.depth {
             // The last word, while it still counts as part of the title.
             self.flush_word();
@@ -1053,6 +1184,12 @@ impl HtmlSource {
                 }
                 Title::None | Title::Announced { naming: false } => {}
             }
+        }
+        if break_after {
+            // What follows starts a page, in a block of the reader's style until an element
+            // gives it its own.
+            self.break_pending = true;
+            self.start_new_block(Align::Default, Role::Paragraph, false, at);
         }
     }
 
@@ -1068,7 +1205,11 @@ impl HtmlSource {
     /// paginator may lay out the complete lines of a long block.
     fn text_step(&mut self) {
         let Some(mut text) = self.text else { return };
-        let preformatted = self.depth > self.preformatted_until_depth;
+        let pre_tag = self.depth > self.preformatted_until_depth;
+        let preformatted = pre_tag || Self::bit(self.pre_at, self.depth);
+        // `white-space: pre-line` keeps line breaks; `nowrap` joins words.
+        let keep_lines = !preformatted && Self::bit(self.pre_line_at, self.depth);
+        let nowrap = !preformatted && Self::bit(self.nowrap_at, self.depth);
         while text.start < text.end && self.ready.is_empty() {
             let index = text.start as usize;
             let byte = self.buffer[index];
@@ -1078,13 +1219,8 @@ impl HtmlSource {
                 match byte {
                     b'\r' => continue,
                     b'\n' => {
-                        self.flush_word();
                         self.pre_spaces = 0;
-                        let had_content = self.block_words;
-                        self.start_new_block(Align::Left, Role::Preformatted, had_content, at);
-                        if had_content {
-                            self.continue_insets();
-                        }
+                        self.new_line(pre_tag, at);
                         continue;
                     }
                     b' ' | b'\t' => {
@@ -1117,7 +1253,11 @@ impl HtmlSource {
                     }
                 }
             } else if is_space(byte) {
-                if !self.word.is_empty() {
+                if keep_lines && byte == b'\n' {
+                    self.new_line(false, at);
+                } else if nowrap && !self.word.is_empty() {
+                    self.nowrap_space = true;
+                } else if !self.word.is_empty() {
                     self.flush_word_bounded(at);
                 }
                 continue;
@@ -1131,6 +1271,9 @@ impl HtmlSource {
             // A change of emphasis ends the word; an empty element does not.
             if !self.word.is_empty() && (self.bold() != self.word_bold || self.italic() != self.word_italic) {
                 self.flush_word();
+            }
+            if std::mem::take(&mut self.nowrap_space) {
+                self.word.extend_from_slice("\u{A0}".as_bytes());
             }
             if self.word.len() >= MAX_WORD_BYTES {
                 // Cut at the last character boundary; the started character goes to the next part.
@@ -1165,6 +1308,23 @@ impl HtmlSource {
             self.text = None;
             let end = if text.reference { text.at } else { text.at + u64::from(text.end) };
             self.push(Ready::SoftBreak, end);
+        }
+    }
+
+    /// A line break that the text keeps (`<pre>`, `white-space`): the block goes on in a fresh
+    /// one of the same kind, a `pre` block left aligned.
+    fn new_line(&mut self, pre_tag: bool, at: u64) {
+        self.flush_word();
+        let had_content = self.block_words;
+        let (align, role) =
+            if pre_tag { (Align::Left, Role::Preformatted) } else { (self.block_align, self.block_role) };
+        self.start_new_block(align, role, had_content, at);
+        if had_content {
+            self.continue_insets();
+            // A line that `white-space` keeps is no first line; `<pre>` indents each as before.
+            if let Some(block) = self.ready.waiting_block().filter(|_| !pre_tag) {
+                block.indent = Some(0);
+            }
         }
     }
 
@@ -1257,12 +1417,17 @@ impl HtmlSource {
         (self.depth, self.skip_until_depth) = (0, NO_DEPTH);
         (self.preformatted_until_depth, self.rtl_until_depth) = (NO_DEPTH, NO_DEPTH);
         (self.pending_rtl, self.bold_at, self.italic_at, self.pre_spaces) = (false, 0, 0, 0);
+        (self.pre_at, self.pre_line_at, self.nowrap_at) = (0, 0, 0);
+        (self.displayed_at, self.block_at, self.break_after_at) = (0, 0, 0);
+        (self.break_pending, self.nowrap_space) = (false, false);
+        self.indents = Vec::new();
+        self.ancestors.clear();
         self.current_box = BoxStyle::default();
         self.lists = Vec::new();
         (self.header_depth, self.title) = (NO_DEPTH, Title::None);
         (self.word_bold, self.word_italic) = (false, false);
         self.word.clear();
-        (self.block_words, self.block_align) = (false, Align::Default);
+        (self.block_words, self.block_align, self.block_role) = (false, Align::Default, Role::Paragraph);
         self.spine = spine;
         if let Some(images) = self.images.as_mut() {
             images.start_part();
@@ -1299,6 +1464,8 @@ impl HtmlSource {
     fn finish(&mut self) {
         self.phase = Phase::Done;
         self.buffer = Vec::new();
+        self.ancestors = Vec::new();
+        self.indents = Vec::new();
         self.wanted = Vec::new();
         self.style_sheet = None;
     }
@@ -1314,6 +1481,7 @@ impl HtmlSource {
         self.archive = None;
         self.box_stack = Vec::new();
         self.lists = Vec::new();
+        self.indents = Vec::new();
         self.open_elements = OpenElements::default();
         self.wanted = Vec::new();
         self.style_sheet = None;
@@ -1327,9 +1495,9 @@ impl HtmlSource {
         if self.picture.is_some() {
             return self.picture_step(should_abort);
         }
-        if let Some(end) = self.end.take() {
+        if let Some(block_tag) = self.empty_end.take() {
             let at = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
-            self.on_end(end, at);
+            self.on_end(block_tag, at);
             return Ok(());
         }
         if self.text.is_some() {
@@ -1339,7 +1507,7 @@ impl HtmlSource {
         match self.phase {
             Phase::Done => Ok(()),
             Phase::Package => {
-                match EpubBook::open(&self.path) {
+                match EpubBook::open(&self.path, self.css_rules) {
                     Ok(book) => {
                         // The documents before the first one read count as read.
                         self.spine = self.first_spine;
@@ -1452,11 +1620,11 @@ impl HtmlSource {
             match event {
                 Xml::Eof => eof = true,
                 Xml::Start(element) => self.on_start(&element, at),
-                Xml::End(element) => self.on_end(End::of(element.name().as_ref().as_bytes()), at),
+                Xml::End(element) => self.on_end(is_block_tag(element.name().as_ref().as_bytes()), at),
                 Xml::Empty(element) => {
                     self.on_start(&element, at);
                     // The end comes in the next step, after a picture if there is one.
-                    self.end = Some(End::of(element.name().as_ref().as_bytes()));
+                    self.empty_end = Some(is_block_tag(element.name().as_ref().as_bytes()));
                 }
                 Xml::Text(content) => text = Some((range(content.as_bytes()), at)),
                 Xml::CData(content) => text = Some((range(content.as_bytes()), at)),
@@ -1624,6 +1792,10 @@ impl crate::BookEvents for HtmlSource {
         HtmlSource::set_em(self, em, page_width);
     }
 
+    fn set_css_rules(&mut self, rules: CssRules) {
+        HtmlSource::set_css_rules(self, rules);
+    }
+
     fn chapters(&self) -> crate::Chapters<'_> {
         if self.is_epub { crate::Chapters::Toc(self.book()) } else { crate::Chapters::Events }
     }
@@ -1726,7 +1898,9 @@ mod tests {
                 } else {
                     format!(" {} {} {} {}", insets.top, insets.right, insets.bottom, insets.left)
                 };
-                format!("<{:?} {:?}{insets}>", block.role, block.align)
+                let indent = block.indent.map_or(String::new(), |indent| format!(" indent {indent}"));
+                let page = if block.break_before { " page" } else { "" };
+                format!("<{:?} {:?}{insets}{indent}{page}>", block.role, block.align)
             }
             Event::Run { text, style, glue } => {
                 let marks = match (style.bold, style.italic) {
@@ -2072,6 +2246,148 @@ mod tests {
         let entries: Vec<(&str, &[u8], bool)> =
             entries.iter().map(|(name, data)| (name.as_str(), data.as_slice(), true)).collect();
         write(dir, "book.epub", &crate::zip::tests::build_zip(&entries))
+    }
+
+    /// The events of one document of an EPUB book with the style sheet `css`, read by `rules`,
+    /// without soft breaks.
+    fn styled(name: &str, css: &str, body: &str, rules: CssRules) -> Vec<String> {
+        let dir = scratch(name);
+        let opf = "<package><manifest><item id=\"d\" href=\"d.xhtml\" media-type=\"application/xhtml+xml\"/>\
+                   <item id=\"s\" href=\"s.css\" media-type=\"text/css\"/></manifest><spine><itemref idref=\"d\"/>\
+                   </spine></package>";
+        let container = r#"<container><rootfiles><rootfile full-path="OPS/content.opf"/></rootfiles></container>"#;
+        let doc = format!("<html><head><title>t</title></head><body>{body}</body></html>");
+        let entries: [(&str, &[u8], bool); 4] = [
+            ("META-INF/container.xml", container.as_bytes(), true),
+            ("OPS/content.opf", opf.as_bytes(), true),
+            ("OPS/s.css", css.as_bytes(), true),
+            ("OPS/d.xhtml", doc.as_bytes(), true),
+        ];
+        let path = write(&dir, "book.epub", &crate::zip::tests::build_zip(&entries));
+        let mut source = HtmlSource::epub(&path);
+        source.set_em(20, 400);
+        source.set_css_rules(rules);
+        let out = drain(&mut source, 5).into_iter().filter(|shown| !shown.ends_with(":~")).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
+    }
+
+    /// The events without their positions, the language and the start and end of the document.
+    fn bare(events: &[String]) -> Vec<&str> {
+        let shown = events.iter().map(|event| event.split_once(':').map_or(event.as_str(), |(_, shown)| shown));
+        shown.filter(|shown| !shown.starts_with("lang") && !matches!(*shown, "</>" | "<Paragraph Default>")).collect()
+    }
+
+    #[test]
+    fn style_sheets_select_by_specificity_ancestors_and_ids() {
+        let css = "div.poem p { text-align: center } ol > li { font-style: italic } #x.a { text-align: right }
+                   p.a { text-align: left } .a { text-align: justify } P { font-weight: bold }
+                   p.z { text-align: right !important }";
+        let body = "<div class=\"poem\"><blockquote><p>in</p></blockquote></div><p>out</p><ol><li>i</li>\
+                    <li><p>p</p></li></ol><p class=\"a\" id=\"x\">id</p><p class=\"a\">class</p>\
+                    <p class=\"z\" style=\"text-align: left\">z</p>";
+        let events = styled("cascade", css, body, CssRules::CURRENT);
+        assert_eq!(
+            bare(&events),
+            [
+                "<Quote Default>",
+                "<Paragraph Center>",
+                "**in**",
+                "**out**",
+                "<ListItem Default>",
+                "marker 1.",
+                "*i*",
+                "<ListItem Default>",
+                "marker 2.",
+                // A grandchild of the list is not a child, but inherits the italic of its item.
+                "***p***",
+                "<Paragraph Right>",
+                "**id**",
+                "<Paragraph Left>",
+                "**class**",
+                "<Paragraph Right>",
+                "**z**",
+            ]
+        );
+        // Version 1 knew a tag, a class or both, as written, and no `!important`.
+        let events = styled("cascade-1", css, body, CssRules::VERSION_1);
+        let shown = bare(&events);
+        assert_eq!(shown[1], "in", "no descendants: {shown:?}");
+        assert!(shown.contains(&"in") && shown.contains(&"i"), "no child combinator, tags as written");
+        assert_eq!(shown[shown.len() - 2], "<Paragraph Left>", "the style attribute last");
+    }
+
+    #[test]
+    fn text_indent_page_breaks_white_space_and_display() {
+        let css = "body { text-indent: 2em } h2 { page-break-before: always } .end { break-after: page }
+                   .flat { text-indent: -1em } .poem { white-space: pre-line } .keep { white-space: pre-wrap }
+                   .nb { white-space: nowrap } span.block { display: block } p.inline { display: inline }
+                   .gone { display: none } pre { white-space: normal }";
+        let body = "<h2>Head</h2><p>a<br/>b</p><div class=\"end\"><p class=\"flat\">c</p></div>tail\
+                    <p class=\"poem\">\n x  y\n z</p><div class=\"keep\">k  l\nm</div>\
+                    <p>n <span class=\"nb\">o p  q</span> r</p><p>s <span class=\"block\">t</span></p>\
+                    <p class=\"inline\">u</p> v<p class=\"gone\">w</p><pre>pre  kept\nline</pre>";
+        let events = styled("properties", css, body, CssRules::CURRENT);
+        assert_eq!(
+            bare(&events),
+            [
+                // A heading that starts a page; text-indent is inherited, capped at two line heights.
+                "<Heading(2) Center indent 40 page>",
+                "**Head**",
+                "<Paragraph Default indent 40>",
+                "a",
+                // The line after `<br>` is no first line.
+                "LineBreak",
+                "<Paragraph Default indent 0>",
+                "b",
+                "<Paragraph Default indent 40>",
+                // A hanging indent is none.
+                "<Paragraph Default indent 0>",
+                "c",
+                // What follows a block that breaks after it starts a page.
+                "<Paragraph Default indent 40 page>",
+                "tail",
+                // `pre-line`: line breaks kept, spaces collapsed, no indent after the first line.
+                "<Paragraph Default indent 40>",
+                "<Paragraph Default indent 40>",
+                "x",
+                "y",
+                "LineBreak",
+                "<Paragraph Default indent 0>",
+                "z",
+                // `pre-wrap` keeps spaces as no-break spaces, as `<pre>` does.
+                "<Paragraph Default indent 40>",
+                "k",
+                "\u{a0}l",
+                "LineBreak",
+                "<Paragraph Default indent 0>",
+                "m",
+                "<Paragraph Default indent 40>",
+                "n",
+                // `nowrap` joins words with no-break spaces.
+                "o\u{a0}p\u{a0}q",
+                "r",
+                "<Paragraph Default indent 40>",
+                "s",
+                "<Paragraph Default indent 40>",
+                "t",
+                // An inline paragraph starts no block; a hidden one shows nothing.
+                "u",
+                "v",
+                // `<pre>` stays itself; its second line is no first line either.
+                "<Preformatted Left indent 40>",
+                "pre",
+                "\u{a0}kept",
+                "LineBreak",
+                "<Preformatted Left indent 0>",
+                "line",
+            ]
+        );
+        // Version 1 read none of these.
+        let events = styled("properties-1", css, body, CssRules::VERSION_1);
+        let shown = bare(&events);
+        assert!(shown.iter().all(|shown| !shown.contains("indent") && !shown.contains("page")), "{shown:?}");
+        assert!(shown.contains(&"o") && !shown.contains(&"w"), "no nowrap; `display: none` hid already");
     }
 
     #[test]

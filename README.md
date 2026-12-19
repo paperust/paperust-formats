@@ -29,7 +29,8 @@ zip archives, finds the cover of a book and reads its title and author, and
   `.fbz`, `.md.zip`, `.txt.zip`, `.html.zip`, `.epub.zip`; a book when `single_book` finds
   exactly one file of that format in it), or any other zip, browsed as a folder.
 - `PARSER_VERSION` changes whenever a parser gives different events (and so different pages)
-  for the same book; a page cache keys on it together with the settings of its layout.
+  for the same book; a page cache keys on it together with the settings of its layout. Version 2
+  brought the style sheet support below; the decoded streams, and so the positions, stayed.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
   (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read one
   after the other, each from a new page (`PageBreak` between them; every document is a part of the
@@ -69,8 +70,19 @@ zip archives, finds the cover of a book and reads its title and author, and
   polled every 256 elements and texts, after each 4 KiB of skipped text, and around each picture.
   `Html5Normalizer` makes real-world HTML acceptable to the XML parser on the fly; `lookup_entity`
   holds the named entities, a table generated once from PapyriX and kept as code.
-- CSS (`html::css`): `tag`, `.class` and `tag.class` selectors and the `style` attribute;
-  `text-align`, `font-style`, `font-weight`, `direction`, `margin*`, `padding*` and `display`.
+- CSS (`html::css`), compiled once per book so that styling an element allocates nothing.
+  Selectors: a tag or `*`, up to two classes and an id, and one ancestor before the subject with a
+  descendant (`div.poem p`) or child combinator (`ol > li`), ordered by specificity and then by
+  order, the `style` attribute after them and `!important` declarations last; tags match in any
+  case. Other selectors (attributes, pseudo-classes, sibling combinators, a third compound) are
+  left out rather than matched too widely. Properties: `text-align`, `font-style`, `font-weight`,
+  `direction`, `margin*` and `padding*` (block `Insets`), `display` (`none` hides, `block` and
+  `inline` make an element a block or keep it in the line), `text-indent` (`Block::indent`, also
+  inherited; 0 after a line break; a hanging indent is none), `white-space` (`pre`, `pre-wrap`
+  and `break-spaces` keep spaces and line breaks, `pre-line` line breaks, `nowrap` joins the words
+  with no-break spaces) and `break-before`, `break-after` and `page-break-*` (`Block::break_before`).
+  `font-size` and `line-height` wait for the size steps of headings. `CssRules` turns each part
+  off; `CssRules::VERSION_1` gives the events of parser version 1 (`BookEvents::set_css_rules`).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and
@@ -126,7 +138,7 @@ a shortened book, never in a panic or unbounded memory.
 | Words | 200 bytes in FB2, HTML and Markdown (`MAX_WORD_BYTES`) |
 | Markdown | 64 KiB per line (`MAX_LINE_BYTES`) |
 | HTML normalizer | 32 KiB per run of text (`TEXT_RUN_BYTES`) |
-| CSS | 64 KiB per style sheet (`MAX_STYLE_SHEET_BYTES`), 512 rules (`MAX_RULES`), 16 KiB of declarations per rule |
+| CSS | 64 KiB per style sheet (`MAX_STYLE_SHEET_BYTES`), 512 selectors (`MAX_SELECTORS`) and 2048 declarations (`MAX_DECLARATIONS`) per book, 38 KiB at most; 16 KiB of declarations per rule, 64 rules applied to one element |
 | EPUB package | 4 MiB package file, 10 000 manifest and 10 000 spine items, 1 KiB per `href` |
 | Pictures | 16 MiB per image file (`MAX_IMAGE_FILE_BYTES`) |
 | Covers | 512 KiB EPUB cover image, 64 KiB cover page, 16 MiB decoded FB2 cover |
@@ -134,7 +146,7 @@ a shortened book, never in a panic or unbounded memory.
 
 - `tests/hostile.rs` opens every file of `testdata/books/hostile` as the library does and pulls
   its events to the end, on its own thread, within 60 s and 50 million events.
-- Ten fuzz targets cover the archive reader and every parser (see [Fuzzing](#fuzzing)).
+- Eleven fuzz targets cover the archive reader and every parser (see [Fuzzing](#fuzzing)).
 - No `unsafe` code (`unsafe_code = "forbid"` in `[workspace.lints.rust]`), and no `unwrap`,
   `expect` or `panic!` outside tests.
 
@@ -231,15 +243,18 @@ through git's environment variables; then `nix develop -c just check` runs offli
   glued to words, long words and lines, CRLF, random mixtures), 80 FB2 books (every element,
   sections and titles in every arrangement, pictures in and between paragraphs, references,
   CDATA, broken markup, Windows-1251, Arabic, random mixtures; five also from an archive) and 67
-  HTML documents, each also as a one-document EPUB, with nine EPUB books of many documents
+  HTML documents, each also as a one-document EPUB, with ten EPUB books of many documents
   (missing documents, table of contents fragments, footnotes, style sheets, pictures of every
-  kind, random books; four documents also from an archive).
+  kind, random books, a style sheet with every selector and property read; four documents also
+  from an archive).
 - `tests/events.rs` keeps a digest of the events of each of these books: every event with its
   position in its debug form, the end of the events and the progress, with the source paused
   every 97 events; FB2 and EPUB books also with a sink that reads every picture. It checks that
   the positions never go back and that runs and markers are at most `MAX_RUN_BYTES`, and what
   `open` gives for each format. A change of the events fails here on purpose; the digests are
-  not blessed, a change that alters them updates them by hand, with the reason.
+  not blessed, a change that alters them updates them by hand, with the reason. The HTML and EPUB
+  books are read twice: with `CssRules::VERSION_1` against the digests of parser version 1,
+  unchanged, and with the current rules.
 
 The pages of these books, laid out with the reader font, are kept by the page tests of
 paperust-app (`crates/paperust-app/tests`): the page snapshots of the reference books and the
@@ -248,8 +263,10 @@ since the formats moved onto the events (architecture review, D2: no parity with
 
 ## Fuzzing
 
-`fuzz/` is a separate cargo-fuzz workspace with ten targets: `zip`, `fb2`, `markdown`, `txt`,
-`html_normalizer`, `html`, `opf`, `toc`, `css` and `epub`. The book targets open the
+`fuzz/` is a separate cargo-fuzz workspace with eleven targets: `zip`, `fb2`, `markdown`, `txt`,
+`html_normalizer`, `html`, `opf`, `toc`, `css`, `css_book` and `epub`. `css` reads a style sheet by
+the current rules and by those of version 1, within its caps, and styles elements with it;
+`css_book` puts a style sheet and a document into an EPUB book and reads it to its end. The book targets open the
 input as a file of their format, with an image sink that reads every picture, and pull its
 events to the end, pausing the source now and then; they check that positions never go back and
 runs stay within `MAX_RUN_BYTES`. They need no fonts and no layout.

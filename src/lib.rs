@@ -26,6 +26,7 @@ use paperust_doc::{EventSource, ImageSink};
 pub use encoding::{Encoding, detect_encoding};
 pub use epub::EpubBook;
 pub use fb2::Fb2Source;
+pub use html::css::CssRules;
 pub use markdown::{MAX_TITLE_BYTES as MAX_MARKDOWN_TITLE_BYTES, MarkdownSource};
 pub use source::Utf8Source;
 pub use text::TextSource;
@@ -35,7 +36,12 @@ pub use zip::{ZipArchive, ZipEntry, ZipEntryReader};
 /// the same book: other blocks, styles, pictures or page breaks, or other [`Rules`]. A page cache
 /// keys on it together with the version and settings of its layout, so that pages of an older
 /// parser are not reused.
-pub const PARSER_VERSION: u32 = 1;
+///
+/// Version 2: the style sheets of HTML and EPUB books ([`CssRules`]): selectors by specificity
+/// with ids, `*`, two classes and an ancestor, `!important`, and `text-indent`, `white-space`,
+/// `display: block` and `inline` and the page breaks before and after a block. The decoded
+/// streams, and so the positions, are those of version 1.
+pub const PARSER_VERSION: u32 = 2;
 
 /// Formats the reader can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +210,12 @@ pub trait BookEvents: EventSource {
     /// the lengths of CSS; to be given before the first pull. Formats without CSS ignore it.
     fn set_em(&mut self, em: u16, page_width: u16) {
         let _ = (em, page_width);
+    }
+
+    /// Reads style sheets by `rules` ([`CssRules::CURRENT`] unless set), to show what each part
+    /// of them changes; before the first pull. Formats without CSS ignore it.
+    fn set_css_rules(&mut self, rules: CssRules) {
+        let _ = rules;
     }
 
     /// Where the chapters of the book come from.
