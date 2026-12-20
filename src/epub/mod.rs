@@ -117,7 +117,10 @@ impl EpubBook {
     pub(crate) fn spine_of(&self, from: u16, href: &str) -> Option<u16> {
         let base = self.package.spine.get(usize::from(from))?;
         let path = package::resolve(package::folder_of(base), href);
-        let index = self.package.spine.iter().position(|document| *document == path)?;
+        // Paths compared with their `%XX` escapes decoded, on both sides.
+        let decoded = |text: &str| package::percent_decode(text).unwrap_or_else(|| text.to_string());
+        let path = decoded(&path);
+        let index = self.package.spine.iter().position(|document| decoded(document) == path)?;
         u16::try_from(index).ok()
     }
 

@@ -69,7 +69,7 @@ pub(crate) fn find_entry_in(lookups: &mut Lookups, path: &str) -> io::Result<Opt
     }
 }
 
-fn percent_decode(text: &str) -> Option<String> {
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
     if !text.contains('%') {
         return None;
     }

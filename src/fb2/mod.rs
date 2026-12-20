@@ -1037,7 +1037,9 @@ fn note_link(element: &BytesStart) -> Option<Vec<u8>> {
         match local_name(attribute.key.as_ref().as_bytes()) {
             b"type" => note = value == b"note",
             b"href" => {
-                target = value.strip_prefix(b"#").map(|id| crate::html::attribute_text(id, MAX_NOTE_ID_BYTES + 1))
+                target = value
+                    .strip_prefix(b"#")
+                    .map(|id| crate::html::percent_decoded(crate::html::attribute_text(id, MAX_NOTE_ID_BYTES + 1)))
             }
             _ => {}
         }
@@ -1052,7 +1054,7 @@ fn element_id(element: &BytesStart) -> Option<Vec<u8>> {
         .with_checks(false)
         .flatten()
         .find(|attribute| attribute.key.as_ref().as_bytes() == b"id")?;
-    let id = crate::html::attribute_text(id.value.as_bytes(), MAX_NOTE_ID_BYTES + 1);
+    let id = crate::html::percent_decoded(crate::html::attribute_text(id.value.as_bytes(), MAX_NOTE_ID_BYTES + 1));
     (!id.is_empty() && id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some(id)
 }
 

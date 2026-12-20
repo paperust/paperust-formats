@@ -91,7 +91,7 @@ use super::css::{
     TextAlign, WhiteSpace,
 };
 use super::images::{MAX_IMAGE_FILE_BYTES, is_supported_image};
-use super::{attribute_text, reference_text};
+use super::{attribute_text, percent_decoded, reference_text};
 use crate::epub::{EpubBook, find_entry, folder_of, resolve};
 use crate::source::{
     EventLimit, OpenElements, Utf8Source, document_reader, is_damage, open_book_source, restart, skip_text, unavailable,
@@ -236,6 +236,8 @@ struct Attributes<'a> {
     aria_hidden: bool,
     /// Empty if longer than [`MAX_ID_BYTES`].
     id: &'a [u8],
+    /// `name`, the id of an `<a>` of older books; empty if longer than [`MAX_ID_BYTES`].
+    name: &'a [u8],
     /// Empty if longer than [`MAX_HREF_BYTES`].
     href: &'a [u8],
     /// `epub:type` or `role`: a reference to a note, the body of a note.
@@ -279,7 +281,9 @@ fn read_attributes<'a>(element: &'a BytesStart) -> Attributes<'a> {
                 for token in value.split(u8::is_ascii_whitespace) {
                     match token.strip_prefix(b"doc-").unwrap_or(token) {
                         b"noteref" => found.noteref = true,
-                        b"footnote" | b"endnote" | b"rearnote" => found.note_body = true,
+                        // End notes and rear notes stay where the book has them, a chapter of
+                        // notes; only footnotes, which interrupt the text, leave the flow.
+                        b"footnote" => found.note_body = true,
                         _ => {}
                     }
                 }
@@ -287,6 +291,7 @@ fn read_attributes<'a>(element: &'a BytesStart) -> Attributes<'a> {
             b"href" if value.len() <= MAX_HREF_BYTES => found.href = value,
             b"aria-hidden" if value == b"true" => found.aria_hidden = true,
             b"id" if value.len() <= MAX_ID_BYTES => found.id = value,
+            b"name" if value.len() <= MAX_ID_BYTES => found.name = value,
             b"class" => found.class = &value[..value.len().min(MAX_CLASS_BYTES)],
             b"style" if value.contains(&b'&') => found.style = Cow::Owned(attribute_text(value, MAX_STYLE_BYTES)),
             b"style" => found.style = Cow::Borrowed(cut_value(value, MAX_STYLE_BYTES)),
@@ -1247,16 +1252,23 @@ impl HtmlSource {
             self.depth += 1;
             return;
         }
-        let selected_note = self.select.is_some_and(|wanted| {
-            !self.note_read
-                && self.note_until_depth == NO_DEPTH
-                && note_id(attributes.id).is_some_and(|id| NoteId::hash(&id) == wanted)
+        // An `<a name>` of older books is an id too.
+        let own_id = if attributes.id.is_empty() && name == b"a" { attributes.name } else { attributes.id };
+        let selected_note = self.select.and_then(|wanted| {
+            if self.note_read || self.note_until_depth != NO_DEPTH {
+                return None;
+            }
+            note_id(own_id).filter(|id| NoteId::hash(id) == wanted)
         });
-        if selected_note {
-            self.flush_word();
-            self.note_id = attributes.id.to_vec();
-            self.push(Ready::NoteStart, at);
-        }
+        let selected_note = match selected_note {
+            Some(id) => {
+                self.flush_word();
+                self.note_id = id;
+                self.push(Ready::NoteStart, at);
+                true
+            }
+            None => false,
+        };
 
         // Emphasis: the parent's, then the tag's, then what the CSS says.
         let is_header = HEADER_TAGS.contains(&name);
@@ -1424,7 +1436,8 @@ impl HtmlSource {
             [] => self.spine,
             path => {
                 let Some(book) = self.epub.as_deref() else { return };
-                let Ok(path) = std::str::from_utf8(path) else { return };
+                let path = percent_decoded(path.to_vec());
+                let Ok(path) = std::str::from_utf8(&path) else { return };
                 let Some(spine) = book.spine_of(self.spine, path) else { return };
                 spine
             }
@@ -2181,7 +2194,7 @@ impl HtmlSource {
 
 /// The id of a note, if `id` can be one: text of at most [`MAX_ID_BYTES`], not empty.
 fn note_id(id: &[u8]) -> Option<Vec<u8>> {
-    let id = attribute_text(id, MAX_ID_BYTES + 1);
+    let id = percent_decoded(attribute_text(id, MAX_ID_BYTES + 1));
     (!id.is_empty() && id.len() <= MAX_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some(id)
 }
 
@@ -3230,6 +3243,32 @@ mod tests {
         let mut twice = HtmlSource::epub(&path);
         twice.select_note(NoteId::new(1, "e1"), None).unwrap();
         assert_eq!(twice.select_note(NoteId::new(1, "e1"), None).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Rear notes stay in the flow and open alone; a link's path and fragment are compared with
+    /// their `%XX` escapes decoded, and an `<a name>` is an id.
+    #[test]
+    fn rear_notes_stay_and_escaped_links_find_named_anchors() {
+        let dir = scratch("notes-named");
+        let text = "<p>word<a href=\"%6E.xhtml#n%C3%A9\"><sup>1</sup></a> more</p>";
+        let notes = "<p><a name=\"n\u{e9}\">1.</a> Note one.</p><p>Next.</p>";
+        let path = epub(&dir, &[("t", text), ("n", notes)], &["t.xhtml"]);
+        let mut source = HtmlSource::epub(&path);
+        let events = notable(drain(&mut source, 3));
+        assert!(events.iter().any(|event| event.ends_with("NoteRef { spine: 1, id: \"n\u{e9}\" }")), "{events:?}");
+        let mut alone = HtmlSource::epub(&path);
+        alone.select_note(NoteId::new(1, "n\u{e9}"), None).unwrap();
+        let note: Vec<String> =
+            notable(drain(&mut alone, 2)).into_iter().skip_while(|event| !event.contains("NoteStart")).collect();
+        assert_eq!(note, ["1.3:NoteStart(\"n\u{e9}\")", "1.17:1.", "1.24:Note", "1.29:one.", "1.33:NoteEnd"]);
+
+        let path = epub(&dir, &[("t", NOTED_TEXT), ("n", NOTED_NOTES)], &["t.xhtml"]);
+        let flow = notable(drain(&mut HtmlSource::epub(&path), 1000));
+        assert!(
+            flow.iter().any(|event| event.ends_with("Rear.")) && flow.iter().any(|event| event.ends_with("After."))
+        );
+        assert!(!flow.iter().any(|event| event.contains("NoteStart(\"e3\")")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

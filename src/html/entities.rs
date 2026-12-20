@@ -35,6 +35,30 @@ pub(crate) fn reference_text(name: &[u8]) -> Option<String> {
 }
 
 /// An attribute value with its references expanded, cut to `limit` bytes.
+/// `text` with its `%XX` escapes decoded, as a link's path and fragment and an id are compared:
+/// an escape that is not two hex digits stays as it is.
+pub(crate) fn percent_decoded(text: Vec<u8>) -> Vec<u8> {
+    if !text.contains(&b'%') {
+        return text;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let hex = text.get(index + 1..index + 3).and_then(|pair| std::str::from_utf8(pair).ok());
+        match (text[index], hex.and_then(|pair| u8::from_str_radix(pair, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn attribute_text(raw: &[u8], limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = raw;
