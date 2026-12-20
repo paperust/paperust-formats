@@ -806,7 +806,7 @@ impl HtmlSource {
         normalize_nfc(&mut self.run);
         let at = self.word_start;
         self.announce_title(at);
-        let style = InlineStyle { bold: self.word_bold, italic: self.word_italic };
+        let style = InlineStyle::new(self.word_bold, self.word_italic);
         self.ready.push(Ready::Run(style), at);
         self.block_words = true;
     }
