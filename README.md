@@ -89,13 +89,18 @@ zip archives, finds the cover of a book and reads its title and author, and
   with no-break spaces) and `break-before`, `break-after` and `page-break-*` (`Block::break_before`).
   Parser version 3: `font-size` (`Block::size` in percent of the body text, `InlineStyle::size`
   in percent of the block's; keywords, `em`, `%`, `smaller` and `larger` relative to the parent,
-  `rem` to the body text, `px` against 16 and `pt` against 12 to the body text, within half and
-  three times it; `small`, `sub` and `sup` smaller and `big` larger by default; a heading only
-  by a size of its own, else the layout gives it the size of its level), `line-height`
-  (`Block::line_height` in percent of the font size; `normal` is the font's) and
-  `font-variant: small-caps` (`InlineStyle::small_caps`). `CssRules` turns each part off
-  (`BookEvents::set_css_rules`; `CssRules::NONE` every part off, `VERSION_2` the parts of
-  version 2, `CURRENT` (`VERSION_3`) every part on).
+  `rem` to the size of `html`, `px` against 16 and `pt` against 12 to the body text, within half
+  and three times it, other units and bare numbers left out; the sizes of `html` and `body`
+  leave the body text at the reader's size; `small`, `sub` and `sup` smaller and `big` larger by
+  default, `sup` raised and `sub` lowered (`InlineStyle::baseline`); a heading only by a size of
+  its own, else the layout gives it the size of its level), `line-height` (`Block::line_height`
+  in percent of the font size: a number inherited as a factor, `%`, `em` and `px` as the length
+  they compute to, other units left out, `normal` the font's; that of `html` and `body` gives way
+  to the reader's line spacing), `font-variant: small-caps` (a word of the value;
+  `InlineStyle::small_caps`; the `font` shorthand is not read), and `glue` for the part of a word
+  after a change of style (`note<sup>12</sup>`, `<b>bold</b>er`), which goes on as one word.
+  `CssRules` turns each part off (`BookEvents::set_css_rules`; `CssRules::NONE` every part off,
+  `VERSION_2` the parts of version 2, `CURRENT` (`VERSION_3`) every part on).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and
