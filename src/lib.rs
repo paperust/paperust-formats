@@ -41,7 +41,12 @@ pub use zip::{Entries, Lookups, ZipArchive, ZipEntry, ZipEntryReader, ZipLimits}
 /// with ids, `*`, two classes and an ancestor, `!important`, and `text-indent`, `white-space`,
 /// `display: block` and `inline` and the page breaks before and after a block. The decoded
 /// streams, and so the positions, are those of version 1.
-pub const PARSER_VERSION: u32 = 2;
+///
+/// Version 3: the sizes of HTML and EPUB books, `font-size`, `line-height` and
+/// `font-variant: small-caps` ([`CssRules::VERSION_3`]), as `Block::size`,
+/// `Block::line_height`, `InlineStyle::size` and `InlineStyle::small_caps` of paperust-doc;
+/// `small`, `sub`, `sup` and `big` smaller or larger. The positions are those of version 2.
+pub const PARSER_VERSION: u32 = 3;
 
 /// Formats the reader can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

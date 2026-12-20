@@ -2576,7 +2576,7 @@ mod tests {
                     <h1>one</h1><h2>two <span class=\"big\">x</span></h2><h3 class=\"own\">three</h3>\
                     <p class=\"px\">px <span class=\"k\">k</span></p><p class=\"huge\">huge</p>\
                     <p class=\"tight\"><span class=\"caps\">Small Caps</span> and</p><p class=\"pt\">pt<br/>next</p>";
-        let all = CssRules { font_size: true, line_height: true, small_caps: true, ..CssRules::CURRENT };
+        let all = CssRules::VERSION_3;
         let events = styled("sizes", css, body, all);
         assert_eq!(
             bare(&events),
@@ -2626,13 +2626,13 @@ mod tests {
         );
         // Each part alone; none of them in version 2.
         let only = |rules: CssRules| bare(&styled("sizes-alone", css, body, rules)).join(" ");
-        let sizes = only(CssRules { font_size: true, ..CssRules::CURRENT });
+        let sizes = only(CssRules { font_size: true, ..CssRules::VERSION_2 });
         assert!(sizes.contains("size 150") && !sizes.contains("lh") && !sizes.contains('^'), "{sizes}");
-        let heights = only(CssRules { line_height: true, ..CssRules::CURRENT });
+        let heights = only(CssRules { line_height: true, ..CssRules::VERSION_2 });
         assert!(heights.contains("lh 150") && !heights.contains("size") && !heights.contains('@'), "{heights}");
-        let caps = only(CssRules { small_caps: true, ..CssRules::CURRENT });
+        let caps = only(CssRules { small_caps: true, ..CssRules::VERSION_2 });
         assert!(caps.contains("Small^") && !caps.contains("size") && !caps.contains("lh"), "{caps}");
-        let none = only(CssRules::CURRENT);
+        let none = only(CssRules::VERSION_2);
         assert!(!none.contains("size") && !none.contains("lh") && !none.contains('^') && !none.contains('@'), "{none}");
     }
 

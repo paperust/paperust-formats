@@ -209,9 +209,20 @@ fn html_digests(rules: CssRules) -> Vec<(String, u64)> {
     digests
 }
 
+/// The events of parser version 3: those of version 2 but for the books of [`HTML_SIZES`].
 #[test]
 fn html_and_epub_events_keep_their_digests() {
-    assert_digests(&html_digests(CssRules::CURRENT), HTML);
+    let expected: Vec<(&str, u64)> = HTML
+        .iter()
+        .map(|(name, digest)| HTML_SIZES.iter().find(|(sized, _)| sized == name).copied().unwrap_or((name, *digest)))
+        .collect();
+    assert_digests(&html_digests(CssRules::CURRENT), &expected);
+}
+
+/// With the parts of version 2 alone, the events are those of version 2.
+#[test]
+fn html_and_epub_events_of_version_2_keep_their_digests() {
+    assert_digests(&html_digests(CssRules::VERSION_2), HTML);
 }
 
 /// `open` picks the source by the name and gives the rules of its format.
@@ -593,6 +604,25 @@ const FB2: &[(&str, u64)] = &[
     ("generated.fb2.zip:truncated.fb2 +pictures", 0xf0b1cbbda036a9a8),
 ];
 
+/// The books whose events parser version 3 changed, and their digests now: those with `sup`
+/// (`footnotes` and the books made of it) and the generated ones with a style sheet of sizes.
+const HTML_SIZES: &[(&str, u64)] = &[
+    ("footnotes.html", 0x77bb45f95408ebed),
+    ("footnotes.epub", 0xa9b9f999057d1c8d),
+    ("footnotes.epub +pictures", 0xa9b9f999057d1c8d),
+    ("many.epub", 0x3b4545942df49bf0),
+    ("many.epub +pictures", 0xa668026e6afabf22),
+    ("many without toc.epub", 0x8729d4f6cd1cca97),
+    ("many without toc.epub +pictures", 0xa94f68e48ff0004f),
+    ("too much css.epub", 0x3220ff3f2fb040c8),
+    ("too much css.epub +pictures", 0x0e7a7b608d6ff4c4),
+    ("random book 0.epub", 0x14b2d392d9a55d1d),
+    ("random book 0.epub +pictures", 0x39e0d50ccbda9dc1),
+    ("css.epub", 0x1d172f126e92a169),
+    ("css.epub +pictures", 0x1d172f126e92a169),
+];
+
+/// The digests of parser version 2 ([`CssRules::VERSION_2`]).
 const HTML: &[(&str, u64)] = &[
     ("images.epub", 0xb7885c19cb3a1ee1),
     ("images.epub +pictures", 0xd0be163228bb9749),

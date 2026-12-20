@@ -31,7 +31,8 @@ zip archives, finds the cover of a book and reads its title and author, and
   exactly one file of that format in it), or any other zip, browsed as a folder.
 - `PARSER_VERSION` changes whenever a parser gives different events (and so different pages)
   for the same book; a page cache keys on it together with the settings of its layout. Version 2
-  brought the style sheet support below; the decoded streams, and so the positions, stayed.
+  brought the style sheet support below, version 3 its sizes (`font-size`, `line-height`, small
+  capitals); the decoded streams, and so the positions, stayed.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
   (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read
   one after the other, each from a new page (`PageBreak` between them; every document is a part of
@@ -93,7 +94,8 @@ zip archives, finds the cover of a book and reads its title and author, and
   by a size of its own, else the layout gives it the size of its level), `line-height`
   (`Block::line_height` in percent of the font size; `normal` is the font's) and
   `font-variant: small-caps` (`InlineStyle::small_caps`). `CssRules` turns each part off
-  (`BookEvents::set_css_rules`; `CssRules::NONE` every part, `VERSION_2` those of version 2).
+  (`BookEvents::set_css_rules`; `CssRules::NONE` every part off, `VERSION_2` the parts of
+  version 2, `CURRENT` (`VERSION_3`) every part on).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and
