@@ -46,7 +46,12 @@ pub use zip::{Entries, Lookups, ZipArchive, ZipEntry, ZipEntryReader, ZipLimits}
 /// `font-variant: small-caps` ([`CssRules::VERSION_3`]), as `Block::size`,
 /// `Block::line_height`, `InlineStyle::size` and `InlineStyle::small_caps` of paperust-doc;
 /// `small`, `sub`, `sup` and `big` smaller or larger. The positions are those of version 2.
-pub const PARSER_VERSION: u32 = 3;
+///
+/// Version 4: notes ([`CssRules::notes`]): `NoteRef` after the references to notes of EPUB, HTML,
+/// FB2 and Markdown, the bodies of notes left out of the flow as `NoteStart` and `NoteEnd`, and
+/// [`paperust_doc::EventSource::select_note`] to read one. An FB2 link to a note and a Markdown
+/// reference end the word before them, which goes on glued. The positions are those of version 3.
+pub const PARSER_VERSION: u32 = 4;
 
 /// Formats the reader can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,9 +246,17 @@ pub trait BookEvents: EventSource {
 
 impl BookEvents for TextSource {}
 
-impl BookEvents for MarkdownSource {}
+impl BookEvents for MarkdownSource {
+    fn set_css_rules(&mut self, rules: CssRules) {
+        MarkdownSource::set_css_rules(self, rules);
+    }
+}
 
-impl BookEvents for Fb2Source {}
+impl BookEvents for Fb2Source {
+    fn set_css_rules(&mut self, rules: CssRules) {
+        Fb2Source::set_css_rules(self, rules);
+    }
+}
 
 /// A book opened for layout: its events and the rules of its format.
 pub struct OpenBook {

@@ -40,10 +40,13 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write as _};
 use std::path::PathBuf;
 
-use paperust_doc::{Align, Block, Direction, Event, EventSource, InlineStyle, Located, Progress, Role, SourcePos};
+use paperust_doc::{
+    Align, Baseline, Block, Direction, Event, EventSource, InlineStyle, Located, NoteId, Progress, Role, SourcePos,
+};
 use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, normalize_nfc};
 
 use crate::encoding::{Encoding, detect_encoding};
+use crate::html::css::CssRules;
 use crate::text::sample_language;
 use tokenizer::{Span, Token, Tokenizer};
 
@@ -51,6 +54,9 @@ use tokenizer::{Span, Token, Tokenizer};
 pub const MAX_WORD_BYTES: usize = 200;
 /// Longest line read in one piece; a longer line continues as the next line.
 pub const MAX_LINE_BYTES: u64 = 64 * 1024;
+/// The size of the label of a reference to a footnote, in percent of the text's: that of
+/// `sup` in HTML.
+const RAISED_SIZE: u16 = 83;
 /// Bytes examined to detect the encoding.
 const PEEK_SIZE: usize = 512;
 /// The size of the read buffer.
@@ -127,6 +133,13 @@ enum Ready {
     /// The header in `MarkdownSource::title`.
     Chapter,
     BlockEnd,
+    /// The label `MarkdownSource::label` of a reference, raised, glued or not.
+    Label(InlineStyle, bool),
+    /// A reference to the note `MarkdownSource::label`.
+    NoteRef,
+    /// The definition of the note `MarkdownSource::label`.
+    NoteStart,
+    NoteEnd,
 }
 
 /// The most events one step makes: a rule closes the block before it (the direction and the
@@ -237,6 +250,19 @@ pub struct MarkdownSource {
     number: [u8; 4],
     number_len: u8,
     ready: Queue,
+
+    /// Footnotes ([`CssRules::notes`]).
+    notes: bool,
+    /// The words are raised: the label of a reference.
+    raised: bool,
+    /// The label of the reference or the definition waiting in the queue.
+    label: Vec<u8>,
+    /// A definition is being left out, until a blank line.
+    in_definition: bool,
+    /// The note to read ([`EventSource::select_note`]): the hash of its label; and whether it is
+    /// being read.
+    select: Option<u64>,
+    in_note: bool,
 }
 
 impl MarkdownSource {
@@ -273,7 +299,19 @@ impl MarkdownSource {
             number: [0; 4],
             number_len: 0,
             ready: Queue::EMPTY,
+            notes: CssRules::CURRENT.notes,
+            raised: false,
+            label: Vec::new(),
+            in_definition: false,
+            select: None,
+            in_note: false,
         }
+    }
+
+    /// Reads footnotes by `rules.notes` ([`CssRules::notes`], on unless set). Only before the
+    /// first pull.
+    pub fn set_css_rules(&mut self, rules: CssRules) {
+        self.notes = rules.notes;
     }
 
     /// Opens the file; the first time, guesses the encoding and the language and opens the first
@@ -407,6 +445,11 @@ impl MarkdownSource {
         self.offset += consumed;
         self.decoded += self.line.len() as u64 + u64::from(feed);
         if self.line.iter().all(|byte| is_whitespace(*byte)) {
+            self.in_definition = false;
+            if self.in_note {
+                self.end_note(self.line_decoded);
+                return Ok(());
+            }
             if self.previous_blank {
                 // Nothing else happens here; see `end_line`.
                 self.ready.push(Ready::SoftBreak, self.line_decoded + self.line.len() as u64);
@@ -417,7 +460,7 @@ impl MarkdownSource {
             self.previous_blank = true;
             return Ok(());
         }
-        (self.in_line, self.line_loaded, self.tokenizer) = (true, true, Tokenizer::new());
+        (self.in_line, self.line_loaded, self.tokenizer) = (true, true, Tokenizer::with_notes(self.notes));
         Ok(())
     }
 
@@ -433,7 +476,23 @@ impl MarkdownSource {
         self.ready.push(Ready::SoftBreak, end);
     }
 
+    /// The end of the note being read, and of the events.
+    fn end_note(&mut self, at: u64) {
+        self.end_word(WordEnd::Space);
+        if self.open != Open::None {
+            self.ready.push(Ready::BlockEnd, at);
+            self.open = Open::None;
+        }
+        self.ready.push(Ready::NoteEnd, at);
+        (self.in_note, self.ended, self.reader) = (false, true, None);
+        self.line = Vec::new();
+    }
+
     fn end_of_file(&mut self) {
+        if self.in_note {
+            self.end_note(self.decoded);
+            return;
+        }
         self.end_word(WordEnd::Space);
         if self.open != Open::None {
             self.ready.push(Ready::BlockEnd, self.decoded);
@@ -481,7 +540,8 @@ impl MarkdownSource {
     }
 
     fn style(&self) -> InlineStyle {
-        InlineStyle::new(self.bold, self.italic)
+        let style = InlineStyle::new(self.bold, self.italic);
+        if self.raised { InlineStyle { size: RAISED_SIZE, baseline: Baseline::Super, ..style } } else { style }
     }
 
     /// Ends the word being read: it becomes a run of the open block, or is dropped without one.
@@ -538,7 +598,63 @@ impl MarkdownSource {
 
     fn token(&mut self, token: Token, at: u64) {
         let block = Block::new;
+        if self.in_definition {
+            // A definition of a note is left out, to the blank line after it.
+            return;
+        }
         match token {
+            Token::FootnoteRef(span) => {
+                // The label, raised and glued to the word before it, then the reference.
+                self.end_word(WordEnd::Style);
+                let label = &self.line[span.start as usize..span.end as usize];
+                if std::str::from_utf8(label).is_err() {
+                    return;
+                }
+                self.label.clear();
+                self.label.extend_from_slice(label);
+                if self.open != Open::None {
+                    self.raised = true;
+                    self.ready.push(Ready::Label(self.style(), self.after_style), at + 2);
+                    self.raised = false;
+                    // At the `]`, after the label.
+                    self.ready.push(Ready::NoteRef, self.line_decoded + u64::from(span.end));
+                    self.open = Open::Words;
+                }
+                // The word after it is glued unless a space comes first.
+                self.after_style = true;
+            }
+            Token::FootnoteDef(span) => {
+                let label = &self.line[span.start as usize..span.end as usize];
+                if std::str::from_utf8(label).is_err() {
+                    return;
+                }
+                self.label.clear();
+                self.label.extend_from_slice(label);
+                self.end_block(at);
+                if self.open == Open::Empty {
+                    // The note is a block of its own, the text after it too.
+                    self.ready.push(Ready::BlockEnd, at);
+                    self.open = Open::None;
+                }
+                self.ready.push(Ready::NoteStart, at);
+                match self.select {
+                    None => {
+                        self.ready.push(Ready::NoteEnd, at);
+                        self.in_definition = true;
+                        // The text after the definition starts a block of its own.
+                        self.open = Open::None;
+                    }
+                    Some(wanted) if NoteId::hash(&self.label) == wanted => {
+                        self.in_note = true;
+                        self.start_block(Block::PARAGRAPH, at);
+                    }
+                    Some(_) => {
+                        self.ready.push(Ready::NoteEnd, at);
+                        self.in_definition = true;
+                        self.open = Open::None;
+                    }
+                }
+            }
             Token::Text(span) => self.text = Some(TextCursor { span, code: None }),
             Token::HeaderStart(level) => {
                 self.end_block(at);
@@ -634,6 +750,10 @@ impl MarkdownSource {
             Ready::SoftBreak => Event::SoftBreak,
             Ready::Chapter => Event::Chapter(&self.title),
             Ready::BlockEnd => Event::BlockEnd,
+            Ready::Label(style, glue) => Event::Run { text: &self.label, style, glue },
+            Ready::NoteRef => Event::NoteRef { spine: 0, id: std::str::from_utf8(&self.label).unwrap_or_default() },
+            Ready::NoteStart => Event::NoteStart(std::str::from_utf8(&self.label).unwrap_or_default()),
+            Ready::NoteEnd => Event::NoteEnd,
         };
         Located { pos: SourcePos::new(0, at), event }
     }
@@ -663,6 +783,17 @@ impl EventSource for MarkdownSource {
             }
             self.step()?;
         }
+    }
+
+    /// The note is the paragraph of its definition, `[^label]:` to the next blank line; the file
+    /// is read from its start, `at` is not needed. Only with notes on ([`CssRules::notes`]), once,
+    /// before the first pull.
+    fn select_note(&mut self, note: NoteId, _at: Option<u32>) -> io::Result<()> {
+        if !self.notes || self.started || self.select.is_some() || note.spine != 0 {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        self.select = Some(note.id);
+        Ok(())
     }
 
     fn pause(&mut self) {
@@ -818,6 +949,95 @@ third
         }
         got.extend(pull_until(&mut source, "\u{0}"));
         assert_eq!(got, expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const NOTED: &str =
+        "Text[^1] and more[^n].\nNo note [^ x] or [^].\n\n[^1]: The note,\nlong.\n\nAfter.\n\n[^n]: Two\n";
+
+    /// A reference is its label, raised, glued, then a `NoteRef`; a definition is left out to
+    /// the blank line after it, where it was marked by `NoteStart` and `NoteEnd`.
+    #[test]
+    fn footnotes_are_references_and_definitions_are_left_out() {
+        let expected = [
+            "0:lang en",
+            "0:<Paragraph Default>",
+            "0:Text",
+            "6:+1",
+            "7:NoteRef { spine: 0, id: \"1\" }",
+            "9:and",
+            "13:more",
+            "19:+n",
+            "20:NoteRef { spine: 0, id: \"n\" }",
+            "21:+.",
+            "22:/",
+            "23:No",
+            "26:note",
+            "31:[^",
+            "34:x]",
+            "37:or",
+            "40:[^].",
+            "44:/",
+            "45:</>",
+            "45:<Paragraph Default>",
+            "46:</>",
+            "46:NoteStart(\"1\")",
+            "46:NoteEnd",
+            "61:/",
+            "67:/",
+            "68:<Paragraph Default>",
+            "69:After.",
+            "75:/",
+            "76:</>",
+            "76:<Paragraph Default>",
+            "77:</>",
+            "77:NoteStart(\"n\")",
+            "77:NoteEnd",
+            "86:/",
+        ];
+        for pause_every in [1, 2, 1000] {
+            assert_eq!(events("notes", NOTED.as_bytes(), pause_every), expected, "paused every {pause_every}");
+        }
+    }
+
+    /// Off, the events of version 3; a note selected is the paragraph of its definition.
+    #[test]
+    fn footnotes_off_and_a_note_selected() {
+        let dir = scratch("notes-select");
+        let path = dir.join("book.md");
+        std::fs::write(&path, NOTED).unwrap();
+        let mut off = MarkdownSource::new(&path);
+        off.set_css_rules(CssRules::VERSION_3);
+        assert_eq!(off.select_note(NoteId::new(0, "1"), None).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let words = pull_until(&mut off, "/");
+        assert_eq!(words, ["0:lang en", "0:<Paragraph Default>", "0:Text[^1]", "9:and", "13:more[^n].", "22:/"]);
+        let read = |label: &str| {
+            let mut source = MarkdownSource::new(&path);
+            source.select_note(NoteId::new(0, label), Some(3)).unwrap();
+            let mut out = Vec::new();
+            while let Some(located) = source.next_event().unwrap() {
+                out.push(show(&located));
+            }
+            out
+        };
+        let note = read("1");
+        let start = note.iter().position(|event| event.contains("NoteStart")).unwrap();
+        assert_eq!(
+            note[start..],
+            [
+                "46:NoteStart(\"1\")",
+                "46:<Paragraph Default>",
+                "52:The",
+                "56:note,",
+                "61:/",
+                "62:long.",
+                "67:/",
+                "68:</>",
+                "68:NoteEnd"
+            ]
+        );
+        assert_eq!(read("n").last().map(String::as_str), Some("87:NoteEnd"));
+        assert!(!read("missing").iter().any(|event| event.contains("NoteStart(\"missing")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

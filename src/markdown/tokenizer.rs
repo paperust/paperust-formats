@@ -61,6 +61,23 @@ pub enum Token {
     BlockquoteStart,
     BlockquoteEnd,
     HorizontalRule,
+    /// A reference to a footnote, `[^label]`: the label (with notes on, [`Tokenizer::with_notes`]).
+    FootnoteRef(Span),
+    /// The definition of a footnote at the start of a line, `[^label]:`: the label; the text of
+    /// the line follows.
+    FootnoteDef(Span),
+}
+
+/// Longest label of a footnote.
+pub const MAX_FOOTNOTE_LABEL_BYTES: usize = 64;
+
+/// The end (the `]`) of the label of a footnote that starts at `start`: not empty, without
+/// white space or brackets, at most [`MAX_FOOTNOTE_LABEL_BYTES`].
+fn footnote_label(line: &[u8], start: usize) -> Option<usize> {
+    let label = line.get(start..)?;
+    let length = label.iter().take(MAX_FOOTNOTE_LABEL_BYTES + 1).position(|byte| *byte == b']')?;
+    (length > 0 && label[..length].iter().all(|byte| !byte.is_ascii_whitespace() && *byte != b'[' && *byte != b'^'))
+        .then_some(start + length)
 }
 
 /// Characters a backslash can escape.
@@ -153,6 +170,7 @@ pub struct Tokenizer {
     in_strike: bool,
     in_code_block: bool,
     in_blockquote: bool,
+    notes: bool,
     queue: Queue,
 }
 
@@ -179,8 +197,14 @@ impl Tokenizer {
             in_strike: false,
             in_code_block: false,
             in_blockquote: false,
+            notes: false,
             queue: Queue::EMPTY,
         }
+    }
+
+    /// A tokenizer at the start of a line that reads footnotes (`[^label]`, `[^label]:`).
+    pub const fn with_notes(notes: bool) -> Self {
+        Self { notes, ..Self::new() }
     }
 
     /// The next token of `line` (without its line break) and its offset in the line, or `None`
@@ -222,6 +246,16 @@ impl Tokenizer {
         let spaces = line.iter().take_while(|byte| is_space(**byte)).count();
         let rest = &line[spaces..];
         let Some(&first) = rest.first() else { return spaces };
+
+        if self.notes
+            && rest.starts_with(b"[^")
+            && let Some(label) = footnote_label(rest, 2)
+            && rest.get(label + 1) == Some(&b':')
+        {
+            self.emit(Token::FootnoteDef(Span::new(spaces + 2, spaces + label)), spaces);
+            let after = spaces + label + 2;
+            return if line.get(after) == Some(&b' ') { after + 1 } else { after };
+        }
 
         if rest.starts_with(b"```") {
             self.emit(Token::CodeBlockStart, spaces);
@@ -309,6 +343,17 @@ impl Tokenizer {
             self.emit(if self.in_italic { Token::ItalicEnd } else { Token::ItalicStart }, pos);
             self.in_italic = !self.in_italic;
             return 1;
+        }
+
+        // A footnote `[^label]`.
+        if self.notes
+            && first == b'['
+            && next == Some(b'^')
+            && let Some(end) = footnote_label(line, pos + 2)
+        {
+            self.flush_span(pos);
+            self.emit(Token::FootnoteRef(Span::new(pos + 2, end)), pos);
+            return end + 1 - pos;
         }
 
         // Image `![alt](url)` and link `[text](url)`.

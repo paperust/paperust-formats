@@ -78,8 +78,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageSink, InlineStyle, Insets, Located, Picture,
-    PictureBytes, Progress, Role, SourcePos,
+    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageSink, InlineStyle, Insets, Located, NoteId,
+    Picture, PictureBytes, Progress, Role, SourcePos,
 };
 use paperust_text::normalize_nfc;
 use quick_xml::Reader;
@@ -111,6 +111,10 @@ const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_ALT_BYTES: usize = 160;
 /// Longest element id looked at.
 const MAX_ID_BYTES: usize = 256;
+/// Longest `href` of a link looked at for a note.
+const MAX_HREF_BYTES: usize = 1024;
+/// Longest text of a link that is a mark of a note by its text (`12`, `[3]`, `*`).
+const MAX_NOTE_MARK_BYTES: usize = 12;
 /// Longest picture path kept: the package of a book limits its paths to 1 KiB, so no longer one
 /// names an entry.
 const MAX_SRC_BYTES: usize = 1024;
@@ -232,6 +236,11 @@ struct Attributes<'a> {
     aria_hidden: bool,
     /// Empty if longer than [`MAX_ID_BYTES`].
     id: &'a [u8],
+    /// Empty if longer than [`MAX_HREF_BYTES`].
+    href: &'a [u8],
+    /// `epub:type` or `role`: a reference to a note, the body of a note.
+    noteref: bool,
+    note_body: bool,
     /// At most [`MAX_CLASS_BYTES`].
     class: &'a [u8],
     /// With its references expanded, at most [`MAX_STYLE_BYTES`].
@@ -266,6 +275,16 @@ fn read_attributes<'a>(element: &'a BytesStart) -> Attributes<'a> {
             b"dir" => found.rtl = None,
             b"role" if value == b"doc-pagebreak" => found.page_break = true,
             b"epub:type" if value == b"pagebreak" => found.page_break = true,
+            b"epub:type" | b"role" => {
+                for token in value.split(u8::is_ascii_whitespace) {
+                    match token.strip_prefix(b"doc-").unwrap_or(token) {
+                        b"noteref" => found.noteref = true,
+                        b"footnote" | b"endnote" | b"rearnote" => found.note_body = true,
+                        _ => {}
+                    }
+                }
+            }
+            b"href" if value.len() <= MAX_HREF_BYTES => found.href = value,
             b"aria-hidden" if value == b"true" => found.aria_hidden = true,
             b"id" if value.len() <= MAX_ID_BYTES => found.id = value,
             b"class" => found.class = &value[..value.len().min(MAX_CLASS_BYTES)],
@@ -437,6 +456,11 @@ enum Ready {
     TitleStart,
     TitleEnd,
     PageBreak,
+    /// A reference to the note `HtmlSource::link_target` of the document.
+    NoteRef(u16),
+    /// The body of the note `HtmlSource::note_id`.
+    NoteStart,
+    NoteEnd,
 }
 
 /// The most events one step makes: a picture's placeholder after the first word of a heading
@@ -699,6 +723,38 @@ pub struct HtmlSource {
     run: Vec<u8>,
     marker: Vec<u8>,
     ready: Queue,
+
+    /// The link being read that may refer to a note ([`CssRules::notes`]).
+    link: Option<NoteLink>,
+    /// The id of the note of that link, then of the `NoteRef` waiting in the queue.
+    link_target: Vec<u8>,
+    /// The id of the `NoteStart` waiting in the queue.
+    note_id: Vec<u8>,
+    /// The next word goes on the one before it unless a space comes first: a link to a note
+    /// ended the word.
+    glue_next: bool,
+    /// The note to read ([`EventSource::select_note`]): the hash of its id.
+    select: Option<u64>,
+    /// The depth at whose end the note being read ends, and whether it was read.
+    note_until_depth: i32,
+    note_read: bool,
+}
+
+/// A link that may refer to a note: one with a fragment, inside the book.
+#[derive(Debug, Clone, Copy)]
+struct NoteLink {
+    /// The depth of the `a` element, and where it starts: a word that started before is not
+    /// one of its words.
+    depth: i32,
+    start: u64,
+    /// The document of the target.
+    spine: u16,
+    /// A `noteref` by its `epub:type` or `role`.
+    noteref: bool,
+    /// Words of it so far, all of them marks of notes (`12`, `[3]`, `*`), all raised.
+    words: bool,
+    marks: bool,
+    raised: bool,
 }
 
 impl HtmlSource {
@@ -731,6 +787,13 @@ impl HtmlSource {
             buffer: Vec::new(),
             text: None,
             wanted: Vec::new(),
+            link: None,
+            link_target: Vec::new(),
+            note_id: Vec::new(),
+            glue_next: false,
+            select: None,
+            note_until_depth: NO_DEPTH,
+            note_read: false,
             style_sheet: None,
             picture: None,
             empty_end: None,
@@ -957,6 +1020,11 @@ impl HtmlSource {
         let glue = std::mem::take(&mut self.word_glued);
         self.ready.push(Ready::Run(style, glue), at);
         self.block_words = true;
+        if let Some(link) = self.link.as_mut().filter(|link| at >= link.start) {
+            link.words = true;
+            link.marks &= is_note_mark(&self.run);
+            link.raised &= self.word_baseline == Baseline::Super;
+        }
     }
 
     /// The style of the word being collected, its size relative to its block's.
@@ -993,6 +1061,7 @@ impl HtmlSource {
     /// sets its own ([`Self::set_box`]).
     fn start_new_block(&mut self, align: Align, role: Role, line_break: bool, at: u64) {
         self.flush_word();
+        self.glue_next = false;
         if self.block_words {
             if line_break {
                 self.push(Ready::LineBreak, at);
@@ -1165,6 +1234,29 @@ impl HtmlSource {
             self.depth += 1;
             return;
         }
+        if rules.notes && attributes.note_body && self.select.is_none() {
+            // The body of a note is left out of the flow; where it was is marked for an index,
+            // and an id that the table of contents points at goes to what comes next.
+            self.skip_until_depth = depth;
+            self.defer_anchor(attributes.id, at);
+            if let Some(id) = note_id(attributes.id) {
+                self.note_id = id;
+                self.push(Ready::NoteStart, at);
+                self.push(Ready::NoteEnd, at);
+            }
+            self.depth += 1;
+            return;
+        }
+        let selected_note = self.select.is_some_and(|wanted| {
+            !self.note_read
+                && self.note_until_depth == NO_DEPTH
+                && note_id(attributes.id).is_some_and(|id| NoteId::hash(&id) == wanted)
+        });
+        if selected_note {
+            self.flush_word();
+            self.note_id = attributes.id.to_vec();
+            self.push(Ready::NoteStart, at);
+        }
 
         // Emphasis: the parent's, then the tag's, then what the CSS says.
         let is_header = HEADER_TAGS.contains(&name);
@@ -1242,6 +1334,17 @@ impl HtmlSource {
         };
         Self::set_bit(&mut self.displayed_at, depth, block != tag_block);
         Self::set_bit(&mut self.block_at, depth, block);
+        if selected_note {
+            if block && name != b"br" {
+                // A block is the note.
+                self.note_until_depth = depth;
+            } else {
+                // An inline element (often the number of the note) starts the note, which runs
+                // to the end of the block around it, in a block of its own.
+                self.note_until_depth = self.box_stack.last().map_or(0, |(depth, _)| (*depth).max(0));
+                self.start_new_block(self.block_align, self.block_role, false, at);
+            }
+        }
         if block && name != b"br" {
             self.break_pending |= css.break_before == Some(true);
             Self::set_bit(&mut self.break_after_at, depth, css.break_after == Some(true));
@@ -1303,9 +1406,60 @@ impl HtmlSource {
         if name == b"ul" || name == b"ol" {
             self.lists.push((depth, name == b"ol", 0));
         }
+        if name == b"a" && rules.notes && self.link.is_none() && !attributes.href.is_empty() {
+            self.start_link(&attributes, at);
+        }
         // The id takes the page of the element's first content, which can come after a page break.
         self.defer_anchor(attributes.id, at);
         self.depth += 1;
+    }
+
+    /// A link that may refer to a note: one to an id of the book. A `noteref` ends the word
+    /// before it, and its words go on glued.
+    fn start_link(&mut self, attributes: &Attributes, at: u64) {
+        let href = attributes.href;
+        let Some(hash) = href.iter().position(|byte| *byte == b'#') else { return };
+        let Some(id) = note_id(&href[hash + 1..]) else { return };
+        let spine = match &href[..hash] {
+            [] => self.spine,
+            path => {
+                let Some(book) = self.epub.as_deref() else { return };
+                let Ok(path) = std::str::from_utf8(path) else { return };
+                let Some(spine) = book.spine_of(self.spine, path) else { return };
+                spine
+            }
+        };
+        if attributes.noteref && !self.word.is_empty() {
+            self.flush_word();
+            self.glue_next = true;
+        }
+        self.link_target = id;
+        self.link = Some(NoteLink {
+            depth: self.depth,
+            start: at,
+            spine,
+            noteref: attributes.noteref,
+            words: false,
+            marks: true,
+            raised: true,
+        });
+    }
+
+    /// The end of a link that may refer to a note: if it is a `noteref`, or its words are marks
+    /// of notes, raised, its last word ends and the reference follows it; the word after it goes
+    /// on glued. Any other link leaves the words as they are.
+    fn end_link(&mut self, at: u64) {
+        let Some(link) = self.link else { return };
+        let pending = !self.word.is_empty() && self.word_start >= link.start;
+        let marks = link.marks
+            && link.raised
+            && (!pending || (is_note_mark(&self.word) && self.word_baseline == Baseline::Super));
+        if (link.words || pending) && (link.noteref || marks) {
+            self.flush_word();
+            self.push(Ready::NoteRef(link.spine), at);
+            self.glue_next = true;
+        }
+        self.link = None;
     }
 
     /// A picture that cannot be shown: a placeholder in a block of its own.
@@ -1346,6 +1500,12 @@ impl HtmlSource {
                 self.skip_until_depth = NO_DEPTH;
             }
             return;
+        }
+        if self.link.is_some_and(|link| link.depth >= self.depth) {
+            self.end_link(at);
+        }
+        if self.note_until_depth == self.depth {
+            self.end_note(at);
         }
         let break_after = Self::bit(self.break_after_at, self.depth);
         // The indent of the element ends with it, also for the empty block below, and so do its
@@ -1468,6 +1628,7 @@ impl HtmlSource {
                     }
                 }
             } else if is_space(byte) {
+                self.glue_next = false;
                 if keep_lines && byte == b'\n' {
                     self.new_line(false, at);
                 } else if nowrap && !self.word.is_empty() {
@@ -1518,6 +1679,9 @@ impl HtmlSource {
             }
             if self.word.is_empty() {
                 self.word_start = at;
+                if std::mem::take(&mut self.glue_next) {
+                    self.word_glued = self.css_rules.glue;
+                }
             }
             self.word.push(byte);
             self.take_word_style();
@@ -1663,6 +1827,7 @@ impl HtmlSource {
         self.word_baseline = Baseline::Normal;
         self.word.clear();
         (self.block_words, self.block_align, self.block_role) = (false, Align::Default, Role::Paragraph);
+        (self.link, self.glue_next) = (None, false);
         self.spine = spine;
         if let Some(images) = self.images.as_mut() {
             images.start_part();
@@ -1673,11 +1838,33 @@ impl HtmlSource {
         self.set_direction(0);
     }
 
+    /// The end of the note being read: its last block, then the end of the book.
+    fn end_note(&mut self, at: u64) {
+        self.flush_word();
+        self.push(Ready::BlockEnd, at);
+        self.push(Ready::NoteEnd, at);
+        (self.note_until_depth, self.note_read) = (NO_DEPTH, true);
+        self.reader = None;
+        self.text = None;
+        self.finish();
+    }
+
     /// The end of the document, or of what could be read of it: its last block and its last
     /// page.
     fn end_document(&mut self) {
         let at = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
         let at = at.max(self.done);
+        if self.note_until_depth != NO_DEPTH {
+            self.end_note(at);
+            return;
+        }
+        if self.select.is_some() {
+            // The note is not in its document: there is nothing to read.
+            self.reader = None;
+            self.text = None;
+            self.finish();
+            return;
+        }
         self.flush_word();
         if let Title::Announced { naming: true } = self.title {
             self.push(Ready::TitleEnd, at);
@@ -1969,6 +2156,11 @@ impl HtmlSource {
             Ready::TitleStart => Event::TitleStart,
             Ready::TitleEnd => Event::TitleEnd,
             Ready::PageBreak => Event::PageBreak,
+            Ready::NoteRef(spine) => {
+                Event::NoteRef { spine, id: std::str::from_utf8(&self.link_target).unwrap_or_default() }
+            }
+            Ready::NoteStart => Event::NoteStart(std::str::from_utf8(&self.note_id).unwrap_or_default()),
+            Ready::NoteEnd => Event::NoteEnd,
         };
         // The book's language comes before its first document.
         let spine = if matches!(ready, Ready::Language) { 0 } else { self.spine_of_events() };
@@ -1980,9 +2172,30 @@ impl HtmlSource {
     fn spine_of_events(&self) -> u16 {
         match self.phase {
             Phase::Document => self.spine,
+            // A note read ends the book in its document.
+            _ if self.note_read => self.spine,
             _ => self.spine.saturating_sub(1),
         }
     }
+}
+
+/// The id of a note, if `id` can be one: text of at most [`MAX_ID_BYTES`], not empty.
+fn note_id(id: &[u8]) -> Option<Vec<u8>> {
+    let id = attribute_text(id, MAX_ID_BYTES + 1);
+    (!id.is_empty() && id.len() <= MAX_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some(id)
+}
+
+/// True for a word that marks a note by itself: digits, or marks such as `*` and `†`, in
+/// brackets or not (`12`, `[3]`, `(*)`).
+fn is_note_mark(word: &[u8]) -> bool {
+    if word.len() > MAX_NOTE_MARK_BYTES {
+        return false;
+    }
+    let Ok(word) = std::str::from_utf8(word) else { return false };
+    let inner = word.trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | '{' | '}'));
+    !inner.is_empty()
+        && (inner.bytes().all(|byte| byte.is_ascii_digit())
+            || inner.chars().all(|c| matches!(c, '*' | '\u{2020}' | '\u{2021}' | '\u{00A7}' | '\u{00B6}' | '#')))
 }
 
 /// The archive at `path` that `kept` holds, opened again if it was dropped or its file changed
@@ -2112,6 +2325,21 @@ impl EventSource for HtmlSource {
     /// An EPUB book starts at any document: each starts afresh, in a block of its own, with the
     /// direction left to right, and the book's language comes first as always. An HTML file is
     /// one document. Only before the first pull.
+    /// The note is the element of the document `note.spine` with the id, whatever its kind; one
+    /// that is not a block (a number in front of the text of the note) starts a note that runs
+    /// to the end of the block around it. `at` is not needed: the document is read from its
+    /// start. Only with notes on ([`CssRules::notes`]), once, before the first pull.
+    fn select_note(&mut self, note: NoteId, _at: Option<u32>) -> io::Result<()> {
+        let started =
+            if self.is_epub { self.phase != Phase::Package } else { self.phase != Phase::Next || self.started };
+        if !self.css_rules.notes || self.select.is_some() || started || !self.ready.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        self.seek_part(note.spine)?;
+        self.select = Some(note.id);
+        Ok(())
+    }
+
     fn seek_part(&mut self, spine: u16) -> io::Result<()> {
         if spine == 0 {
             return Ok(());
@@ -2893,6 +3121,90 @@ mod tests {
         let mut html = html_source(&write(&dir, "doc.html", b"<p>one</p>"));
         assert!(html.seek_part(0).is_ok());
         assert_eq!(html.seek_part(1).unwrap_err().kind(), io::ErrorKind::Unsupported, "an HTML file is one");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The events of `source` without soft breaks, block starts and the language.
+    fn notable(events: Vec<String>) -> Vec<String> {
+        events
+            .into_iter()
+            .filter(|event| !event.ends_with('~') && !event.contains(":<") && !event.contains("lang "))
+            .collect()
+    }
+
+    const NOTED_TEXT: &str = "<p>one<a epub:type=\"noteref\" href=\"n.xhtml#e1\">[1]</a>, two<sup><a \
+        href=\"#f2\">2</a></sup> three<a href=\"#f3\"><sup>*</sup></a>. <a href=\"#f2\">4</a> \
+        <sup><a href=\"#f2\">see</a></sup> <a href=\"#f2\"><sup>5</sup>x</a> \
+        <a href=\"http://x.org/#f2\"><sup>6</sup></a><a href=\"#f2\"><sup></sup></a></p>\
+        <aside epub:type=\"footnote\" id=\"f2\"><p>Two.</p></aside><aside epub:type=\"footnote\"><p>no id</p></aside>\
+        <div role=\"doc-footnote\" id=\"f3\"><p>Three.</p></div>";
+    const NOTED_NOTES: &str = "<h1>Notes</h1><ol><li id=\"e1\"><p>End <b>one</b>.</p></li>\
+        <li><p><a id=\"e2\" href=\"t.xhtml#r2\">2.</a> End two.</p><p>Not two.</p></li></ol>";
+
+    /// References to notes: a `noteref` to another document, a raised number or mark linking
+    /// within the book; not a link that is not raised, not a word, or out of the book. The
+    /// bodies of notes are left out and marked; other text holds.
+    #[test]
+    fn references_to_notes_and_their_bodies() {
+        let dir = scratch("notes");
+        let path = epub(&dir, &[("t", NOTED_TEXT), ("n", NOTED_NOTES)], &["t.xhtml"]);
+        let mut source = HtmlSource::epub(&path);
+        let events = notable(drain(&mut source, 3));
+        let text: Vec<&str> =
+            events.iter().map(String::as_str).take_while(|event| !event.ends_with("PageBreak")).collect();
+        assert_eq!(
+            text,
+            [
+                "3:one",
+                "47:+[1]",
+                "50:NoteRef { spine: 1, id: \"e1\" }",
+                "54:+,",
+                "56:two",
+                "78:+2@83/sup",
+                "79:NoteRef { spine: 0, id: \"f2\" }",
+                "90:three",
+                "114:+*@83/sup",
+                "121:NoteRef { spine: 0, id: \"f3\" }",
+                "125:+.",
+                // Not raised, not a mark, not all marks, out of the book, no word.
+                "141:4",
+                "166:see@83/sup",
+                "199:5@83/sup",
+                "206:+x",
+                "244:6@83/sup",
+                // A body without an id is left out unmarked.
+                "288:NoteStart(\"f2\")",
+                "288:NoteEnd",
+                "391:NoteStart(\"f3\")",
+                "391:NoteEnd",
+            ]
+        );
+
+        // Off, the events of version 3: the same words, joined as they were, and the bodies.
+        let mut off = HtmlSource::epub(&path);
+        off.set_css_rules(CssRules::VERSION_3);
+        let old = notable(drain(&mut off, 1000));
+        assert!(old.iter().all(|event| !event.contains("NoteRef") && !event.contains("NoteStart")));
+        assert_eq!(old[..3], ["3:one[1],", "56:two", "78:+2@83/sup"]);
+        assert!(old.iter().any(|event| event.ends_with("Two.")));
+
+        // A note selected is read alone: a block, or an inline element to the end of its block.
+        let note = |spine: u16, id: &str| {
+            let mut source = HtmlSource::epub(&path);
+            source.select_note(NoteId::new(spine, id), None).unwrap();
+            let events = notable(drain(&mut source, 2));
+            events.into_iter().skip_while(|event| !event.contains("NoteStart")).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            note(1, "e1"),
+            ["1.18:NoteStart(\"e1\")", "1.18:marker 1.", "1.33:End", "1.40:**one**", "1.47:+.", "1.52:NoteEnd"]
+        );
+        assert_eq!(note(1, "e2"), ["1.64:NoteStart(\"e2\")", "1.93:2.", "1.100:End", "1.104:two.", "1.108:NoteEnd"]);
+        assert_eq!(note(0, "f2"), ["288:NoteStart(\"f2\")", "327:Two.", "335:NoteEnd"]);
+        assert!(note(0, "nowhere").is_empty());
+        let mut twice = HtmlSource::epub(&path);
+        twice.select_note(NoteId::new(1, "e1"), None).unwrap();
+        assert_eq!(twice.select_note(NoteId::new(1, "e1"), None).unwrap_err().kind(), io::ErrorKind::Unsupported);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
