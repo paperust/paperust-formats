@@ -705,8 +705,8 @@ const HTML_NOTES: &[(&str, u64)] = &[
     ("too much css.epub +pictures", 0xaf36bc7ce464f9f6),
     ("random book 0.epub", 0xa0f2f8c040990763),
     ("random book 0.epub +pictures", 0xb344c93c45f12247),
-    ("notes.epub", 0x61a8b6caf9a6c4f1),
-    ("notes.epub +pictures", 0x61a8b6caf9a6c4f1),
+    ("notes.epub", 0x721489ae97583613),
+    ("notes.epub +pictures", 0x721489ae97583613),
 ];
 
 /// The digests of parser version 2 ([`CssRules::VERSION_2`]).

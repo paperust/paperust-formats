@@ -38,15 +38,17 @@ zip archives, finds the cover of a book and reads its title and author, and
 - Notes (`CssRules::notes`, in every format that has them): a reference to a note is followed by
   `NoteRef` (spine and id of its target): an EPUB `epub:type="noteref"` (or `role="doc-noteref"`)
   link, any link within the book whose words are all raised (`sup`) marks of notes (`12`, `[3]`,
-  `*`, `†`), an FB2 `<a type="note">`, a Markdown `[^label]` (its label raised). A reference that
+  `*`, `†`), an FB2 `<a type="note">`, a Markdown `[^label]` (its label raised). A link's path
+  and fragment and the ids are compared with their `%XX` escapes decoded. A reference that
   a word runs into ends it, and the words go on glued. The bodies of notes are left out of the
   flow, each marked by a `NoteStart` right before its `NoteEnd` for an index: an EPUB element of
-  `epub:type` `footnote`, `endnote` or `rearnote` (or the `doc-` roles; its id that a table of
-  contents points at goes to what comes next), an FB2 `<section id>` of a body after the first,
-  a Markdown `[^label]:` definition to the blank line after it. Any other element a link points at
-  stays in the flow. `EventSource::select_note` reads one note alone (with `NoteEvents` of
-  paperust-doc): the element of the id in its document (one that is not a block, often the number
-  in front of a note, to the end of the block around it), the FB2 section (from the position of
+  `epub:type` `footnote` (or `doc-footnote`; its id that a table of contents points at goes to
+  what comes next), an FB2 `<section id>` of a body after the first, a Markdown `[^label]:`
+  definition to the blank line or the next definition. End notes and rear notes, and any other
+  element a link points at, stay in the flow. `EventSource::select_note` reads one note alone
+  (with `NoteEvents` of paperust-doc): the element of the id (or of an `<a name>`) in its
+  document (an element of the text, often the number in front of a note, to the end of the block
+  around it), the FB2 section (from the position of
   its `NoteStart` if given, the decoded text before it skipped unread), the Markdown definition.
   Footnotes at the bottom of a page are not laid out.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
