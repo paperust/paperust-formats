@@ -290,6 +290,7 @@ runs stay within `MAX_RUN_BYTES`. `zip` also looks every listed name up again an
 archive within small limits. They need no fonts and no layout.
 
 ```sh
+nix develop -c just fuzz-all 120    # every target for 120 s, as the CI is to run them
 nix develop -c just fuzz            # every target for 300 s, in parallel
 nix develop -c just fuzz 60 zip css # the named targets for 60 s
 ```
