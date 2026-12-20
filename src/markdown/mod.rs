@@ -481,7 +481,7 @@ impl MarkdownSource {
     }
 
     fn style(&self) -> InlineStyle {
-        InlineStyle { bold: self.bold, italic: self.italic }
+        InlineStyle::new(self.bold, self.italic)
     }
 
     /// Ends the word being read: it becomes a run of the open block, or is dropped without one.

@@ -345,7 +345,7 @@ impl Fb2Source {
     }
 
     fn style(&self) -> InlineStyle {
-        InlineStyle { bold: self.bold_until_depth < NO_DEPTH, italic: self.italic_until_depth < NO_DEPTH }
+        InlineStyle::new(self.bold_until_depth < NO_DEPTH, self.italic_until_depth < NO_DEPTH)
     }
 
     /// Opens the book; after an error, again, and skips to the end of the last markup read.
