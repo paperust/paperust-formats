@@ -25,7 +25,9 @@ zip archives, finds the cover of a book and reads its title and author, and
   rules). The pictures of FB2 and EPUB books (`Format::has_pictures`) go to the `images` sink;
   the other formats drop it. Text and Markdown entries of an archive, and an EPUB inside another
   archive, are first unpacked into `work_dir`. An archive beyond `zip` (`ZipLimits`, below) does
-  not open.
+  not open. `open_again` opens a book a second time while it is open (a note read beside the
+  page): it reads an unpacked entry from `work_dir` as it is, rather than rewrite the file the
+  first source reads.
 - `FileKind::of_name` classifies a file for the library: a book, a zipped book (`.fb2.zip`,
   `.fbz`, `.md.zip`, `.txt.zip`, `.html.zip`, `.epub.zip`; a book when `single_book` finds
   exactly one file of that format in it), or any other zip, browsed as a folder.

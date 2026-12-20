@@ -320,6 +320,29 @@ pub fn open(
     images: Option<Box<dyn ImageSink>>,
     zip: ZipLimits,
 ) -> io::Result<OpenBook> {
+    open_book(source, work_dir, images, zip, true)
+}
+
+/// Opens a book a second time while [`open`] has it open (the popup of a note beside the
+/// reading): an archive entry that `open` unpacked into `work_dir` is read from there as it is,
+/// and unpacked only if it is not there. The file the first source reads is not rewritten under
+/// it, which FatFs refuses anyway for a file that is open.
+pub fn open_again(
+    source: &BookSource,
+    work_dir: &Path,
+    images: Option<Box<dyn ImageSink>>,
+    zip: ZipLimits,
+) -> io::Result<OpenBook> {
+    open_book(source, work_dir, images, zip, false)
+}
+
+fn open_book(
+    source: &BookSource,
+    work_dir: &Path,
+    images: Option<Box<dyn ImageSink>>,
+    zip: ZipLimits,
+    unpack_again: bool,
+) -> io::Result<OpenBook> {
     let format =
         source.format().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "unsupported book format"))?;
     let Some(entry) = &source.entry else {
@@ -331,25 +354,20 @@ pub fn open(
             Format::Epub => epub_book(source.path.clone(), images, zip),
         });
     };
+    let unpack = |name: &str| -> io::Result<PathBuf> {
+        let unpacked = work_dir.join(name);
+        if unpack_again || !unpacked.is_file() {
+            extract(source, entry, &unpacked, zip)?;
+        }
+        Ok(unpacked)
+    };
     Ok(match format {
         Format::Fb2 => fb2_book(source, images, zip),
         Format::Html => html_book(source, zip),
-        Format::Epub => {
-            // An EPUB book is an archive itself; one inside another archive is unpacked first.
-            let unpacked = work_dir.join("content.epub");
-            extract(source, entry, &unpacked, zip)?;
-            epub_book(unpacked, images, zip)
-        }
-        Format::Text => {
-            let unpacked = work_dir.join("content.txt");
-            extract(source, entry, &unpacked, zip)?;
-            OpenBook::new(TextSource::new(unpacked), TEXT)
-        }
-        Format::Markdown => {
-            let unpacked = work_dir.join("content.md");
-            extract(source, entry, &unpacked, zip)?;
-            OpenBook::new(MarkdownSource::new(unpacked), MARKDOWN)
-        }
+        // An EPUB book is an archive itself; one inside another archive is unpacked first.
+        Format::Epub => epub_book(unpack("content.epub")?, images, zip),
+        Format::Text => OpenBook::new(TextSource::new(unpack("content.txt")?), TEXT),
+        Format::Markdown => OpenBook::new(MarkdownSource::new(unpack("content.md")?), MARKDOWN),
     })
 }
 
@@ -396,6 +414,28 @@ mod tests {
         let target = dir.join("work/content.txt");
         assert!(extract(&source, "big.txt", &target, ZipLimits::DEFAULT).is_err());
         assert!(!target.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A second open of an unpacked entry reads the file the first unpacked, unpacked only when
+    /// it is missing; a first open unpacks it again.
+    #[test]
+    fn a_book_opened_again_keeps_its_unpacked_entry() {
+        let dir = std::env::temp_dir().join(format!("paperust-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("book.md.zip"), zip::tests::build_zip(&[("book.md", b"Words.", true)])).unwrap();
+        let source = BookSource::zip_entry(dir.join("book.md.zip"), "book.md");
+        let (work, unpacked) = (dir.join("work"), dir.join("work/content.md"));
+        open(&source, &work, None, ZipLimits::DEFAULT).unwrap();
+        std::fs::write(&unpacked, "Kept.").unwrap();
+        open_again(&source, &work, None, ZipLimits::DEFAULT).unwrap();
+        assert_eq!(std::fs::read(&unpacked).unwrap(), b"Kept.");
+        std::fs::remove_file(&unpacked).unwrap();
+        open_again(&source, &work, None, ZipLimits::DEFAULT).unwrap();
+        assert_eq!(std::fs::read(&unpacked).unwrap(), b"Words.");
+        std::fs::write(&unpacked, "Kept.").unwrap();
+        open(&source, &work, None, ZipLimits::DEFAULT).unwrap();
+        assert_eq!(std::fs::read(&unpacked).unwrap(), b"Words.");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
