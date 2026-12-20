@@ -112,6 +112,15 @@ impl EpubBook {
         self.sizes.iter().sum()
     }
 
+    /// The document of the spine that `href` (without its fragment) names, relative to the
+    /// document `from`.
+    pub(crate) fn spine_of(&self, from: u16, href: &str) -> Option<u16> {
+        let base = self.package.spine.get(usize::from(from))?;
+        let path = package::resolve(package::folder_of(base), href);
+        let index = self.package.spine.iter().position(|document| *document == path)?;
+        u16::try_from(index).ok()
+    }
+
     /// The ids of the document `spine` that the table of contents points at, in its order.
     pub(crate) fn anchor_ids(&self, spine: u16) -> Vec<String> {
         let Some(path) = self.package.spine.get(usize::from(spine)) else { return Vec::new() };

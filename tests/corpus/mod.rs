@@ -456,6 +456,17 @@ fn markdown_generated() -> Vec<(String, Vec<u8>)> {
         }
         texts.push((format!("random {index}"), text));
     }
+    // Footnotes: references, definitions of one and of several lines, a reference in a
+    // heading, a label that is no label.
+    let mut notes = String::from("# Notes [^h]\n\n");
+    for note in 0..60 {
+        writeln!(notes, "{} text[^{note}] and more [^{note}] words.\n", words(30, "lorem")).unwrap();
+    }
+    notes.push_str("Not a note [^ x] or [^]\n\n[^h]: In the heading.\n\n");
+    for note in 0..60 {
+        writeln!(notes, "[^{note}]: The note {note},\n{}\n", words(note % 7 * 5, "dolor")).unwrap();
+    }
+    texts.push(("footnotes".into(), notes.into_bytes()));
     texts
 }
 
@@ -771,6 +782,36 @@ fn fb2_generated(images: &Path) -> Vec<(String, Vec<u8>)> {
         }
         books.push((format!("random {index}"), book(&body)));
     }
+    // Notes: links of `type="note"` (and one without), a notes body of many sections, with
+    // titles, nested, and a section without an id.
+    let mut text = String::new();
+    for note in 1..=150 {
+        write!(
+            text,
+            "<p>{} note<a l:href=\"#n{note}\" type=\"note\">[{note}]</a>, and <a l:href=\"#n{note}\">plain</a></p>",
+            words(note % 40 + 5, "lorem")
+        )
+        .unwrap();
+    }
+    let mut notes = String::new();
+    for note in 1..=150 {
+        write!(notes, "<section id=\"n{note}\"><title><p>{note}</p></title><p>{}</p>", words(note % 30 + 1, "dolor"))
+            .unwrap();
+        if note % 50 == 0 {
+            write!(notes, "<section id=\"n{note}a\"><p>inner</p></section>").unwrap();
+        }
+        notes.push_str("</section>");
+    }
+    books.push((
+        "notes".into(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\">\
+             <description><title-info><lang>en</lang></title-info></description><body><section><title><p>One</p>\
+             </title>{text}</section></body><body name=\"notes\"><title><p>Notes</p></title>{notes}\
+             <section><p>no id</p></section></body></FictionBook>"
+        )
+        .into_bytes(),
+    ));
     books
 }
 
@@ -1212,6 +1253,32 @@ fn generated_epubs(docs: &[(String, String)], images: &Path) -> Vec<(String, Vec
         ("text/sizes.xhtml", "Sizes"),
     ];
     books.push(("css.epub".into(), epub(&documents, &toc, Some(style_sheet), images)));
+    // Notes: `noteref` links to the rear notes of another document, raised numbers linking to
+    // the paragraphs of a third, and footnotes within the chapter.
+    let mut chapter = String::new();
+    for note in 1..=80 {
+        write!(
+            chapter,
+            "<p>{} text<a epub:type=\"noteref\" href=\"rear.xhtml#r{note}\">{note}</a> more<sup><a \
+             href=\"../text/plain.xhtml#p{note}\">{note}</a></sup> words<a href=\"#f{note}\"><sup>*</sup></a>.</p>\
+             <aside epub:type=\"footnote\" id=\"f{note}\"><p>Footnote {note}.</p></aside>",
+            "lorem ".repeat(note % 30 + 3)
+        )
+        .unwrap();
+    }
+    let rear: String = (1..=80)
+        .map(|note| format!("<aside epub:type=\"rearnote\" id=\"r{note}\"><p>{note}. Rear note {note}.</p></aside>"))
+        .collect();
+    let plain: String = (1..=80)
+        .map(|note| format!("<p><a id=\"p{note}\" href=\"chapter.xhtml\">{note}.</a> Plain note.</p>"))
+        .collect();
+    let documents = [
+        ("chapter", html_document(&chapter)),
+        ("rear", html_document(&format!("<h1>Notes</h1>{rear}"))),
+        ("plain", html_document(&format!("<h1>More notes</h1>{plain}"))),
+    ];
+    let toc = [("text/chapter.xhtml", "Chapter"), ("text/rear.xhtml#r1", "Notes"), ("text/plain.xhtml", "More")];
+    books.push(("notes.epub".into(), epub(&documents, &toc, None, images)));
     books
 }
 

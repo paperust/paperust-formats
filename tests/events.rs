@@ -130,13 +130,41 @@ fn text_events_keep_their_digests() {
     assert_digests(&digests, TEXT);
 }
 
+/// The table `base` with the digests of `changed` in place of its own.
+fn with_changes<'a>(base: &[(&'a str, u64)], changed: &[&[(&'a str, u64)]]) -> Vec<(&'a str, u64)> {
+    base.iter()
+        .map(|&(name, digest)| {
+            changed
+                .iter()
+                .rev()
+                .find_map(|table| table.iter().find(|(other, _)| *other == name).copied())
+                .unwrap_or((name, digest))
+        })
+        .collect()
+}
+
+fn markdown_digests(rules: CssRules) -> Vec<(String, u64)> {
+    let dir = scratch(&format!("md-{}", rules.bits()));
+    let files = corpus::markdown(&testdata(), &dir);
+    let digests = files_digests(&files, |path| {
+        let mut source = MarkdownSource::new(path);
+        source.set_css_rules(rules);
+        Box::new(source)
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    digests
+}
+
+/// The events of parser version 4: those of version 3 but for the books of [`MARKDOWN_NOTES`].
 #[test]
 fn markdown_events_keep_their_digests() {
-    let dir = scratch("md");
-    let files = corpus::markdown(&testdata(), &dir);
-    let digests = files_digests(&files, |path| Box::new(MarkdownSource::new(path)));
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert_digests(&digests, MARKDOWN);
+    assert_digests(&markdown_digests(CssRules::CURRENT), &with_changes(MARKDOWN, &[MARKDOWN_NOTES]));
+}
+
+/// Without notes, the events of version 3.
+#[test]
+fn markdown_events_of_version_3_keep_their_digests() {
+    assert_digests(&markdown_digests(CssRules::VERSION_3), MARKDOWN);
 }
 
 /// The digests of the books without pictures, and with them as `<name> +pictures` if `pictures`
@@ -164,18 +192,18 @@ fn book_digests(
     digests
 }
 
-#[test]
-fn fb2_events_keep_their_digests() {
-    let dir = scratch("fb2");
+fn fb2_digests(rules: CssRules) -> Vec<(String, u64)> {
+    let dir = scratch(&format!("fb2-{}", rules.bits()));
     let books = corpus::fb2(&testdata(), &dir);
     let digests = book_digests(
         &books,
         |_| true,
         |book, sink| {
-            let source = match &book.entry {
+            let mut source = match &book.entry {
                 Some(entry) => Fb2Source::new_zip_entry(&book.path, entry.clone()),
                 None => Fb2Source::new(&book.path),
             };
+            source.set_css_rules(rules);
             Box::new(match sink {
                 Some(sink) => source.with_images(sink),
                 None => source,
@@ -183,7 +211,19 @@ fn fb2_events_keep_their_digests() {
         },
     );
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_digests(&digests, FB2);
+    digests
+}
+
+/// The events of parser version 4: those of version 3 but for the books of [`FB2_NOTES`].
+#[test]
+fn fb2_events_keep_their_digests() {
+    assert_digests(&fb2_digests(CssRules::CURRENT), &with_changes(FB2, &[FB2_NOTES]));
+}
+
+/// Without notes, the events of version 3.
+#[test]
+fn fb2_events_of_version_3_keep_their_digests() {
+    assert_digests(&fb2_digests(CssRules::VERSION_3), FB2);
 }
 
 /// The digests of the HTML and EPUB books, their style sheets read by `rules`.
@@ -209,14 +249,16 @@ fn html_digests(rules: CssRules) -> Vec<(String, u64)> {
     digests
 }
 
-/// The events of parser version 3: those of version 2 but for the books of [`HTML_SIZES`].
+/// The events of parser version 4: those of version 3 but for the books of [`HTML_NOTES`].
 #[test]
 fn html_and_epub_events_keep_their_digests() {
-    let expected: Vec<(&str, u64)> = HTML
-        .iter()
-        .map(|(name, digest)| HTML_SIZES.iter().find(|(sized, _)| sized == name).copied().unwrap_or((name, *digest)))
-        .collect();
-    assert_digests(&html_digests(CssRules::CURRENT), &expected);
+    assert_digests(&html_digests(CssRules::CURRENT), &with_changes(HTML, &[HTML_SIZES, HTML_NOTES]));
+}
+
+/// The events of parser version 3: those of version 2 but for the books of [`HTML_SIZES`].
+#[test]
+fn html_and_epub_events_of_version_3_keep_their_digests() {
+    assert_digests(&html_digests(CssRules::VERSION_3), &with_changes(HTML, &[HTML_SIZES]));
 }
 
 /// With the parts of version 2 alone, the events are those of version 2.
@@ -341,6 +383,10 @@ const TEXT: &[(&str, u64)] = &[
     ("random 22", 0xfe810879e65d6652),
     ("random 23", 0x5279db3a9ca8c7de),
 ];
+/// The books whose events parser version 4 changed, and their digests now: those with notes.
+const MARKDOWN_NOTES: &[(&str, u64)] = &[("footnotes", 0x14f7dde9f39ba4d8)];
+
+/// The digests of parser version 3 ([`CssRules::VERSION_3`]).
 const MARKDOWN: &[(&str, u64)] = &[
     ("features.md", 0x96cfa7ef7f4b57bf),
     ("features.md.zip:docs/features.md", 0x96cfa7ef7f4b57bf),
@@ -412,7 +458,12 @@ const MARKDOWN: &[(&str, u64)] = &[
     ("random 27", 0xbc785b3681c238a1),
     ("random 28", 0xf680ffded65dd0b4),
     ("random 29", 0xa1dd344d7bd2b0db),
+    ("footnotes", 0x4f5fd9106e2645f5),
 ];
+/// The books whose events parser version 4 changed, and their digests now: those with notes.
+const FB2_NOTES: &[(&str, u64)] = &[("notes", 0xe8c1525f03513c80), ("notes +pictures", 0xe8c1525f03513c80)];
+
+/// The digests of parser version 3 ([`CssRules::VERSION_3`]).
 const FB2: &[(&str, u64)] = &[
     ("images.fb2", 0x995c6a8050ebabba),
     ("images.fb2 +pictures", 0x3fb790a5eec736cf),
@@ -592,6 +643,8 @@ const FB2: &[(&str, u64)] = &[
     ("random 38 +pictures", 0x62fc99935eb1e9ce),
     ("random 39", 0x029180032948470e),
     ("random 39 +pictures", 0x47166b1b1de233c5),
+    ("notes", 0x010c510568276cc5),
+    ("notes +pictures", 0x010c510568276cc5),
     ("generated.fb2.zip:every-element.fb2", 0xce11eb0aa04d40e7),
     ("generated.fb2.zip:every-element.fb2 +pictures", 0xce11eb0aa04d40e7),
     ("generated.fb2.zip:pictures.fb2", 0x17d53cdfe0ff17ff),
@@ -634,7 +687,26 @@ const HTML_SIZES: &[(&str, u64)] = &[
     ("random book 1.epub +pictures", 0x963c75b88fdc0da6),
     ("css.epub", 0x442c892b6a375b3c),
     ("css.epub +pictures", 0x442c892b6a375b3c),
+    ("notes.epub", 0xf82af9d1b88665f2),
+    ("notes.epub +pictures", 0xf82af9d1b88665f2),
     ("generated.html.zip:every-element.html", 0x0d4c93592e68fad7),
+];
+
+/// The books whose events parser version 4 changed, and their digests now: those with notes.
+const HTML_NOTES: &[(&str, u64)] = &[
+    ("footnotes.html", 0x2562a3454ecd1290),
+    ("footnotes.epub", 0x8a93fc327426edf0),
+    ("footnotes.epub +pictures", 0x8a93fc327426edf0),
+    ("many.epub", 0xfebd6e183155f22a),
+    ("many.epub +pictures", 0x76440784e56dc804),
+    ("many without toc.epub", 0x6081e633e581b7f5),
+    ("many without toc.epub +pictures", 0xc2947253a0084455),
+    ("too much css.epub", 0x706c2fbed93bd832),
+    ("too much css.epub +pictures", 0xaf36bc7ce464f9f6),
+    ("random book 0.epub", 0xa0f2f8c040990763),
+    ("random book 0.epub +pictures", 0xb344c93c45f12247),
+    ("notes.epub", 0x61a8b6caf9a6c4f1),
+    ("notes.epub +pictures", 0x61a8b6caf9a6c4f1),
 ];
 
 /// The digests of parser version 2 ([`CssRules::VERSION_2`]).
@@ -893,6 +965,8 @@ const HTML: &[(&str, u64)] = &[
     ("random book 5.epub +pictures", 0xbea5d5ff74dd55e4),
     ("css.epub", 0xa5116c4dd0b05a62),
     ("css.epub +pictures", 0xa5116c4dd0b05a62),
+    ("notes.epub", 0xf1e758ff0042438a),
+    ("notes.epub +pictures", 0xf1e758ff0042438a),
     ("generated.html.zip:every-element.html", 0x0406596a88360afd),
     ("generated.html.zip:pictures.html", 0x6739a0ea53652de8),
     ("generated.html.zip:paragraph-5000.html", 0xa273a7beb374d72a),

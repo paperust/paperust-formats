@@ -106,11 +106,22 @@ pub struct CssRules {
     /// `<b>bold</b>er`) goes on with `glue`, as one word. Off, its parts are words of their
     /// own, as in version 2.
     pub glue: bool,
+    /// Notes, in every format that has them, not only HTML (parser version 4): a reference to
+    /// a note is followed by [`paperust_doc::Event::NoteRef`] (an EPUB `noteref`, a link whose
+    /// text is a number or a mark such as `*` in `sup`, an FB2 link of `type="note"`, a
+    /// Markdown `[^label]`), and the bodies of notes are left out of the flow, each as a
+    /// [`paperust_doc::Event::NoteStart`] right before its `NoteEnd` (an EPUB `footnote`,
+    /// `endnote` or `rearnote`, an FB2 section with an id in a body after the first, a
+    /// Markdown `[^label]:` definition). Off, the events of version 3.
+    pub notes: bool,
 }
 
 impl CssRules {
     /// Every rule on: what the reader uses.
-    pub const CURRENT: Self = Self::VERSION_3;
+    pub const CURRENT: Self = Self::VERSION_4;
+
+    /// Every part on: the events of version 4, with notes.
+    pub const VERSION_4: Self = Self { notes: true, ..Self::VERSION_3 };
 
     /// Every part on: the events of version 3.
     pub const VERSION_3: Self =
@@ -127,6 +138,7 @@ impl CssRules {
         line_height: false,
         small_caps: false,
         glue: false,
+        notes: false,
     };
 
     /// The parts of parser version 2, without the sizes of version 3.
@@ -140,12 +152,23 @@ impl CssRules {
         line_height: false,
         small_caps: false,
         glue: false,
+        notes: false,
     };
 
     /// The switches as bits, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { cascade, text_indent, page_breaks, white_space, display, font_size, line_height, small_caps, glue } =
-            *self;
+        let Self {
+            cascade,
+            text_indent,
+            page_breaks,
+            white_space,
+            display,
+            font_size,
+            line_height,
+            small_caps,
+            glue,
+            notes,
+        } = *self;
         u32::from(cascade)
             | u32::from(text_indent) << 1
             | u32::from(page_breaks) << 2
@@ -155,6 +178,7 @@ impl CssRules {
             | u32::from(line_height) << 6
             | u32::from(small_caps) << 7
             | u32::from(glue) << 8
+            | u32::from(notes) << 9
     }
 }
 

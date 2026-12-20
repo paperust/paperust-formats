@@ -32,7 +32,21 @@ zip archives, finds the cover of a book and reads its title and author, and
 - `PARSER_VERSION` changes whenever a parser gives different events (and so different pages)
   for the same book; a page cache keys on it together with the settings of its layout. Version 2
   brought the style sheet support below, version 3 its sizes (`font-size`, `line-height`, small
-  capitals); the decoded streams, and so the positions, stayed.
+  capitals), version 4 notes (below); the decoded streams, and so the positions, stayed.
+- Notes (`CssRules::notes`, in every format that has them): a reference to a note is followed by
+  `NoteRef` (spine and id of its target): an EPUB `epub:type="noteref"` (or `role="doc-noteref"`)
+  link, any link within the book whose words are all raised (`sup`) marks of notes (`12`, `[3]`,
+  `*`, `†`), an FB2 `<a type="note">`, a Markdown `[^label]` (its label raised). A reference that
+  a word runs into ends it, and the words go on glued. The bodies of notes are left out of the
+  flow, each marked by a `NoteStart` right before its `NoteEnd` for an index: an EPUB element of
+  `epub:type` `footnote`, `endnote` or `rearnote` (or the `doc-` roles; its id that a table of
+  contents points at goes to what comes next), an FB2 `<section id>` of a body after the first,
+  a Markdown `[^label]:` definition to the blank line after it. Any other element a link points at
+  stays in the flow. `EventSource::select_note` reads one note alone (with `NoteEvents` of
+  paperust-doc): the element of the id in its document (one that is not a block, often the number
+  in front of a note, to the end of the block around it), the FB2 section (from the position of
+  its `NoteStart` if given, the decoded text before it skipped unread), the Markdown definition.
+  Footnotes at the bottom of a page are not laid out.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
   (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read
   one after the other, each from a new page (`PageBreak` between them; every document is a part of
@@ -99,8 +113,9 @@ zip archives, finds the cover of a book and reads its title and author, and
   to the reader's line spacing), `font-variant: small-caps` (a word of the value;
   `InlineStyle::small_caps`; the `font` shorthand is not read), and `glue` for the part of a word
   after a change of style (`note<sup>12</sup>`, `<b>bold</b>er`), which goes on as one word.
-  `CssRules` turns each part off (`BookEvents::set_css_rules`; `CssRules::NONE` every part off,
-  `VERSION_2` the parts of version 2, `CURRENT` (`VERSION_3`) every part on).
+  `CssRules` turns each part off (`BookEvents::set_css_rules`, also read by FB2 and Markdown for
+  `notes`; `CssRules::NONE` every part off, `VERSION_2` and `VERSION_3` the parts of those
+  versions, `CURRENT` (`VERSION_4`) every part on).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and
@@ -166,6 +181,7 @@ a shortened book, never in a panic or unbounded memory.
 | XML parsers | 10 000 open elements (`MAX_OPEN_ELEMENTS`) or 64 KiB of their names (`MAX_OPEN_NAME_BYTES`); 128 KiB per event in FB2 and HTML (`MAX_EVENT_BYTES`) |
 | Nesting | 100 levels in FB2 and HTML (`MAX_DEPTH`) and in NCX (`MAX_NCX_DEPTH`) |
 | Words | 200 bytes in FB2, HTML and Markdown (`MAX_WORD_BYTES`) |
+| Notes | ids of 256 bytes in HTML and 128 in FB2, Markdown labels of 64 bytes; a longer one names no note; one link to a note open at a time |
 | Markdown | 64 KiB per line (`MAX_LINE_BYTES`) |
 | HTML normalizer | 32 KiB per run of text (`TEXT_RUN_BYTES`) |
 | CSS | 64 KiB per style sheet (`MAX_STYLE_SHEET_BYTES`), 512 selectors (`MAX_SELECTORS`) and 2048 declarations (`MAX_DECLARATIONS`) per book, 38 KiB at most; 16 KiB of declarations per rule, 64 rules applied to one element |
@@ -270,21 +286,23 @@ through git's environment variables; then `nix develop -c just check` runs offli
 - `tests/corpus/mod.rs`: the books of the tests: every book of each format in `testdata/books`
   (also inside archives), and generated ones that reach the corners of each format: 45 texts
   (paragraphs around the 512-word window, Arabic, CJK, legacy encodings, long runs, broken UTF-8,
-  random mixtures), 64 Markdown texts (headings, lists, quotes, code, rules, pictures, emphasis
-  glued to words, long words and lines, CRLF, random mixtures), 80 FB2 books (every element,
-  sections and titles in every arrangement, pictures in and between paragraphs, references,
-  CDATA, broken markup, Windows-1251, Arabic, random mixtures; five also from an archive) and 67
-  HTML documents, each also as a one-document EPUB, with ten EPUB books of many documents
-  (missing documents, table of contents fragments, footnotes, style sheets, pictures of every
-  kind, random books, a style sheet with every selector and property read; four documents also
-  from an archive).
+  random mixtures), 65 Markdown texts (headings, lists, quotes, code, rules, pictures, emphasis
+  glued to words, long words and lines, CRLF, footnotes, random mixtures), 81 FB2 books (every
+  element, sections and titles in every arrangement, pictures in and between paragraphs,
+  references, notes, CDATA, broken markup, Windows-1251, Arabic, random mixtures; five also from
+  an archive) and 67 HTML documents, each also as a one-document EPUB, with eleven EPUB books of
+  many documents (missing documents, table of contents fragments, footnotes, notes in other
+  documents, style sheets, pictures of every kind, random books, a style sheet with every
+  selector and property read; four documents also from an archive).
 - `tests/events.rs` keeps a digest of the events of each of these books: every event with its
   position in its debug form, the end of the events and the progress, with the source paused
   every 97 events; FB2 and EPUB books also with a sink that reads every picture. It checks that
   the positions never go back and that runs and markers are at most `MAX_RUN_BYTES`, and what
   `open` gives for each format. A change of the events fails here on purpose; the digests are
-  not blessed, a change that alters them updates them by hand, with the reason. The HTML and EPUB
-  books are read with the current rules.
+  not blessed, a change that alters them updates them by hand, with the reason. Each format is
+  read with the current rules and with those of the version before (the tables of the changes of
+  each version list the books it changed: version 4 those with notes), HTML and EPUB also with
+  those of version 2.
 
 The pages of these books, laid out with the reader font, are kept by the page tests of
 paperust-app (`crates/paperust-app/tests`): the page snapshots of the reference books and the

@@ -48,7 +48,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Located, Picture,
+    Align, Block, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Located, NoteId, Picture,
     PictureBytes, Progress, Role, SourcePos,
 };
 use paperust_text::{Codepoints, normalize_nfc};
@@ -58,6 +58,7 @@ use quick_xml::events::{BytesStart, Event as Xml};
 use crate::encoding::Encoding;
 use crate::fb2_binary::{BinaryIndex, BinaryReader};
 use crate::html::Failure;
+use crate::html::css::CssRules;
 use crate::source::{
     EventLimit, OpenElements, Utf8Source, document_reader, open_book_source, restart, skip_text, unavailable,
 };
@@ -77,6 +78,9 @@ const MAX_LANGUAGE_BYTES: usize = 32;
 const MAX_EVENT_BYTES: usize = 128 * 1024;
 /// Longest `alt` text of a picture shown in its placeholder.
 const MAX_ALT_BYTES: usize = 200;
+/// Longest id of a note, of a section or of the target of a link to a note; a longer one names
+/// no note.
+const MAX_NOTE_ID_BYTES: usize = 128;
 
 // A word, and a placeholder of `[Image: ` and an alt text and `]`, are a run of their own;
 // `normalize_nfc` never lengthens a word.
@@ -131,6 +135,11 @@ enum Ready {
     TitleStart,
     TitleEnd,
     PageBreak,
+    /// A reference to the note `Fb2Source::link_target`.
+    NoteRef,
+    /// The body of the note `Fb2Source::note_id`.
+    NoteStart,
+    NoteEnd,
 }
 
 /// The most events one step makes: a picture in a paragraph ends the word (its direction, its
@@ -271,6 +280,21 @@ pub struct Fb2Source {
     binaries_failed: bool,
     binary_reader: BinaryReader,
     picture: Option<Box<PendingPicture>>,
+
+    /// Notes ([`CssRules::notes`]): links of `type="note"` are references, and the sections
+    /// with ids of the bodies after the first are notes.
+    notes: bool,
+    /// The depth of the link to a note being read, and whether a word of it was lent.
+    link: Option<i32>,
+    link_words: bool,
+    /// The id the link points at, then that of the `NoteRef` waiting.
+    link_target: Vec<u8>,
+    /// The id of the `NoteStart` waiting.
+    note_id: Vec<u8>,
+    /// The note to read ([`EventSource::select_note`]): the hash of its id.
+    select: Option<u64>,
+    /// The depth of the section of that note while it is read.
+    note_depth: i32,
 }
 
 impl Fb2Source {
@@ -317,6 +341,13 @@ impl Fb2Source {
             binaries_failed: false,
             binary_reader: BinaryReader::default(),
             picture: None,
+            notes: CssRules::CURRENT.notes,
+            link: None,
+            link_words: false,
+            link_target: Vec::new(),
+            note_id: Vec::new(),
+            select: None,
+            note_depth: NO_DEPTH,
         }
     }
 
@@ -329,6 +360,23 @@ impl Fb2Source {
     pub fn with_images(mut self, sink: Box<dyn ImageSink>) -> Self {
         self.images = Some(sink);
         self
+    }
+
+    /// Reads notes by `rules.notes` ([`CssRules::notes`], on unless set). Only before the first
+    /// pull.
+    pub fn set_css_rules(&mut self, rules: CssRules) {
+        self.notes = rules.notes;
+    }
+
+    /// Whether a word that the element `name` cuts is glued: one of style, and with notes a
+    /// link (to a note) and what may be around one.
+    fn glues(&self, name: &[u8]) -> bool {
+        is_style(name) || (self.notes && matches!(local_name(name), b"a" | b"sup" | b"sub"))
+    }
+
+    /// The note is being read ([`EventSource::select_note`]).
+    fn in_note(&self) -> bool {
+        self.note_depth != NO_DEPTH
     }
 
     /// The tag of the book's `<lang>` as the book gives it, trimmed, once its description has
@@ -452,15 +500,15 @@ impl Fb2Source {
             match event {
                 Xml::Eof => self.end_of_book(),
                 Xml::Start(element) => {
-                    self.after_style &= is_style(element.name().as_ref().as_bytes());
+                    self.after_style &= self.glues(element.name().as_ref().as_bytes());
                     self.on_start(&element, at, false);
                 }
                 Xml::End(element) => {
-                    self.after_style &= is_style(element.name().as_ref().as_bytes());
+                    self.after_style &= self.glues(element.name().as_ref().as_bytes());
                     self.on_end(element.name().as_ref().as_bytes(), at);
                 }
                 Xml::Empty(element) => {
-                    self.after_style &= is_style(element.name().as_ref().as_bytes());
+                    self.after_style &= self.glues(element.name().as_ref().as_bytes());
                     // The end of a picture comes after its events.
                     if !self.on_start(&element, at, true) {
                         self.on_end(element.name().as_ref().as_bytes(), at);
@@ -536,6 +584,7 @@ impl Fb2Source {
         }
         let style = self.style();
         self.ready.push(Ready::Word(style, self.word_glued), self.word_start);
+        self.link_words |= self.link.is_some();
     }
 
     /// Ends the word at a change of style; a word after it, without white space between, is glued.
@@ -582,7 +631,10 @@ impl Fb2Source {
 
     /// The paragraph style of a `<p>`: centred in a title or subtitle.
     fn paragraph_block(&self) -> Block {
-        if self.in_title {
+        if self.in_title && self.in_note() {
+            // The number a note is titled with, at the size of the text.
+            Block::new(Role::Heading(3), Align::Center)
+        } else if self.in_title {
             Block::new(Role::Heading(1), Align::Center)
         } else if self.in_subtitle {
             Block::new(Role::Heading(2), Align::Center)
@@ -609,6 +661,10 @@ impl Fb2Source {
             self.body_count += 1;
             // Only the first body is the book; the others hold notes.
             self.in_body = self.body_count == 1;
+            if self.in_body && self.select.is_some() {
+                // A note is looked for in the notes, which come after the book.
+                (self.in_body, self.skip_until_depth) = (false, self.depth);
+            }
             self.depth += 1;
             return false;
         }
@@ -617,8 +673,10 @@ impl Fb2Source {
                 self.language.clear();
                 self.in_language = true;
             }
-            self.depth += 1;
-            return false;
+            if !(name == b"section" && self.body_count > 1 && self.notes && self.note_section(element, at)) {
+                self.depth += 1;
+                return false;
+            }
         }
 
         let mut picture = false;
@@ -648,7 +706,11 @@ impl Fb2Source {
                 }
                 self.bold_until_depth = self.bold_until_depth.min(self.depth);
                 self.finish_block(at);
-                let role = Role::Heading(if name == b"title" { 1 } else { 2 });
+                let role = match name {
+                    _ if self.in_note() => Role::Heading(3),
+                    b"title" => Role::Heading(1),
+                    _ => Role::Heading(2),
+                };
                 self.start_text_block(Block::new(role, Align::Center), at);
             }
             b"p" => {
@@ -665,6 +727,13 @@ impl Fb2Source {
                 self.bold_until_depth = self.bold_until_depth.min(self.depth);
             }
             b"image" => picture = self.on_image(element, at, empty),
+            b"a" if self.notes && self.link.is_none() && !empty => {
+                if let Some(target) = note_link(element) {
+                    // The reference is a word of its own, glued to the word it follows.
+                    self.flush_word_at_style();
+                    (self.link, self.link_words, self.link_target) = (Some(self.depth), false, target);
+                }
+            }
             b"empty-line" => {
                 self.finish_block(at);
                 self.push(Ready::EmptyLine, at);
@@ -682,6 +751,28 @@ impl Fb2Source {
         }
         self.depth += 1;
         picture
+    }
+
+    /// A section of a body after the first, whose id makes it a note: in the flow, a
+    /// `NoteStart` and its `NoteEnd` mark where it is; the note selected is read, its section
+    /// as the book's, between the two. Returns true if the section is read.
+    fn note_section(&mut self, element: &BytesStart, at: u64) -> bool {
+        let Some(id) = element_id(element) else { return false };
+        match self.select {
+            None => {
+                self.note_id = id;
+                self.push(Ready::NoteStart, at);
+                self.push(Ready::NoteEnd, at);
+                false
+            }
+            Some(selected) if !self.in_note() && NoteId::hash(&id) == selected => {
+                self.note_id = id;
+                self.push(Ready::NoteStart, at);
+                (self.note_depth, self.in_body, self.first_section) = (self.depth, true, true);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn on_end(&mut self, name: &[u8], at: u64) {
@@ -708,6 +799,25 @@ impl Fb2Source {
             return;
         }
 
+        if name == b"a" && self.link == Some(self.depth) {
+            // The word that ends the reference, then the reference; the word after it is glued.
+            self.flush_word_at_style();
+            self.link = None;
+            if std::mem::take(&mut self.link_words) {
+                self.push(Ready::NoteRef, at);
+            }
+            return;
+        }
+        if name == b"section" && self.note_depth == self.depth {
+            // The note is read: the stream ends with it.
+            self.finish_block(at);
+            if self.open.take().is_some() {
+                self.push(Ready::BlockEnd, at);
+            }
+            self.push(Ready::NoteEnd, at);
+            (self.note_depth, self.in_body, self.ended, self.reader) = (NO_DEPTH, false, true, None);
+            return;
+        }
         match name {
             b"body" => self.in_body = false,
             b"title" | b"subtitle" => {
@@ -903,6 +1013,11 @@ impl Fb2Source {
             Ready::TitleStart => Event::TitleStart,
             Ready::TitleEnd => Event::TitleEnd,
             Ready::PageBreak => Event::PageBreak,
+            Ready::NoteRef => {
+                Event::NoteRef { spine: 0, id: std::str::from_utf8(&self.link_target).unwrap_or_default() }
+            }
+            Ready::NoteStart => Event::NoteStart(std::str::from_utf8(&self.note_id).unwrap_or_default()),
+            Ready::NoteEnd => Event::NoteEnd,
         };
         Located { pos: SourcePos::new(0, at), event }
     }
@@ -911,6 +1026,34 @@ impl Fb2Source {
 /// True for the elements that change the style of the words: a word they cut is glued.
 fn is_style(name: &[u8]) -> bool {
     matches!(local_name(name), b"emphasis" | b"code" | b"strong")
+}
+
+/// The id of the note an `<a>` links to, if it is a link to a note: of `type="note"`, its
+/// `href` (of any namespace) a fragment of an id within [`MAX_NOTE_ID_BYTES`].
+fn note_link(element: &BytesStart) -> Option<Vec<u8>> {
+    let (mut note, mut target) = (false, None);
+    for attribute in element.attributes().with_checks(false).flatten() {
+        let value = attribute.value.as_bytes();
+        match local_name(attribute.key.as_ref().as_bytes()) {
+            b"type" => note = value == b"note",
+            b"href" => {
+                target = value.strip_prefix(b"#").map(|id| crate::html::attribute_text(id, MAX_NOTE_ID_BYTES + 1))
+            }
+            _ => {}
+        }
+    }
+    target.filter(|id| note && !id.is_empty() && id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(id).is_ok())
+}
+
+/// The id of an element, if it has one within [`MAX_NOTE_ID_BYTES`].
+fn element_id(element: &BytesStart) -> Option<Vec<u8>> {
+    let id = element
+        .attributes()
+        .with_checks(false)
+        .flatten()
+        .find(|attribute| attribute.key.as_ref().as_bytes() == b"id")?;
+    let id = crate::html::attribute_text(id.value.as_bytes(), MAX_NOTE_ID_BYTES + 1);
+    (!id.is_empty() && id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some(id)
 }
 
 /// The bytes of a `<binary>` of the book, decoded only when the image sink asks for them.
@@ -963,6 +1106,21 @@ impl PictureBytes for Binary<'_> {
 impl EventSource for Fb2Source {
     fn next_event(&mut self) -> io::Result<Option<Located<'_>>> {
         self.next_event_or_abort(&mut || false)
+    }
+
+    /// The note is a section with its id in a body after the first; the first body is skipped
+    /// without being read as text. With `at`, the reading starts there, as after an error: the
+    /// decoded text before it is skipped as it is decoded, and the book's language is not read.
+    /// Only with notes on ([`CssRules::notes`]), once, before the first pull.
+    fn select_note(&mut self, note: NoteId, at: Option<u32>) -> io::Result<()> {
+        if !self.notes || self.started || self.select.is_some() || !self.ready.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        self.select = Some(note.id);
+        if let Some(at) = at {
+            (self.started, self.done, self.body_count) = (true, u64::from(at), 2);
+        }
+        Ok(())
     }
 
     fn next_event_or_abort(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<Option<Located<'_>>> {
@@ -1107,6 +1265,92 @@ mod tests {
             }
         }
         out
+    }
+
+    const NOTED: &str = "<FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\"><body><section><p>word<a \
+        l:href=\"#n1\" type=\"note\">[1]</a>, <a l:href=\"#n2\" type=\"note\"><sup>2</sup></a> more \
+        <a l:href=\"#c1\">link</a><a l:href=\"#n3\" type=\"note\"/>end<a l:href=\"#n4\" type=\"note\"></a></p>\
+        </section></body><body name=\"notes\"><title><p>Notes</p></title><section id=\"n1\"><title><p>1</p>\
+        </title><p>First <emphasis>note</emphasis>.</p></section><section id=\"n2\"><p>Second</p><section \
+        id=\"n2a\"><p>inner</p></section></section></body></FictionBook>";
+
+    /// With notes on, a link of `type="note"` is a word of its own, glued, followed by its
+    /// reference; a link of no words refers to nothing. The sections with ids of the notes
+    /// body are notes, marked where they are.
+    #[test]
+    fn links_to_notes_are_references_and_note_sections_are_marked() {
+        let expected = [
+            "58:ChapterStart",
+            "67:<Paragraph Default>",
+            "70:word",
+            "102:+[1]",
+            "105:NoteRef { spine: 0, id: \"n1\" }",
+            "109:+,",
+            "144:2",
+            "151:NoteRef { spine: 0, id: \"n2\" }",
+            "156:more",
+            "177:linkend",
+            "249:</>",
+            "316:NoteStart(\"n1\")",
+            "316:NoteEnd",
+            "405:NoteStart(\"n2\")",
+            "405:NoteEnd",
+            "435:NoteStart(\"n2a\")",
+            "435:NoteEnd",
+        ];
+        for pause_every in [1, 3, 1000] {
+            assert_eq!(events("noted", NOTED.as_bytes(), pause_every), expected, "paused every {pause_every}");
+        }
+        // Off, the events of version 3: the notes are text, the bodies unread.
+        let dir = scratch("noted-off");
+        let mut source = Fb2Source::new(write(&dir, NOTED.as_bytes()));
+        source.set_css_rules(CssRules::VERSION_3);
+        let off = drain(&mut source, 1000);
+        assert_eq!(off[2..5], ["70:word[1],", "144:2", "156:more"]);
+        assert!(off.iter().all(|event| !event.contains("Note")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A note selected is read alone, with or without the position of its section; the first
+    /// body is skipped.
+    #[test]
+    fn a_selected_note_is_read_alone() {
+        let dir = scratch("select");
+        let path = write(&dir, NOTED.as_bytes());
+        let read = |id: &str, at: Option<u32>| {
+            let mut source = Fb2Source::new(&path);
+            source.select_note(NoteId::new(0, id), at).unwrap();
+            assert_eq!(source.select_note(NoteId::new(0, id), at).unwrap_err().kind(), io::ErrorKind::Unsupported);
+            drain(&mut source, 2)
+        };
+        // The section of the note opens a chapter, which the events of one note leave out.
+        let first = [
+            "316:NoteStart(\"n1\")",
+            "316:ChapterStart",
+            "333:TitleStart",
+            "333:<Heading(3) Center>",
+            "343:**1**",
+            "344:</>",
+            "348:TitleEnd",
+            "348:EmptyLine",
+            "356:<Paragraph Default>",
+            "359:First",
+            "375:*note*",
+            "390:+.",
+            "391:</>",
+            "395:NoteEnd",
+        ];
+        assert_eq!(read("n1", None), first);
+        assert_eq!(read("n1", Some(316)), first);
+        let second = read("n2", Some(405));
+        assert_eq!(second.first().map(String::as_str), Some("405:NoteStart(\"n2\")"));
+        assert!(second.iter().any(|event| event.ends_with("inner")), "{second:?}");
+        assert_eq!(second.last().map(String::as_str), Some("475:NoteEnd"));
+        assert!(read("missing", None).is_empty());
+        let mut off = Fb2Source::new(&path);
+        off.set_css_rules(CssRules::VERSION_3);
+        assert_eq!(off.select_note(NoteId::new(0, "n1"), None).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     const BOOK: &str = "<FictionBook><description><lang> en </lang></description><body>\
