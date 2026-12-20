@@ -1335,12 +1335,12 @@ impl HtmlSource {
         Self::set_bit(&mut self.displayed_at, depth, block != tag_block);
         Self::set_bit(&mut self.block_at, depth, block);
         if selected_note {
-            if block && name != b"br" {
-                // A block is the note.
+            if block || !is_phrasing(name) {
+                // A block, or an element around blocks (an `aside`, a `section`), is the note.
                 self.note_until_depth = depth;
             } else {
-                // An inline element (often the number of the note) starts the note, which runs
-                // to the end of the block around it, in a block of its own.
+                // An element of the text (often the number of the note) starts the note, which
+                // runs to the end of the block around it, in a block of its own.
                 self.note_until_depth = self.box_stack.last().map_or(0, |(depth, _)| (*depth).max(0));
                 self.start_new_block(self.block_align, self.block_role, false, at);
             }
@@ -2185,6 +2185,26 @@ fn note_id(id: &[u8]) -> Option<Vec<u8>> {
     (!id.is_empty() && id.len() <= MAX_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some(id)
 }
 
+/// True for the elements of the text that an id of a note can be on: the number in front of
+/// the note (`<a id="n1">1</a>`, a `span`, a `sup`), not the element around it.
+fn is_phrasing(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"a" | b"span"
+            | b"sup"
+            | b"sub"
+            | b"b"
+            | b"i"
+            | b"em"
+            | b"strong"
+            | b"small"
+            | b"cite"
+            | b"code"
+            | b"u"
+            | b"br"
+    )
+}
+
 /// True for a word that marks a note by itself: digits, or marks such as `*` and `†`, in
 /// brackets or not (`12`, `[3]`, `(*)`).
 fn is_note_mark(word: &[u8]) -> bool {
@@ -2325,9 +2345,9 @@ impl EventSource for HtmlSource {
     /// An EPUB book starts at any document: each starts afresh, in a block of its own, with the
     /// direction left to right, and the book's language comes first as always. An HTML file is
     /// one document. Only before the first pull.
-    /// The note is the element of the document `note.spine` with the id, whatever its kind; one
-    /// that is not a block (a number in front of the text of the note) starts a note that runs
-    /// to the end of the block around it. `at` is not needed: the document is read from its
+    /// The note is the element of the document `note.spine` with the id, whatever its kind; an
+    /// element of the text (`a`, `span`, `sup`: a number in front of the text of the note) starts
+    /// a note that runs to the end of the block around it. `at` is not needed: the document is read from its
     /// start. Only with notes on ([`CssRules::notes`]), once, before the first pull.
     fn select_note(&mut self, note: NoteId, _at: Option<u32>) -> io::Result<()> {
         let started =
@@ -3139,7 +3159,8 @@ mod tests {
         <aside epub:type=\"footnote\" id=\"f2\"><p>Two.</p></aside><aside epub:type=\"footnote\"><p>no id</p></aside>\
         <div role=\"doc-footnote\" id=\"f3\"><p>Three.</p></div>";
     const NOTED_NOTES: &str = "<h1>Notes</h1><ol><li id=\"e1\"><p>End <b>one</b>.</p></li>\
-        <li><p><a id=\"e2\" href=\"t.xhtml#r2\">2.</a> End two.</p><p>Not two.</p></li></ol>";
+        <li><p><a id=\"e2\" href=\"t.xhtml#r2\">2.</a> End two.</p><p>Not two.</p></li></ol>\
+        <aside epub:type=\"rearnote\" id=\"e3\"><p>Rear.</p><p>Three.</p></aside><p>After.</p>";
 
     /// References to notes: a `noteref` to another document, a raised number or mark linking
     /// within the book; not a link that is not raised, not a word, or out of the book. The
@@ -3201,6 +3222,10 @@ mod tests {
         );
         assert_eq!(note(1, "e2"), ["1.64:NoteStart(\"e2\")", "1.93:2.", "1.100:End", "1.104:two.", "1.108:NoteEnd"]);
         assert_eq!(note(0, "f2"), ["288:NoteStart(\"f2\")", "327:Two.", "335:NoteEnd"]);
+        // An element around blocks is the note, to its end.
+        let rear = note(1, "e3");
+        assert_eq!(rear.iter().filter(|event| event.ends_with(".")).count(), 2, "{rear:?}");
+        assert!(rear.last().is_some_and(|event| event.ends_with("NoteEnd")), "{rear:?}");
         assert!(note(0, "nowhere").is_empty());
         let mut twice = HtmlSource::epub(&path);
         twice.select_note(NoteId::new(1, "e1"), None).unwrap();
