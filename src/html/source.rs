@@ -28,7 +28,12 @@
 //!   after a block as [`Block::break_before`] (after one, the block that follows starts the
 //!   page); `white-space`, inherited: `pre`, `pre-wrap` and `break-spaces` keep spaces and line
 //!   breaks as `pre` does, but in a block of the element's own kind, `pre-line` keeps the line
-//!   breaks and `nowrap` joins words with no-break spaces;
+//!   breaks and `nowrap` joins words with no-break spaces. Parser version 3 added, each a switch
+//!   of [`CssRules`] too: `font-size`, inherited, as [`Block::size`] (in percent of the body
+//!   text, of a block whose text is not of the body size, or of a heading that sets its own) and
+//!   [`InlineStyle::size`] (in percent of the block's; a change of size ends a word), with
+//!   `small`, `sub`, `sup` smaller and `big` larger by default; `line-height`, inherited, as
+//!   [`Block::line_height`]; and `font-variant: small-caps` as [`InlineStyle::small_caps`];
 //! - a paragraph longer than the layout window is laid out by complete lines where the filler
 //!   checked its size ([`LongBlocks::MarkAtSoftBreak`]): after a word that white space ends and
 //!   at the end of each text of the markup, where the source emits [`Event::SoftBreak`];
@@ -80,7 +85,8 @@ use quick_xml::events::{BytesStart, Event as Xml};
 
 use super::Html5Normalizer;
 use super::css::{
-    self, Ancestor, CssLength, CssRules, CssStyle, Display, Element, Emphasis, StyleSheet, TextAlign, WhiteSpace,
+    self, Ancestor, CssLength, CssRules, CssStyle, CssUnit, Display, Element, Emphasis, StyleSheet, TextAlign,
+    WhiteSpace,
 };
 use super::images::{MAX_IMAGE_FILE_BYTES, is_supported_image};
 use super::{attribute_text, reference_text};
@@ -136,6 +142,38 @@ const BOLD_TAGS: [&[u8]; 2] = [b"b", b"strong"];
 const ITALIC_TAGS: [&[u8]; 6] = [b"i", b"em", b"code", b"tt", b"kbd", b"samp"];
 
 /// Elements that start a block by their tag.
+/// The smallest and the largest font size of the text, in percent of the body text.
+const SIZE_RANGE: (u16, u16) = (50, 300);
+
+/// A `font-size` in percent of the body text, of an element whose parent's is `parent`: `em`
+/// and `%` relative to the parent, `rem` to the body text, `px` against 16 to the body text and
+/// `pt` against 12, as CSS has 16 pixels to its medium size; within [`SIZE_RANGE`].
+fn font_size_percent(size: CssLength, parent: u16) -> u16 {
+    let percent = match size.unit {
+        CssUnit::Em => size.value * f32::from(parent),
+        CssUnit::Percent => size.value * f32::from(parent) / 100.0,
+        CssUnit::Rem => size.value * 100.0,
+        CssUnit::Pixels => size.value * 100.0 / 16.0,
+        CssUnit::Points => size.value * 100.0 / 12.0,
+    };
+    let (low, high) = SIZE_RANGE;
+    percent.round().clamp(f32::from(low), f32::from(high)) as u16
+}
+
+/// A `line-height` in percent of the font size of an element of `size` (percent of the body
+/// text): a number or `em` times the size, a percentage as it is, a length against the size in
+/// pixels (16 to the body text); 0 for `normal` (0) and what is not above 0, at most 400.
+fn line_height_percent(line_height: CssLength, size: u16) -> u16 {
+    let pixels = f32::from(size) * 16.0 / 100.0;
+    let percent = match line_height.unit {
+        CssUnit::Em | CssUnit::Rem => line_height.value * 100.0,
+        CssUnit::Percent => line_height.value,
+        CssUnit::Pixels => line_height.value * 100.0 / pixels,
+        CssUnit::Points => line_height.value * 4.0 / 3.0 * 100.0 / pixels,
+    };
+    percent.round().clamp(0.0, 400.0) as u16
+}
+
 fn is_block_tag(name: &[u8]) -> bool {
     HEADER_TAGS.contains(&name) || BLOCK_TAGS.contains(&name)
 }
@@ -589,6 +627,19 @@ pub struct HtmlSource {
     /// The first-line indents that the blocks inherit (`text-indent`): the depth of the element
     /// that set one, and its pixels.
     indents: Vec<(i32, u16)>,
+    /// The font sizes the text inherits (`font-size`): the depth of the element that set one,
+    /// and the size in percent of the body text.
+    sizes: Vec<(i32, u16)>,
+    /// The line heights the blocks inherit (`line-height`): the depth of the element that set
+    /// one, and the line height in percent of the font size, 0 for `normal`.
+    line_heights: Vec<(i32, u16)>,
+    /// Small capitals of the elements open at each depth, one bit per depth (`font-variant`).
+    small_caps_at: u128,
+    /// The size of the open block in percent of the body text, which the sizes of its runs are
+    /// relative to, and the size and line height its `BlockStart` got, which the lines after a
+    /// line break keep.
+    block_size: u16,
+    block_sizes: (Option<u16>, Option<u16>),
     /// Spaces of `pre` text waiting to be put in front of the next word.
     pre_spaces: u8,
     /// Styles of the open blocks with the depth of their element; the first entry is the
@@ -610,6 +661,9 @@ pub struct HtmlSource {
     nowrap_space: bool,
     word_bold: bool,
     word_italic: bool,
+    /// The size of the word in percent of the body text, and its small capitals.
+    word_size: u16,
+    word_small_caps: bool,
     word_start: u64,
     /// The open block has words not laid out to its end, and its alignment.
     block_words: bool,
@@ -672,6 +726,11 @@ impl HtmlSource {
             break_after_at: 0,
             break_pending: false,
             indents: Vec::new(),
+            sizes: Vec::new(),
+            line_heights: Vec::new(),
+            small_caps_at: 0,
+            block_size: 100,
+            block_sizes: (None, None),
             pre_spaces: 0,
             box_stack: Vec::new(),
             current_box: BoxStyle::default(),
@@ -682,6 +741,8 @@ impl HtmlSource {
             nowrap_space: false,
             word_bold: false,
             word_italic: false,
+            word_size: 100,
+            word_small_caps: false,
             word_start: 0,
             block_words: false,
             block_align: Align::Default,
@@ -763,6 +824,42 @@ impl HtmlSource {
         Self::bit(self.italic_at, self.depth)
     }
 
+    /// The font size of the text, in percent of the body text.
+    fn size(&self) -> u16 {
+        self.sizes.last().map_or(100, |(_, size)| *size)
+    }
+
+    fn small_caps(&self) -> bool {
+        Self::bit(self.small_caps_at, self.depth)
+    }
+
+    /// Whether the text has the style of the word being collected: a change ends the word.
+    fn word_style_holds(&self) -> bool {
+        self.bold() == self.word_bold
+            && self.italic() == self.word_italic
+            && self.size() == self.word_size
+            && self.small_caps() == self.word_small_caps
+    }
+
+    /// The word being collected takes the style of the text.
+    fn take_word_style(&mut self) {
+        (self.word_bold, self.word_italic) = (self.bold(), self.italic());
+        (self.word_size, self.word_small_caps) = (self.size(), self.small_caps());
+    }
+
+    /// The size and line height of a block of `role` that starts at this depth: the size the
+    /// style sheets give the text, unless it is the body text's (a heading's own size, even the
+    /// body text's, but none it inherits, so that the layout gives it the size of its level),
+    /// and the line height they give, unless `normal`.
+    fn block_sizes(&self, role: Role) -> (Option<u16>, Option<u16>) {
+        let size = match (self.sizes.last(), role) {
+            (Some((depth, size)), Role::Heading(_)) => (*depth == self.depth).then_some(*size),
+            (Some((_, size)), _) => (*size != 100).then_some(*size),
+            (None, _) => None,
+        };
+        let line_height = self.line_heights.last().map(|(_, line_height)| *line_height).filter(|height| *height > 0);
+        (size, line_height)
+    }
     /// Queues the start of a block, placed as [`Self::push`] places events.
     fn push_block(&mut self, block: Block, at: u64) {
         let at = if self.word.is_empty() { at } else { at.min(self.word_start) };
@@ -806,9 +903,15 @@ impl HtmlSource {
         normalize_nfc(&mut self.run);
         let at = self.word_start;
         self.announce_title(at);
-        let style = InlineStyle::new(self.word_bold, self.word_italic);
+        let style = self.word_style();
         self.ready.push(Ready::Run(style), at);
         self.block_words = true;
+    }
+
+    /// The style of the word being collected, its size relative to its block's.
+    fn word_style(&self) -> InlineStyle {
+        let size = (u32::from(self.word_size) * 100 / u32::from(self.block_size.max(1))).clamp(10, 1000) as u16;
+        InlineStyle { size, small_caps: self.word_small_caps, ..InlineStyle::new(self.word_bold, self.word_italic) }
     }
 
     /// Like [`Self::flush_word`], and lets the paginator lay out the complete lines of the block
@@ -846,10 +949,18 @@ impl HtmlSource {
             self.title = Title::None;
         }
         (self.block_align, self.block_role) = (align, role);
+        // The lines after a line break are of the block they go on.
+        if !line_break {
+            self.block_sizes = self.block_sizes(role);
+            self.block_size = self.size();
+        }
+        let (size, line_height) = self.block_sizes;
         let block = Block::new(role, align)
             .with_insets(self.current_box.insets())
             .with_indent(self.block_indent(line_break))
-            .with_break_before(std::mem::take(&mut self.break_pending));
+            .with_break_before(std::mem::take(&mut self.break_pending))
+            .with_size(size)
+            .with_line_height(line_height);
         self.push_block(block, at);
         self.set_direction(at);
     }
@@ -913,9 +1024,14 @@ impl HtmlSource {
             return;
         }
         // What the text inside inherits, and what the element at this depth has not said yet.
-        for bits in
-            [&mut self.bold_at, &mut self.italic_at, &mut self.pre_at, &mut self.pre_line_at, &mut self.nowrap_at]
-        {
+        for bits in [
+            &mut self.bold_at,
+            &mut self.italic_at,
+            &mut self.pre_at,
+            &mut self.pre_line_at,
+            &mut self.nowrap_at,
+            &mut self.small_caps_at,
+        ] {
             let inherited = Self::bit(*bits, depth);
             Self::set_bit(bits, depth + 1, inherited);
         }
@@ -1020,6 +1136,23 @@ impl HtmlSource {
             let limit = (self.em * MAX_HORIZONTAL_INSET_EM) as i16;
             let pixels = indent.to_pixels_i16(self.em, self.page_width).clamp(0, limit.max(0));
             self.indents.push((depth, pixels as u16));
+        }
+        // The size of `small`, `sub`, `sup` and `big`, unless the style sheets give one.
+        let tag_size = match name {
+            b"small" | b"sub" | b"sup" => Some(CssLength { value: css::SMALLER, unit: CssUnit::Em }),
+            b"big" => Some(CssLength { value: 1.2, unit: CssUnit::Em }),
+            _ => None,
+        };
+        if let Some(size) = css.font_size.or(tag_size.filter(|_| rules.font_size)) {
+            let size = font_size_percent(size, self.size());
+            self.sizes.push((depth, size));
+        }
+        if let Some(line_height) = css.line_height {
+            let line_height = line_height_percent(line_height, self.size());
+            self.line_heights.push((depth, line_height));
+        }
+        if let Some(small_caps) = css.small_caps {
+            Self::set_bit(&mut self.small_caps_at, depth + 1, small_caps);
         }
 
         // A block or not: the tag says, unless `display` does; `br` and `pre` are themselves.
@@ -1138,9 +1271,16 @@ impl HtmlSource {
             return;
         }
         let break_after = Self::bit(self.break_after_at, self.depth);
-        // The indent of the element ends with it, also for the empty block below.
+        // The indent of the element ends with it, also for the empty block below, and so do its
+        // size and line height.
         while self.indents.last().is_some_and(|(depth, _)| *depth >= self.depth) {
             self.indents.pop();
+        }
+        while self.sizes.last().is_some_and(|(depth, _)| *depth >= self.depth) {
+            self.sizes.pop();
+        }
+        while self.line_heights.last().is_some_and(|(depth, _)| *depth >= self.depth) {
+            self.line_heights.pop();
         }
         if block && !break_after && !self.block_words && self.block_align != Align::Default {
             // An empty block takes the reader's alignment again; its insets stay.
@@ -1236,8 +1376,7 @@ impl HtmlSource {
                     }
                     _ => {
                         if self.pre_spaces > 0 {
-                            self.word_bold = self.bold();
-                            self.word_italic = self.italic();
+                            self.take_word_style();
                         }
                         while self.pre_spaces > 0 {
                             if self.word.len() > MAX_WORD_BYTES - 2 {
@@ -1269,7 +1408,7 @@ impl HtmlSource {
             }
             // A change of emphasis ends the word; an empty element does not. The no-break space
             // of `nowrap` before it stays, at the end of the word it ends.
-            if !self.word.is_empty() && (self.bold() != self.word_bold || self.italic() != self.word_italic) {
+            if !self.word.is_empty() && !self.word_style_holds() {
                 if std::mem::take(&mut self.nowrap_space) {
                     self.word.extend_from_slice("\u{A0}".as_bytes());
                 }
@@ -1301,8 +1440,7 @@ impl HtmlSource {
                 self.word_start = at;
             }
             self.word.push(byte);
-            self.word_bold = self.bold();
-            self.word_italic = self.italic();
+            self.take_word_style();
         }
         if text.start < text.end {
             self.text = Some(text);
@@ -1434,11 +1572,13 @@ impl HtmlSource {
         (self.displayed_at, self.block_at, self.break_after_at) = (0, 0, 0);
         (self.break_pending, self.nowrap_space) = (false, false);
         self.indents = Vec::new();
+        (self.sizes, self.line_heights, self.small_caps_at) = (Vec::new(), Vec::new(), 0);
+        (self.block_size, self.block_sizes) = (100, (None, None));
         self.ancestors.clear();
         self.current_box = BoxStyle::default();
         self.lists = Vec::new();
         (self.header_depth, self.title) = (NO_DEPTH, Title::None);
-        (self.word_bold, self.word_italic) = (false, false);
+        (self.word_bold, self.word_italic, self.word_size, self.word_small_caps) = (false, false, 100, false);
         self.word.clear();
         (self.block_words, self.block_align, self.block_role) = (false, Align::Default, Role::Paragraph);
         self.spine = spine;
@@ -1480,6 +1620,7 @@ impl HtmlSource {
         self.buffer = Vec::new();
         self.ancestors = Vec::new();
         self.indents = Vec::new();
+        (self.sizes, self.line_heights) = (Vec::new(), Vec::new());
         self.wanted = Vec::new();
         self.style_sheet = None;
     }
@@ -1495,6 +1636,7 @@ impl HtmlSource {
         self.box_stack = Vec::new();
         self.lists = Vec::new();
         self.indents = Vec::new();
+        (self.sizes, self.line_heights) = (Vec::new(), Vec::new());
         self.open_elements = OpenElements::default();
         self.wanted = Vec::new();
         self.style_sheet = None;
@@ -1928,7 +2070,9 @@ mod tests {
                 };
                 let indent = block.indent.map_or(String::new(), |indent| format!(" indent {indent}"));
                 let page = if block.break_before { " page" } else { "" };
-                format!("<{:?} {:?}{insets}{indent}{page}>", block.role, block.align)
+                let size = block.size.map_or(String::new(), |size| format!(" size {size}"));
+                let line_height = block.line_height.map_or(String::new(), |height| format!(" lh {height}"));
+                format!("<{:?} {:?}{insets}{indent}{page}{size}{line_height}>", block.role, block.align)
             }
             Event::Run { text, style, glue } => {
                 let marks = match (style.bold, style.italic) {
@@ -1937,7 +2081,10 @@ mod tests {
                     (false, true) => "*",
                     (false, false) => "",
                 };
-                format!("{}{marks}{}{marks}", if glue { "+" } else { "" }, String::from_utf8_lossy(text))
+                let size = if style.size == 100 { String::new() } else { format!("@{}", style.size) };
+                let caps = if style.small_caps { "^" } else { "" };
+                let text = String::from_utf8_lossy(text);
+                format!("{}{marks}{text}{marks}{size}{caps}", if glue { "+" } else { "" })
             }
             Event::Marker { text, .. } => format!("marker {}", String::from_utf8_lossy(text)),
             Event::Image(image) => format!("image {:x} {}x{}", image.handle.0, image.width, image.height),
@@ -2338,12 +2485,7 @@ mod tests {
             ]
         );
         // Version 1 knew a tag, a class or both, as written, and no `!important`.
-        let events = styled(
-            "cascade-1",
-            css,
-            body,
-            CssRules { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false },
-        );
+        let events = styled("cascade-1", css, body, CssRules::NONE);
         let shown = bare(&events);
         assert_eq!(shown[1], "in", "no descendants: {shown:?}");
         assert!(shown.contains(&"in") && shown.contains(&"i"), "no child combinator, tags as written");
@@ -2417,15 +2559,81 @@ mod tests {
             ]
         );
         // Version 1 read none of these.
-        let events = styled(
-            "properties-1",
-            css,
-            body,
-            CssRules { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false },
-        );
+        let events = styled("properties-1", css, body, CssRules::NONE);
         let shown = bare(&events);
         assert!(shown.iter().all(|shown| !shown.contains("indent") && !shown.contains("page")), "{shown:?}");
         assert!(shown.contains(&"o") && !shown.contains(&"w"), "no nowrap; `display: none` hid already");
+    }
+
+    #[test]
+    fn font_sizes_line_heights_and_small_capitals() {
+        let css = "body { line-height: 1.5 } .big { font-size: 1.5em } h1 { font-size: 1em } \
+                   h3.own { font-size: 2em } .px { font-size: 12px } .k { font-size: x-large } \
+                   .huge { font-size: 900% } .caps { font-variant: small-caps } .tight { line-height: normal } \
+                   .rem { font-size: 0.75rem } .pt { line-height: 24px }";
+        let body = "<p>plain <small>small</small> <big>big</big> te<sup>2</sup></p>\
+                    <div class=\"big\"><p>large <span class=\"rem\">rem</span></p><h2>sub</h2></div>\
+                    <h1>one</h1><h2>two <span class=\"big\">x</span></h2><h3 class=\"own\">three</h3>\
+                    <p class=\"px\">px <span class=\"k\">k</span></p><p class=\"huge\">huge</p>\
+                    <p class=\"tight\"><span class=\"caps\">Small Caps</span> and</p><p class=\"pt\">pt<br/>next</p>";
+        let all = CssRules { font_size: true, line_height: true, small_caps: true, ..CssRules::CURRENT };
+        let events = styled("sizes", css, body, all);
+        assert_eq!(
+            bare(&events),
+            [
+                "<Paragraph Default lh 150>",
+                "plain",
+                // `small` and `sup` smaller and `big` larger by default; a word splits there.
+                "small@83",
+                "big@120",
+                "te",
+                "2@83",
+                // 1.5em of the body text (the `div`, restyled by the `p`), and 0.75rem in it: half
+                // its size.
+                "<Paragraph Default size 150 lh 150>",
+                "<Paragraph Default size 150 lh 150>",
+                "large",
+                "rem@50",
+                // A heading takes the size of its level unless it has one of its own, even the
+                // body text's; a run in it is relative to what it inherits.
+                "<Heading(2) Center lh 150>",
+                "**sub**",
+                "<Heading(1) Center size 100 lh 150>",
+                "**one**",
+                "<Heading(2) Center lh 150>",
+                "**two**",
+                "**x**@150",
+                "<Heading(3) Center size 200 lh 150>",
+                "**three**",
+                // 12px is 75 % of 16px; x-large is absolute; 900 % is three times at most.
+                "<Paragraph Default size 75 lh 150>",
+                "px",
+                "k@200",
+                "<Paragraph Default size 300 lh 150>",
+                "huge",
+                // Small capitals; `normal` is the font's line height (a block of the reader's
+                // style, which `bare` leaves out).
+                "Small^",
+                "Caps^",
+                "and",
+                // 24px is 150 % of 16px; the line after a line break is of the same block.
+                "<Paragraph Default lh 150>",
+                "pt",
+                "LineBreak",
+                "<Paragraph Default lh 150>",
+                "next",
+            ]
+        );
+        // Each part alone; none of them in version 2.
+        let only = |rules: CssRules| bare(&styled("sizes-alone", css, body, rules)).join(" ");
+        let sizes = only(CssRules { font_size: true, ..CssRules::CURRENT });
+        assert!(sizes.contains("size 150") && !sizes.contains("lh") && !sizes.contains('^'), "{sizes}");
+        let heights = only(CssRules { line_height: true, ..CssRules::CURRENT });
+        assert!(heights.contains("lh 150") && !heights.contains("size") && !heights.contains('@'), "{heights}");
+        let caps = only(CssRules { small_caps: true, ..CssRules::CURRENT });
+        assert!(caps.contains("Small^") && !caps.contains("size") && !caps.contains("lh"), "{caps}");
+        let none = only(CssRules::CURRENT);
+        assert!(!none.contains("size") && !none.contains("lh") && !none.contains('^') && !none.contains('@'), "{none}");
     }
 
     #[test]
