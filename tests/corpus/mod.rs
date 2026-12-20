@@ -1209,16 +1209,19 @@ fn generated_epubs(docs: &[(String, String)], images: &Path) -> Vec<(String, Vec
         ("text/selectors.xhtml", "Selectors"),
         ("text/breaks.xhtml#two", "Part two"),
         ("text/display.xhtml", "Display"),
+        ("text/sizes.xhtml", "Sizes"),
     ];
     books.push(("css.epub".into(), epub(&documents, &toc, Some(style_sheet), images)));
     books
 }
 
-/// A style sheet with every kind of selector and property the reader reads (parser version 2),
-/// and documents that use them: descendants and children, ids, two classes, `*`, specificity,
-/// `!important`, tags in capitals, `text-indent` (also inherited and 0 after a heading), page
-/// breaks before and after blocks, `white-space` (`pre-line`, `pre-wrap`, `nowrap`) and
-/// `display` (`block`, `inline`, `none`).
+/// A style sheet with every kind of selector and property the reader reads (parser version 2,
+/// and the sizes of version 3), and documents that use them: descendants and children, ids, two
+/// classes, `*`, specificity, `!important`, tags in capitals, `text-indent` (also inherited and 0
+/// after a heading), page breaks before and after blocks, `white-space` (`pre-line`,
+/// `pre-wrap`, `nowrap`), `display` (`block`, `inline`, `none`), and `font-size` (keywords, `em`,
+/// `%`, `rem`, `px`, `pt`, `small`, `big`, `sup`, a heading of its own size), `line-height` and
+/// `font-variant: small-caps`.
 pub fn css_book() -> (&'static str, Vec<(&'static str, String)>) {
     let style_sheet = "div.chapter p { text-indent: 1.5em } div.chapter > p.first, h1 + p { text-indent: 0 }
         body.book div.chapter p { text-align: right }
@@ -1228,7 +1231,10 @@ pub fn css_book() -> (&'static str, Vec<(&'static str, String)>) {
         div.end { break-after: page } .poem { white-space: pre-line; text-indent: 0 } .keep { white-space: pre-wrap }
         span.nb { white-space: nowrap } span.blockish { display: block; text-align: center }
         div.inline, p.inline, li.inline { display: inline } ul.menu { display: block } .gone { display: none }
-        section.flat { text-indent: 0 } a:hover, p::first-line, p + p, p[lang] { margin-left: 9em }";
+        section.flat { text-indent: 0 } a:hover, p::first-line, p + p, p[lang] { margin-left: 9em }
+        .title { font-size: 2em; text-align: center } h4.plain { font-size: 1em } .small { font-size: 80% }
+        .large { font-size: large } .px { font-size: 13px } .pt { font-size: 15pt } .rem { font-size: 1.4rem }
+        div.airy { line-height: 1.6 } p.tight { line-height: 1 } .caps { font-variant: small-caps }";
     let words = |count: usize, word: &str| vec![word; count].join(" ");
     let prose = |count: usize| {
         (0..count).map(|at| format!("<p>{} {at}</p>", words(30 + at % 4 * 25, "dolor"))).collect::<String>()
@@ -1278,7 +1284,28 @@ pub fn css_book() -> (&'static str, Vec<(&'static str, String)>) {
         words(40, "tail"),
         prose(8),
     ));
-    let documents =
-        vec![("selectors", selectors), ("breaks", breaks), ("white-space", white_space), ("display", display)];
+    let sizes = document(format!(
+        "<p class=\"title\">A title in a paragraph</p><h1>Heading one</h1>{}<h2>Heading two</h2>{}\
+         <h3>Heading three</h3><p>words <small>small words</small> and <big>big words</big> and a note<sup>12</sup> \
+         <span class=\"large\">large</span> <span class=\"px\">thirteen pixels</span> <span class=\"pt\">fifteen \
+         points</span> <span class=\"rem\">rem</span> {}</p><h4 class=\"plain\">A heading of the body size</h4>\
+         <p class=\"small\">{}</p><div class=\"airy\">{}</div><p class=\"tight\">{}</p>\
+         <p class=\"caps\">Small Capitals for a Line of Text, and Numbers 1984</p><p>In <span class=\"caps\">mid \
+         Sentence</span> {}</p>",
+        prose(2),
+        prose(2),
+        words(40, "body"),
+        words(50, "smaller"),
+        prose(3),
+        words(40, "tight"),
+        words(30, "after"),
+    ));
+    let documents = vec![
+        ("selectors", selectors),
+        ("breaks", breaks),
+        ("white-space", white_space),
+        ("display", display),
+        ("sizes", sizes),
+    ];
     (style_sheet, documents)
 }
