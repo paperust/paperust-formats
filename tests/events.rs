@@ -605,21 +605,36 @@ const FB2: &[(&str, u64)] = &[
 ];
 
 /// The books whose events parser version 3 changed, and their digests now: those with `sup`
-/// (`footnotes` and the books made of it) and the generated ones with a style sheet of sizes.
+/// (`footnotes` and the books made of it), the generated ones with a style sheet of sizes, and
+/// those with a word cut by markup, which goes on with `glue`.
 const HTML_SIZES: &[(&str, u64)] = &[
-    ("footnotes.html", 0x77bb45f95408ebed),
-    ("footnotes.epub", 0xa9b9f999057d1c8d),
-    ("footnotes.epub +pictures", 0xa9b9f999057d1c8d),
-    ("many.epub", 0x3b4545942df49bf0),
-    ("many.epub +pictures", 0xa668026e6afabf22),
-    ("many without toc.epub", 0x8729d4f6cd1cca97),
-    ("many without toc.epub +pictures", 0xa94f68e48ff0004f),
-    ("too much css.epub", 0x3220ff3f2fb040c8),
-    ("too much css.epub +pictures", 0x0e7a7b608d6ff4c4),
-    ("random book 0.epub", 0x14b2d392d9a55d1d),
-    ("random book 0.epub +pictures", 0x39e0d50ccbda9dc1),
-    ("css.epub", 0x1d172f126e92a169),
-    ("css.epub +pictures", 0x1d172f126e92a169),
+    ("reference.epub", 0xe17ebb4d2fe6332d),
+    ("reference.epub +pictures", 0xe17ebb4d2fe6332d),
+    ("every element.html", 0x0d4c93592e68fad7),
+    ("styled long paragraph.html", 0x13f7576f0e3fccde),
+    ("styles without spaces.html", 0x0a574c527538f8df),
+    ("footnotes.html", 0x42c36defddc9d46e),
+    ("every element.epub", 0xacf41349b8b3494c),
+    ("every element.epub +pictures", 0xacf41349b8b3494c),
+    ("styled long paragraph.epub", 0xc30430edaa56d9be),
+    ("styled long paragraph.epub +pictures", 0xc30430edaa56d9be),
+    ("styles without spaces.epub", 0x924eefecdc57563f),
+    ("styles without spaces.epub +pictures", 0x924eefecdc57563f),
+    ("footnotes.epub", 0xb5f83f1393ec2c4e),
+    ("footnotes.epub +pictures", 0xb5f83f1393ec2c4e),
+    ("many.epub", 0xc93fab0417c04137),
+    ("many.epub +pictures", 0x8ce3a77305694ac3),
+    ("many without toc.epub", 0x84efb2998bff73b4),
+    ("many without toc.epub +pictures", 0xa0295ac33ff9c816),
+    ("too much css.epub", 0x932dc0d0688deb41),
+    ("too much css.epub +pictures", 0x74780243ef5aba3f),
+    ("random book 0.epub", 0xe9a2d931ea6feaf2),
+    ("random book 0.epub +pictures", 0x812f1cf203df155e),
+    ("random book 1.epub", 0x312ea9876f542ed9),
+    ("random book 1.epub +pictures", 0x963c75b88fdc0da6),
+    ("css.epub", 0x442c892b6a375b3c),
+    ("css.epub +pictures", 0x442c892b6a375b3c),
+    ("generated.html.zip:every-element.html", 0x0d4c93592e68fad7),
 ];
 
 /// The digests of parser version 2 ([`CssRules::VERSION_2`]).

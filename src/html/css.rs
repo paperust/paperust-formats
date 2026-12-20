@@ -18,8 +18,9 @@
 //! `display` (`none`, and whether the element is a block or inline), `text-indent`,
 //! `white-space`, `break-before` and `break-after` with their `page-break-*` forms. Lengths
 //! are pixels, `em` and `rem` (the size of 1em that the source is given), `pt` and `%` (of the
-//! page width). `font-size` and `line-height` are not read: they come with the size steps of
-//! headings (see `docs/DOC_IR.md` of the firmware repository).
+//! page width). Parser version 3 reads `font-size` and `line-height` (lengths of their own: see
+//! [`CssRules::font_size`] and [`CssRules::line_height`]) and `font-variant`; the `font`
+//! shorthand is not read.
 //!
 //! [`CssRules`] turns each of these parts off; with all of them off the styles are those of
 //! parser version 1: a tag, a class or both, applied in that order for
@@ -83,19 +84,28 @@ pub struct CssRules {
     pub display: bool,
     /// `font-size` gives the size of a block ([`paperust_doc::Block::size`]) and of the runs
     /// in it ([`paperust_doc::InlineStyle::size`]), inherited: keywords, `em`, `%` and
-    /// `smaller` and `larger` relative to the parent, `rem` to the body text, `px` against 16 to
-    /// the body text and `pt` against 12, within half and three times the body text; `small`,
-    /// `sub` and `sup` are smaller and `big` larger by default. Off, every size is the body
-    /// text's (headings take theirs in the layout), as in version 2.
+    /// `smaller` and `larger` relative to the parent, `rem` to the size of `html`, `px` against
+    /// 16 to the body text and `pt` against 12, within half and three times the body text; other
+    /// units and bare numbers are left out. The sizes of `html` and `body` leave the body text
+    /// at the reader's size. `small`, `sub` and `sup` are smaller and `big` larger by default,
+    /// `sup` raised and `sub` lowered ([`paperust_doc::InlineStyle::baseline`]). Off, every size
+    /// is the body text's (headings take theirs in the layout), as in version 2.
     pub font_size: bool,
     /// `line-height`, inherited, as [`paperust_doc::Block::line_height`] in percent of the
-    /// font size: a number (`1.5`), a percentage, `em`, or a length against the font size;
-    /// `normal` is the font's. Off, as in version 2.
+    /// font size: a number (`1.5`), inherited as a factor; a percentage, `em` or pixels,
+    /// inherited as the length they compute to where they are set; other units are left out,
+    /// and `normal` is the font's. That of `html` and `body` gives way to the reader's line
+    /// spacing. Off, as in version 2.
     pub line_height: bool,
     /// `font-variant: small-caps` and `font-variant-caps` (`small-caps`, `all-small-caps`,
-    /// `petite-caps`), inherited, as [`paperust_doc::InlineStyle::small_caps`]. Off, as in
+    /// `petite-caps`, as one of the words of the value), inherited, as
+    /// [`paperust_doc::InlineStyle::small_caps`]. The `font` shorthand is not read. Off, as in
     /// version 2.
     pub small_caps: bool,
+    /// A word cut by markup only (a change of style inside it, `note<sup>12</sup>`,
+    /// `<b>bold</b>er`) goes on with `glue`, as one word. Off, its parts are words of their
+    /// own, as in version 2.
+    pub glue: bool,
 }
 
 impl CssRules {
@@ -103,7 +113,8 @@ impl CssRules {
     pub const CURRENT: Self = Self::VERSION_3;
 
     /// Every part on: the events of version 3.
-    pub const VERSION_3: Self = Self { font_size: true, line_height: true, small_caps: true, ..Self::VERSION_2 };
+    pub const VERSION_3: Self =
+        Self { font_size: true, line_height: true, small_caps: true, glue: true, ..Self::VERSION_2 };
 
     /// Every part off: the events of version 1, for style sheets within the caps.
     pub const NONE: Self = Self {
@@ -115,6 +126,7 @@ impl CssRules {
         font_size: false,
         line_height: false,
         small_caps: false,
+        glue: false,
     };
 
     /// The parts of parser version 2, without the sizes of version 3.
@@ -127,11 +139,12 @@ impl CssRules {
         font_size: false,
         line_height: false,
         small_caps: false,
+        glue: false,
     };
 
     /// The switches as bits, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { cascade, text_indent, page_breaks, white_space, display, font_size, line_height, small_caps } =
+        let Self { cascade, text_indent, page_breaks, white_space, display, font_size, line_height, small_caps, glue } =
             *self;
         u32::from(cascade)
             | u32::from(text_indent) << 1
@@ -141,6 +154,7 @@ impl CssRules {
             | u32::from(font_size) << 5
             | u32::from(line_height) << 6
             | u32::from(small_caps) << 7
+            | u32::from(glue) << 8
     }
 }
 
@@ -158,6 +172,18 @@ pub enum CssUnit {
     Rem,
     Points,
     Percent,
+}
+
+/// A `line-height`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LineHeight {
+    /// `normal`: the font's own.
+    Normal,
+    /// A number: the factor of the font size, which the descendants inherit as a factor.
+    Factor(f32),
+    /// A length (`em`, `%` of the font size, pixels), which the descendants inherit as the
+    /// length it computes to.
+    Length(CssLength),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -298,8 +324,8 @@ pub struct CssStyle {
     pub break_after: Option<bool>,
     /// `font-size`: absolute keywords as `rem`, `smaller` and `larger` as `em`.
     pub font_size: Option<CssLength>,
-    /// `line-height`: a number as `em`, `normal` as 0.
-    pub line_height: Option<CssLength>,
+    /// `line-height`.
+    pub line_height: Option<LineHeight>,
     /// `font-variant` small capitals, or not.
     pub small_caps: Option<bool>,
 }
@@ -349,7 +375,15 @@ impl CssStyle {
                     LengthProperty::PaddingLeft => &mut self.padding_left,
                     LengthProperty::TextIndent => &mut self.text_indent,
                     LengthProperty::FontSize => &mut self.font_size,
-                    LengthProperty::LineHeight => &mut self.line_height,
+                    LengthProperty::LineHeight => {
+                        self.line_height = Some(LineHeight::Length(CssLength { value, unit }));
+                        return;
+                    }
+                    LengthProperty::LineHeightFactor => {
+                        self.line_height =
+                            Some(if value > 0.0 { LineHeight::Factor(value) } else { LineHeight::Normal });
+                        return;
+                    }
                 };
                 *field = Some(CssLength { value, unit });
             }
@@ -369,7 +403,10 @@ enum LengthProperty {
     PaddingLeft,
     TextIndent,
     FontSize,
+    /// `line-height` as a length: `em`, `%` or pixels.
     LineHeight,
+    /// `line-height` as a number, a factor of the font size; 0 for `normal`.
+    LineHeightFactor,
 }
 
 const MARGINS: [LengthProperty; 4] =
@@ -535,18 +572,26 @@ fn parse_property(name: &[u8], value: &[u8], rules: CssRules, out: &mut dyn FnMu
             }
         }
         b"line-height" if rules.line_height && !is(value, "inherit") => {
-            let line_height = if is(value, "normal") || is(value, "initial") {
-                CssLength { value: 0.0, unit: CssUnit::Em }
-            } else {
-                let length = CssLength::parse(value);
-                // A number without a unit is a factor of the font size.
-                let bare = value.last().is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.');
-                if bare { CssLength { unit: CssUnit::Em, ..length } } else { length }
-            };
-            out(Declaration::length(LengthProperty::LineHeight, line_height));
+            if is(value, "normal") || is(value, "initial") {
+                out(Declaration::length(LengthProperty::LineHeightFactor, CssLength { value: 0.0, unit: CssUnit::Em }));
+                return;
+            }
+            let length = CssLength::parse(value);
+            if length.value <= 0.0 {
+                return;
+            }
+            // A number is a factor of the font size; `%`, `em` and pixels are lengths; other
+            // units are left out.
+            let unit = unit_of(value);
+            if unit.is_empty() {
+                out(Declaration::length(LengthProperty::LineHeightFactor, length));
+            } else if [&b"%"[..], b"em", b"px"].iter().any(|known| unit.eq_ignore_ascii_case(known)) {
+                out(Declaration::length(LengthProperty::LineHeight, length));
+            }
         }
         b"font-variant" | b"font-variant-caps" if rules.small_caps => {
-            if ["small-caps", "all-small-caps", "petite-caps", "all-petite-caps"].iter().any(|caps| is(value, caps)) {
+            let caps = ["small-caps", "all-small-caps", "petite-caps", "all-petite-caps"];
+            if value.split(u8::is_ascii_whitespace).any(|word| caps.iter().any(|caps| is(word, caps))) {
                 out(Declaration::SmallCaps(true));
             } else if is(value, "normal") || is(value, "initial") {
                 out(Declaration::SmallCaps(false));
@@ -587,8 +632,18 @@ fn font_size(value: &[u8]) -> Option<CssLength> {
         let factor = if is(value, "smaller") { SMALLER } else { 1.2 };
         return Some(CssLength { value: factor, unit: CssUnit::Em });
     }
+    // A number without a unit, or a unit not read, is no size.
+    let unit = unit_of(value);
+    let known = [&b"px"[..], b"em", b"rem", b"pt", b"%"].iter().any(|known| unit.eq_ignore_ascii_case(known));
     let length = CssLength::parse(value);
-    (length.value > 0.0).then_some(length)
+    (known && length.value > 0.0).then_some(length)
+}
+
+/// The unit of a length (`em` of `1.5em`, `%` of `150%`), empty for a number.
+fn unit_of(value: &[u8]) -> &[u8] {
+    let value = value.trim_ascii();
+    let start = value.iter().rposition(|byte| !(byte.is_ascii_alphabetic() || *byte == b'%')).map_or(0, |at| at + 1);
+    &value[start..]
 }
 
 /// `font-size: smaller`, and the size of `small`, `sub` and `sup`.
@@ -1414,15 +1469,29 @@ mod tests {
         for nothing in ["inherit", "0", "-1em", "big"] {
             assert_eq!(parse(&format!("font-size: {nothing}")).font_size, None, "{nothing}");
         }
-        assert_eq!(parse("line-height: 1.5").line_height, length(1.5, CssUnit::Em));
-        assert_eq!(parse("line-height: 150%").line_height, length(150.0, CssUnit::Percent));
-        assert_eq!(parse("line-height: 24px").line_height, length(24.0, CssUnit::Pixels));
-        assert_eq!(parse("line-height: normal").line_height, length(0.0, CssUnit::Em));
-        assert_eq!(parse("line-height: inherit").line_height, None);
+        // Unknown units and bare numbers are no sizes.
+        for nothing in ["12", "2ch", "1.5vw", "3x"] {
+            assert_eq!(parse(&format!("font-size: {nothing}")).font_size, None, "{nothing}");
+        }
+        assert_eq!(parse("font-size: 1.5REM").font_size, length(1.5, CssUnit::Rem));
+        let lengths = |value: f32, unit| Some(LineHeight::Length(CssLength { value, unit }));
+        assert_eq!(parse("line-height: 1.5").line_height, Some(LineHeight::Factor(1.5)));
+        assert_eq!(parse("line-height: 150%").line_height, lengths(150.0, CssUnit::Percent));
+        assert_eq!(parse("line-height: 1.5em").line_height, lengths(1.5, CssUnit::Em));
+        assert_eq!(parse("line-height: 24px").line_height, lengths(24.0, CssUnit::Pixels));
+        assert_eq!(parse("line-height: normal").line_height, Some(LineHeight::Normal));
+        // Only numbers, `%`, `em` and pixels.
+        for nothing in ["inherit", "2rem", "18pt", "3ch", "-1", "0"] {
+            assert_eq!(parse(&format!("line-height: {nothing}")).line_height, None, "{nothing}");
+        }
         assert_eq!(parse("font-variant: small-caps").small_caps, Some(true));
         assert_eq!(parse("font-variant-caps: all-small-caps").small_caps, Some(true));
         assert_eq!(parse("font-variant: normal").small_caps, Some(false));
         assert_eq!(parse("font-variant: oldstyle-nums").small_caps, None);
+        // A word of the value; the `font` shorthand is not read.
+        assert_eq!(parse("font-variant: small-caps oldstyle-nums").small_caps, Some(true));
+        assert_eq!(parse("font-variant: not-small-caps").small_caps, None);
+        assert_eq!(parse("font: small-caps 1em serif").small_caps, None);
         // Version 2 read none of them, and a rule of them only is not kept.
         let old =
             CssStyle::parse_inline(b"font-size: 2em; line-height: 2; font-variant: small-caps", CssRules::VERSION_2);
