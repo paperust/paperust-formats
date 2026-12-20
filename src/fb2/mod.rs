@@ -830,7 +830,10 @@ impl Fb2Source {
                     self.in_subtitle = false;
                 }
                 self.finish_block(at);
-                self.push(Ready::EmptyLine, at);
+                // In the sheet of a note read alone, its text follows its title closely.
+                if !self.in_note() {
+                    self.push(Ready::EmptyLine, at);
+                }
             }
             b"p" => self.finish_block(at),
             _ if PARAGRAPH_TAGS.contains(&name) => self.finish_block(at),
@@ -1334,7 +1337,6 @@ mod tests {
             "343:**1**",
             "344:</>",
             "348:TitleEnd",
-            "348:EmptyLine",
             "356:<Paragraph Default>",
             "359:First",
             "375:*note*",
