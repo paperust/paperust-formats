@@ -100,7 +100,10 @@ pub struct CssRules {
 
 impl CssRules {
     /// Every rule on: what the reader uses.
-    pub const CURRENT: Self = Self::VERSION_2;
+    pub const CURRENT: Self = Self::VERSION_3;
+
+    /// Every part on: the events of version 3.
+    pub const VERSION_3: Self = Self { font_size: true, line_height: true, small_caps: true, ..Self::VERSION_2 };
 
     /// Every part off: the events of version 1, for style sheets within the caps.
     pub const NONE: Self = Self {
@@ -1401,7 +1404,7 @@ mod tests {
 
     #[test]
     fn the_sizes_of_version_3() {
-        let all = CssRules { font_size: true, line_height: true, small_caps: true, ..CssRules::CURRENT };
+        let all = CssRules::VERSION_3;
         let parse = |css: &str| CssStyle::parse_inline(css.as_bytes(), all);
         let length = |value, unit| Some(CssLength { value, unit });
         assert_eq!(parse("font-size: 1.2em").font_size, length(1.2, CssUnit::Em));
@@ -1422,9 +1425,9 @@ mod tests {
         assert_eq!(parse("font-variant: oldstyle-nums").small_caps, None);
         // Version 2 read none of them, and a rule of them only is not kept.
         let old =
-            CssStyle::parse_inline(b"font-size: 2em; line-height: 2; font-variant: small-caps", CssRules::CURRENT);
+            CssStyle::parse_inline(b"font-size: 2em; line-height: 2; font-variant: small-caps", CssRules::VERSION_2);
         assert_eq!((old.font_size, old.line_height, old.small_caps), (None, None, None));
-        assert!(sheet(CssRules::CURRENT, "p { font-size: 2em }").is_empty());
+        assert!(sheet(CssRules::VERSION_2, "p { font-size: 2em }").is_empty());
         assert!(!sheet(all, "p { font-size: 2em }").is_empty());
     }
 
