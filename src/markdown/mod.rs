@@ -598,8 +598,14 @@ impl MarkdownSource {
 
     fn token(&mut self, token: Token, at: u64) {
         let block = Block::new;
-        if self.in_definition {
-            // A definition of a note is left out, to the blank line after it.
+        let definition = matches!(token, Token::FootnoteDef(_));
+        if self.in_note && definition {
+            // The next definition ends the note being read.
+            self.end_note(at);
+            return;
+        }
+        if self.in_definition && !definition {
+            // A definition of a note is left out, to the blank line or the next definition.
             return;
         }
         match token {
@@ -645,7 +651,7 @@ impl MarkdownSource {
                         self.open = Open::None;
                     }
                     Some(wanted) if NoteId::hash(&self.label) == wanted => {
-                        self.in_note = true;
+                        (self.in_note, self.in_definition) = (true, false);
                         self.start_block(Block::PARAGRAPH, at);
                     }
                     Some(_) => {
@@ -1038,6 +1044,49 @@ third
         );
         assert_eq!(read("n").last().map(String::as_str), Some("87:NoteEnd"));
         assert!(!read("missing").iter().any(|event| event.contains("NoteStart(\"missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Definitions on consecutive lines are notes each: one ends where the next starts, read
+    /// alone too.
+    #[test]
+    fn consecutive_definitions_are_notes_each() {
+        const DEFINED: &str = "A[^1] b[^2].\n\n[^1]: One.\n[^2]: Two.\n\nAfter.\n";
+        let flow = events("consecutive", DEFINED.as_bytes(), 1000);
+        let marks: Vec<&str> =
+            flow.iter().map(String::as_str).filter(|event| event.contains("Note") || event.contains("After")).collect();
+        assert_eq!(
+            marks,
+            [
+                "4:NoteRef { spine: 0, id: \"1\" }",
+                "10:NoteRef { spine: 0, id: \"2\" }",
+                "14:NoteStart(\"1\")",
+                "14:NoteEnd",
+                "25:NoteStart(\"2\")",
+                "25:NoteEnd",
+                "37:After."
+            ]
+        );
+        assert!(!flow.iter().any(|event| event.contains("One") || event.contains("Two")), "{flow:?}");
+        let dir = scratch("consecutive-select");
+        let path = dir.join("book.md");
+        std::fs::write(&path, DEFINED).unwrap();
+        let read = |label: &str| {
+            let mut source = MarkdownSource::new(&path);
+            source.select_note(NoteId::new(0, label), None).unwrap();
+            // The note's own words: those after its start.
+            let (mut words, mut started) = (Vec::new(), false);
+            while let Some(located) = source.next_event().unwrap() {
+                match located.event {
+                    Event::NoteStart(_) => started = true,
+                    Event::Run { text, .. } if started => words.push(String::from_utf8_lossy(text).into_owned()),
+                    _ => {}
+                }
+            }
+            words.join(" ")
+        };
+        assert_eq!(read("1"), "One.");
+        assert_eq!(read("2"), "Two.");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
