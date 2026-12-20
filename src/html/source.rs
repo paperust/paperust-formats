@@ -151,23 +151,11 @@ const SIZE_RANGE: (u16, u16) = (50, 300);
 /// and `%` relative to the parent, `rem` to the size of `html` (`root`), `px` against 16 to the
 /// body text and `pt` against 12, as CSS has 16 pixels to its medium size; within
 /// [`SIZE_RANGE`].
-fn font_size_percent(size: CssLength, parent: u16, root: f32) -> u16 {
+fn font_size_percent(size: CssLength, parent: f32, root: f32) -> f32 {
     let percent = match size.unit {
-        CssUnit::Em => size.value * f32::from(parent),
-        CssUnit::Percent => size.value * f32::from(parent) / 100.0,
+        CssUnit::Em => size.value * parent,
+        CssUnit::Percent => size.value * parent / 100.0,
         CssUnit::Rem => size.value * root,
-        CssUnit::Pixels => size.value * 100.0 / 16.0,
-        CssUnit::Points => size.value * 100.0 / 12.0,
-    };
-    let (low, high) = SIZE_RANGE;
-    percent.round().clamp(f32::from(low), f32::from(high)) as u16
-}
-
-/// The `font-size` of `html` in percent of the reader's size, unrounded, for `rem`.
-fn root_size_percent(size: CssLength) -> f32 {
-    let percent = match size.unit {
-        CssUnit::Em | CssUnit::Rem => size.value * 100.0,
-        CssUnit::Percent => size.value,
         CssUnit::Pixels => size.value * 100.0 / 16.0,
         CssUnit::Points => size.value * 100.0 / 12.0,
     };
@@ -1218,9 +1206,10 @@ impl HtmlSource {
         let root = name == b"html" || name == b"body";
         if let Some(size) = css.font_size.or(tag_size.filter(|_| rules.font_size)) {
             if name == b"html" {
-                self.root_size = root_size_percent(size);
+                // Unrounded: `rem` of it.
+                self.root_size = font_size_percent(size, 100.0, 100.0);
             } else if !root {
-                let size = font_size_percent(size, self.size(), self.root_size);
+                let size = font_size_percent(size, f32::from(self.size()), self.root_size).round() as u16;
                 self.sizes.push((depth, size));
             }
         }

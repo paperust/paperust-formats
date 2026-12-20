@@ -582,10 +582,11 @@ fn parse_property(name: &[u8], value: &[u8], rules: CssRules, out: &mut dyn FnMu
             }
             // A number is a factor of the font size; `%`, `em` and pixels are lengths; other
             // units are left out.
-            let unit = unit_of(value);
-            if unit.is_empty() {
+            if unit_of(value).is_empty() {
                 out(Declaration::length(LengthProperty::LineHeightFactor, length));
-            } else if [&b"%"[..], b"em", b"px"].iter().any(|known| unit.eq_ignore_ascii_case(known)) {
+            } else if known_unit(value, length)
+                && matches!(length.unit, CssUnit::Percent | CssUnit::Em | CssUnit::Pixels)
+            {
                 out(Declaration::length(LengthProperty::LineHeight, length));
             }
         }
@@ -633,10 +634,15 @@ fn font_size(value: &[u8]) -> Option<CssLength> {
         return Some(CssLength { value: factor, unit: CssUnit::Em });
     }
     // A number without a unit, or a unit not read, is no size.
-    let unit = unit_of(value);
-    let known = [&b"px"[..], b"em", b"rem", b"pt", b"%"].iter().any(|known| unit.eq_ignore_ascii_case(known));
     let length = CssLength::parse(value);
-    (known && length.value > 0.0).then_some(length)
+    (known_unit(value, length) && length.value > 0.0).then_some(length)
+}
+
+/// Whether `length`, parsed from `value`, has a unit that [`CssLength::parse`] reads (which
+/// takes an unknown unit, or none, for pixels).
+fn known_unit(value: &[u8], length: CssLength) -> bool {
+    let unit = unit_of(value);
+    !unit.is_empty() && (length.unit != CssUnit::Pixels || unit.eq_ignore_ascii_case(b"px"))
 }
 
 /// The unit of a length (`em` of `1.5em`, `%` of `150%`), empty for a number.
