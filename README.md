@@ -86,8 +86,14 @@ zip archives, finds the cover of a book and reads its title and author, and
   inherited; 0 after a line break; a hanging indent is none), `white-space` (`pre`, `pre-wrap`
   and `break-spaces` keep spaces and line breaks, `pre-line` line breaks, `nowrap` joins the words
   with no-break spaces) and `break-before`, `break-after` and `page-break-*` (`Block::break_before`).
-  `font-size` and `line-height` wait for the size steps of headings. `CssRules` turns each part
-  off (`BookEvents::set_css_rules`).
+  Parser version 3: `font-size` (`Block::size` in percent of the body text, `InlineStyle::size`
+  in percent of the block's; keywords, `em`, `%`, `smaller` and `larger` relative to the parent,
+  `rem` to the body text, `px` against 16 and `pt` against 12 to the body text, within half and
+  three times it; `small`, `sub` and `sup` smaller and `big` larger by default; a heading only
+  by a size of its own, else the layout gives it the size of its level), `line-height`
+  (`Block::line_height` in percent of the font size; `normal` is the font's) and
+  `font-variant: small-caps` (`InlineStyle::small_caps`). `CssRules` turns each part off
+  (`BookEvents::set_css_rules`; `CssRules::NONE` every part, `VERSION_2` those of version 2).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and

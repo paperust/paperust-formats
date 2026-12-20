@@ -81,21 +81,63 @@ pub struct CssRules {
     /// the block around it. Off, the tag decides, as in version 1. `display: none` hides either
     /// way.
     pub display: bool,
+    /// `font-size` gives the size of a block ([`paperust_doc::Block::size`]) and of the runs
+    /// in it ([`paperust_doc::InlineStyle::size`]), inherited: keywords, `em`, `%` and
+    /// `smaller` and `larger` relative to the parent, `rem` to the body text, `px` against 16 to
+    /// the body text and `pt` against 12, within half and three times the body text; `small`,
+    /// `sub` and `sup` are smaller and `big` larger by default. Off, every size is the body
+    /// text's (headings take theirs in the layout), as in version 2.
+    pub font_size: bool,
+    /// `line-height`, inherited, as [`paperust_doc::Block::line_height`] in percent of the
+    /// font size: a number (`1.5`), a percentage, `em`, or a length against the font size;
+    /// `normal` is the font's. Off, as in version 2.
+    pub line_height: bool,
+    /// `font-variant: small-caps` and `font-variant-caps` (`small-caps`, `all-small-caps`,
+    /// `petite-caps`), inherited, as [`paperust_doc::InlineStyle::small_caps`]. Off, as in
+    /// version 2.
+    pub small_caps: bool,
 }
 
 impl CssRules {
     /// Every rule on: what the reader uses.
-    pub const CURRENT: Self =
-        Self { cascade: true, text_indent: true, page_breaks: true, white_space: true, display: true };
+    pub const CURRENT: Self = Self::VERSION_2;
+
+    /// Every part off: the events of version 1, for style sheets within the caps.
+    pub const NONE: Self = Self {
+        cascade: false,
+        text_indent: false,
+        page_breaks: false,
+        white_space: false,
+        display: false,
+        font_size: false,
+        line_height: false,
+        small_caps: false,
+    };
+
+    /// The parts of parser version 2, without the sizes of version 3.
+    pub const VERSION_2: Self = Self {
+        cascade: true,
+        text_indent: true,
+        page_breaks: true,
+        white_space: true,
+        display: true,
+        font_size: false,
+        line_height: false,
+        small_caps: false,
+    };
 
     /// The switches as bits, for a cache key.
     pub fn bits(&self) -> u32 {
-        let Self { cascade, text_indent, page_breaks, white_space, display } = *self;
+        let Self { cascade, text_indent, page_breaks, white_space, display, font_size, line_height, small_caps } =
+            *self;
         u32::from(cascade)
             | u32::from(text_indent) << 1
             | u32::from(page_breaks) << 2
             | u32::from(white_space) << 3
             | u32::from(display) << 4
+            | u32::from(font_size) << 5
+            | u32::from(line_height) << 6
+            | u32::from(small_caps) << 7
     }
 }
 
@@ -251,6 +293,12 @@ pub struct CssStyle {
     pub break_before: Option<bool>,
     /// A page starts after the element.
     pub break_after: Option<bool>,
+    /// `font-size`: absolute keywords as `rem`, `smaller` and `larger` as `em`.
+    pub font_size: Option<CssLength>,
+    /// `line-height`: a number as `em`, `normal` as 0.
+    pub line_height: Option<CssLength>,
+    /// `font-variant` small capitals, or not.
+    pub small_caps: Option<bool>,
 }
 
 impl CssStyle {
@@ -285,6 +333,7 @@ impl CssStyle {
             Declaration::WhiteSpace(white_space) => self.white_space = Some(white_space),
             Declaration::BreakBefore(page) => self.break_before = Some(page),
             Declaration::BreakAfter(page) => self.break_after = Some(page),
+            Declaration::SmallCaps(on) => self.small_caps = Some(on),
             Declaration::Length { property, value, unit } => {
                 let field = match property {
                     LengthProperty::MarginTop => &mut self.margin_top,
@@ -296,6 +345,8 @@ impl CssStyle {
                     LengthProperty::PaddingBottom => &mut self.padding_bottom,
                     LengthProperty::PaddingLeft => &mut self.padding_left,
                     LengthProperty::TextIndent => &mut self.text_indent,
+                    LengthProperty::FontSize => &mut self.font_size,
+                    LengthProperty::LineHeight => &mut self.line_height,
                 };
                 *field = Some(CssLength { value, unit });
             }
@@ -314,6 +365,8 @@ enum LengthProperty {
     PaddingBottom,
     PaddingLeft,
     TextIndent,
+    FontSize,
+    LineHeight,
 }
 
 const MARGINS: [LengthProperty; 4] =
@@ -342,6 +395,7 @@ enum Declaration {
     WhiteSpace(WhiteSpace),
     BreakBefore(bool),
     BreakAfter(bool),
+    SmallCaps(bool),
 }
 
 impl Declaration {
@@ -472,6 +526,29 @@ fn parse_property(name: &[u8], value: &[u8], rules: CssRules, out: &mut dyn FnMu
             };
             out(Declaration::WhiteSpace(white_space));
         }
+        b"font-size" if rules.font_size => {
+            if let Some(size) = font_size(value) {
+                out(Declaration::length(LengthProperty::FontSize, size));
+            }
+        }
+        b"line-height" if rules.line_height && !is(value, "inherit") => {
+            let line_height = if is(value, "normal") || is(value, "initial") {
+                CssLength { value: 0.0, unit: CssUnit::Em }
+            } else {
+                let length = CssLength::parse(value);
+                // A number without a unit is a factor of the font size.
+                let bare = value.last().is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.');
+                if bare { CssLength { unit: CssUnit::Em, ..length } } else { length }
+            };
+            out(Declaration::length(LengthProperty::LineHeight, line_height));
+        }
+        b"font-variant" | b"font-variant-caps" if rules.small_caps => {
+            if ["small-caps", "all-small-caps", "petite-caps", "all-petite-caps"].iter().any(|caps| is(value, caps)) {
+                out(Declaration::SmallCaps(true));
+            } else if is(value, "normal") || is(value, "initial") {
+                out(Declaration::SmallCaps(false));
+            }
+        }
         b"break-before" | b"page-break-before" if rules.page_breaks => {
             if let Some(page) = page_break(value) {
                 out(Declaration::BreakBefore(page));
@@ -485,6 +562,34 @@ fn parse_property(name: &[u8], value: &[u8], rules: CssRules, out: &mut dyn FnMu
         _ => {}
     }
 }
+
+/// A `font-size`: the absolute keywords as `rem` (`medium` the body text), `smaller` and
+/// `larger` as `em`, a length as it is; `None` for `inherit` and what is no size.
+fn font_size(value: &[u8]) -> Option<CssLength> {
+    const KEYWORDS: [(&str, f32); 9] = [
+        ("xx-small", 0.6),
+        ("x-small", 0.75),
+        ("small", 0.89),
+        ("medium", 1.0),
+        ("initial", 1.0),
+        ("large", 1.2),
+        ("x-large", 1.5),
+        ("xx-large", 2.0),
+        ("xxx-large", 3.0),
+    ];
+    if let Some((_, rem)) = KEYWORDS.iter().find(|(keyword, _)| is(value, keyword)) {
+        return Some(CssLength { value: *rem, unit: CssUnit::Rem });
+    }
+    if is(value, "smaller") || is(value, "larger") {
+        let factor = if is(value, "smaller") { SMALLER } else { 1.2 };
+        return Some(CssLength { value: factor, unit: CssUnit::Em });
+    }
+    let length = CssLength::parse(value);
+    (length.value > 0.0).then_some(length)
+}
+
+/// `font-size: smaller`, and the size of `small`, `sub` and `sup`.
+pub const SMALLER: f32 = 0.83;
 
 fn display(value: &[u8], rules: CssRules) -> Display {
     const INLINE: [&str; 6] = ["inline", "inline-block", "inline-flex", "inline-grid", "inline-table", "contents"];
@@ -1124,8 +1229,7 @@ mod tests {
     use super::*;
 
     /// Every rule off: the styles of parser version 1.
-    const RULES_OFF: CssRules =
-        CssRules { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false };
+    const RULES_OFF: CssRules = CssRules::NONE;
 
     fn px(value: f32) -> Option<CssLength> {
         Some(CssLength { value, unit: CssUnit::Pixels })
@@ -1293,6 +1397,35 @@ mod tests {
         rules.display = false;
         assert_eq!(CssStyle::parse_inline(b"display: inline", rules).display, Some(Display::Default));
         assert_eq!(CssStyle::parse_inline(b"display: NONE", rules).display, Some(Display::Hidden));
+    }
+
+    #[test]
+    fn the_sizes_of_version_3() {
+        let all = CssRules { font_size: true, line_height: true, small_caps: true, ..CssRules::CURRENT };
+        let parse = |css: &str| CssStyle::parse_inline(css.as_bytes(), all);
+        let length = |value, unit| Some(CssLength { value, unit });
+        assert_eq!(parse("font-size: 1.2em").font_size, length(1.2, CssUnit::Em));
+        assert_eq!(parse("font-size: X-Large").font_size, length(1.5, CssUnit::Rem));
+        assert_eq!(parse("font-size: smaller").font_size, length(SMALLER, CssUnit::Em));
+        assert_eq!(parse("font-size: 10pt").font_size, length(10.0, CssUnit::Points));
+        for nothing in ["inherit", "0", "-1em", "big"] {
+            assert_eq!(parse(&format!("font-size: {nothing}")).font_size, None, "{nothing}");
+        }
+        assert_eq!(parse("line-height: 1.5").line_height, length(1.5, CssUnit::Em));
+        assert_eq!(parse("line-height: 150%").line_height, length(150.0, CssUnit::Percent));
+        assert_eq!(parse("line-height: 24px").line_height, length(24.0, CssUnit::Pixels));
+        assert_eq!(parse("line-height: normal").line_height, length(0.0, CssUnit::Em));
+        assert_eq!(parse("line-height: inherit").line_height, None);
+        assert_eq!(parse("font-variant: small-caps").small_caps, Some(true));
+        assert_eq!(parse("font-variant-caps: all-small-caps").small_caps, Some(true));
+        assert_eq!(parse("font-variant: normal").small_caps, Some(false));
+        assert_eq!(parse("font-variant: oldstyle-nums").small_caps, None);
+        // Version 2 read none of them, and a rule of them only is not kept.
+        let old =
+            CssStyle::parse_inline(b"font-size: 2em; line-height: 2; font-variant: small-caps", CssRules::CURRENT);
+        assert_eq!((old.font_size, old.line_height, old.small_caps), (None, None, None));
+        assert!(sheet(CssRules::CURRENT, "p { font-size: 2em }").is_empty());
+        assert!(!sheet(all, "p { font-size: 2em }").is_empty());
     }
 
     #[test]
