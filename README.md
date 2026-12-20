@@ -48,9 +48,8 @@ zip archives, finds the cover of a book and reads its title and author, and
   element a link points at, stay in the flow. `EventSource::select_note` reads one note alone
   (with `NoteEvents` of paperust-doc): the element of the id (or of an `<a name>`) in its
   document (an element of the text, often the number in front of a note, to the end of the block
-  around it), the FB2 section (from the position of
-  its `NoteStart` if given, the decoded text before it skipped unread), the Markdown definition.
-  Footnotes at the bottom of a page are not laid out.
+  around it), the FB2 section (from the position of its `NoteStart` if given, the decoded text
+  before it skipped unread: `Format::seeks_notes`), the Markdown definition. Footnotes at the bottom of a page are not laid out.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
   (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read
   one after the other, each from a new page (`PageBreak` between them; every document is a part of

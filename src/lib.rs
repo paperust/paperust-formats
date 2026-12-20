@@ -81,6 +81,14 @@ impl Format {
     pub fn has_pictures(self) -> bool {
         matches!(self, Format::Fb2 | Format::Epub)
     }
+
+    /// [`paperust_doc::EventSource::select_note`] of this format starts reading at the position
+    /// it is given: FB2, whose notes are at the end of one long file, so that an index of where
+    /// the notes are saves reading the book to them. The others read the note's file from its
+    /// start, which is short (EPUB, HTML) or the note is near (Markdown).
+    pub fn seeks_notes(self) -> bool {
+        self == Format::Fb2
+    }
 }
 
 /// What a file on the card is to the reader.
@@ -387,6 +395,9 @@ mod tests {
         assert_eq!(Format::of_name("Роман.EPUB"), Some(Format::Epub));
         assert_eq!(Format::of_name("cover.jpg"), None);
         assert_eq!(Format::of_name("noextension"), None);
+        let seeking =
+            [Format::Text, Format::Markdown, Format::Fb2, Format::Html, Format::Epub].map(Format::seeks_notes);
+        assert_eq!(seeking, [false, false, true, false, false]);
     }
 
     #[test]
