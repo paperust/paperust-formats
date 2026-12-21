@@ -55,7 +55,11 @@ pub use zip::{Entries, Lookups, ZipArchive, ZipEntry, ZipEntryReader, ZipLimits}
 /// Version 5: links ([`CssRules::links`]): `LinkStart` and `LinkEnd` around the words of the
 /// links of EPUB, HTML, FB2 and Markdown that are not references to notes, and a `Target` for
 /// every element with an id and every Markdown heading. The positions are those of version 4.
-pub const PARSER_VERSION: u32 = 5;
+///
+/// Version 6: tables ([`CssRules::tables`]): the rows and cells of HTML, EPUB and FB2 tables
+/// between `TableStart` and `TableEnd` (an HTML table was `[Table omitted]`, an FB2 table its
+/// loose text). The positions are those of version 5.
+pub const PARSER_VERSION: u32 = 6;
 
 /// Formats the reader can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

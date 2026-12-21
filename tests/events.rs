@@ -227,13 +227,13 @@ fn fb2_digests(rules: CssRules) -> Vec<(String, u64)> {
 
 /// The events of parser version 6: those of version 5 but for the books of [`FB2_TABLES`].
 #[test]
-fn fb2_events_of_version_6_keep_their_digests() {
-    assert_digests(&fb2_digests(CssRules::VERSION_6), &with_changes(FB2, &[FB2_NOTES, FB2_LINKS, FB2_TABLES]));
+fn fb2_events_keep_their_digests() {
+    assert_digests(&fb2_digests(CssRules::CURRENT), &with_changes(FB2, &[FB2_NOTES, FB2_LINKS, FB2_TABLES]));
 }
 
 /// The events of parser version 5: those of version 4 but for the books of [`FB2_LINKS`].
 #[test]
-fn fb2_events_keep_their_digests() {
+fn fb2_events_of_version_5_keep_their_digests() {
     assert_digests(&fb2_digests(CssRules::VERSION_5), &with_changes(FB2, &[FB2_NOTES, FB2_LINKS]));
 }
 
@@ -274,16 +274,16 @@ fn html_digests(rules: CssRules) -> Vec<(String, u64)> {
 
 /// The events of parser version 6: those of version 5 but for the books of [`HTML_TABLES`].
 #[test]
-fn html_and_epub_events_of_version_6_keep_their_digests() {
+fn html_and_epub_events_keep_their_digests() {
     assert_digests(
-        &html_digests(CssRules::VERSION_6),
+        &html_digests(CssRules::CURRENT),
         &with_changes(HTML, &[HTML_SIZES, HTML_NOTES, HTML_LINKS, HTML_TABLES]),
     );
 }
 
 /// The events of parser version 5: those of version 4 but for the books of [`HTML_LINKS`].
 #[test]
-fn html_and_epub_events_keep_their_digests() {
+fn html_and_epub_events_of_version_5_keep_their_digests() {
     assert_digests(&html_digests(CssRules::VERSION_5), &with_changes(HTML, &[HTML_SIZES, HTML_NOTES, HTML_LINKS]));
 }
 

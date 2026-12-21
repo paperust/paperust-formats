@@ -34,8 +34,8 @@ zip archives, finds the cover of a book and reads its title and author, and
 - `PARSER_VERSION` changes whenever a parser gives different events (and so different pages)
   for the same book; a page cache keys on it together with the settings of its layout. Version 2
   brought the style sheet support below, version 3 its sizes (`font-size`, `line-height`, small
-  capitals), version 4 notes, version 5 links (below); the decoded streams, and so the
-  positions, stayed.
+  capitals), version 4 notes, version 5 links, version 6 tables (below); the decoded streams,
+  and so the positions, stayed.
 - Notes (`CssRules::notes`, in every format that has them): a reference to a note is followed by
   `NoteRef` (spine and id of its target): an EPUB `epub:type="noteref"` (or `role="doc-noteref"`)
   link, any link within the book whose words are all raised (`sup`) marks of notes (`12`, `[3]`,
@@ -145,8 +145,7 @@ zip archives, finds the cover of a book and reads its title and author, and
   after a change of style (`note<sup>12</sup>`, `<b>bold</b>er`), which goes on as one word.
   `CssRules` turns each part off (`BookEvents::set_css_rules`, also read by FB2 and Markdown for
   `notes`, `links` and `tables`; `CssRules::NONE` every part off, `VERSION_2` to `VERSION_5`
-  the parts of those versions, `VERSION_6` every part on, `CURRENT` (`VERSION_5`) all but
-  tables).
+  the parts of those versions, `CURRENT` (`VERSION_6`) every part on).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and
