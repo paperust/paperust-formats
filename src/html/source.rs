@@ -535,6 +535,11 @@ impl Queue {
         self.len = (self.len + 1).min(READY_SIZE as u8);
     }
 
+    /// A block start is queued and not taken yet.
+    fn has_block(&self) -> bool {
+        self.items[usize::from(self.next)..usize::from(self.len)].iter().any(|ready| matches!(ready, Ready::BlockStart))
+    }
+
     fn push_block(&mut self, block: Block, at: u64) {
         debug_assert!(
             !self.items[usize::from(self.next)..usize::from(self.len)]
@@ -668,6 +673,9 @@ pub struct HtmlSource {
     /// The end of an element that is empty (`<br/>`) comes in the step after its start; whether
     /// its tag is that of a block.
     empty_end: Option<bool>,
+    /// The end tag of a table read with elements still open in it: how many of them are left to
+    /// end, one a step, before the table, and whether its tag names a block.
+    table_end: Option<(i32, bool)>,
     /// The parts of the style sheet support in use ([`HtmlSource::set_css_rules`]).
     css_rules: CssRules,
     /// The open elements as selectors with an ancestor see them, while the style sheet has such
@@ -873,6 +881,7 @@ impl HtmlSource {
             style_sheet: None,
             picture: None,
             empty_end: None,
+            table_end: None,
             css_rules: CssRules::CURRENT,
             ancestors: Vec::new(),
             depth: 0,
@@ -1828,7 +1837,15 @@ impl HtmlSource {
         while self.line_heights.last().is_some_and(|(depth, _)| *depth >= self.depth) {
             self.line_heights.pop();
         }
-        if block && !break_after && !self.block_words && self.block_align != Align::Default && !self.table_started {
+        // (Not after a block this end started: the end of a table inside a heading before the
+        // rows of the table around it.)
+        if block
+            && !break_after
+            && !self.block_words
+            && self.block_align != Align::Default
+            && !self.table_started
+            && !self.ready.has_block()
+        {
             // An empty block takes the reader's alignment again; its insets stay.
             (self.block_align, self.block_role) = (Align::Default, Role::Paragraph);
             let block = Block::new(Role::Paragraph, Align::Default)
@@ -2140,6 +2157,7 @@ impl HtmlSource {
         (self.href_depth, self.link_end_pending) = (NO_DEPTH, false);
         (self.table_depth, self.row_depth, self.cell_depth, self.head_depth) = (NO_DEPTH, NO_DEPTH, NO_DEPTH, NO_DEPTH);
         (self.row_open, self.table_started, self.inner_table_depth) = (false, false, NO_DEPTH);
+        self.table_end = None;
         self.spine = spine;
         if let Some(images) = self.images.as_mut() {
             images.start_part();
@@ -2234,6 +2252,14 @@ impl HtmlSource {
     fn step(&mut self, should_abort: &mut dyn FnMut() -> bool) -> io::Result<()> {
         if self.picture.is_some() {
             return self.picture_step(should_abort);
+        }
+        if let Some((open, block_tag)) = self.table_end.take() {
+            let at = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
+            if open > 0 {
+                self.table_end = Some((open - 1, block_tag));
+            }
+            self.on_end(open > 0 || block_tag, at);
+            return Ok(());
         }
         if let Some(block_tag) = self.empty_end.take() {
             let at = self.base + self.reader.as_ref().map_or(0, Reader::buffer_position);
@@ -2366,16 +2392,16 @@ impl HtmlSource {
                 Xml::End(element) => {
                     let name = element.name();
                     let name = name.as_ref().as_bytes();
-                    if name.eq_ignore_ascii_case(b"table") {
+                    let table =
+                        if self.inner_table_depth != NO_DEPTH { self.inner_table_depth } else { self.table_depth };
+                    if name.eq_ignore_ascii_case(b"table") && table != NO_DEPTH && self.depth > table + 1 {
                         // The end of a table ends what is still open in it (cells, rows,
-                        // paragraphs left unclosed), then the table.
-                        let table =
-                            if self.inner_table_depth != NO_DEPTH { self.inner_table_depth } else { self.table_depth };
-                        while table != NO_DEPTH && self.depth > table + 1 {
-                            self.on_end(true, at);
-                        }
+                        // paragraphs left unclosed), one element a step, then the table.
+                        self.table_end = Some((self.depth - table - 2, is_block_tag(name)));
+                        self.on_end(true, at);
+                    } else {
+                        self.on_end(is_block_tag(name), at);
                     }
-                    self.on_end(is_block_tag(name), at);
                 }
                 Xml::Empty(element) => {
                     self.on_start(&element, at);
@@ -3281,6 +3307,14 @@ mod tests {
                 "x",
             ]
         );
+    }
+
+    #[test]
+    fn the_end_of_a_table_inside_a_heading_starts_one_block() {
+        // Found by fuzzing: the end of the heading ends the inner table, which starts a block,
+        // and the heading's end started another in the same step.
+        let shown = tabled("tables-8", "<table><h1><table></h1>", CssRules::VERSION_6);
+        assert_eq!(shown, ["<Heading(1) Center>", "<Heading(1) Center>", "<Heading(1) Center>"]);
     }
 
     #[test]
