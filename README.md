@@ -64,6 +64,19 @@ zip archives, finds the cover of a book and reads its title and author, and
   Markdown heading, by the anchor GitHub gives it from the heading's text as it shows (no
   emphasis markers, a link's text without its URL; lower case, spaces as hyphens, punctuation
   left out; a second heading of the same anchor gets `-1`, a third `-2`). A note read alone has neither.
+- Tables (`CssRules::tables`, parser version 6): a table is its rows of cells between
+  `TableStart` and `TableEnd` (`RowStart`, `CellStart` with its `colspan`, `rowspan` and whether
+  it is a header, `CellEnd`, `RowEnd`), in HTML and EPUB (`table`, `tr`, `td`, `th`; a cell of
+  `thead` a header; `th` bold) and FB2 (`table`, `tr`, `td`, `th`; `colspan`, `rowspan`). Spans
+  are numbers of at most 64 columns and 1000 rows; a cell outside a row starts one. A cell holds
+  runs and markers only: a paragraph, a heading (bold, no chapter) or a `<br>` inside it starts a
+  line of the cell (`LineBreak`), a picture is its `[Image]` placeholder in HTML and left out in
+  FB2, a table inside a cell is lines (its rows) and words (its cells) of that cell, and words
+  between the cells of a row go to the next cell. An HTML `caption` before the first row is a
+  centred block before the table; a table without rows makes no events. A table open at the end
+  of its document ends there. Markdown pipe tables are not read (their lines stay text): telling
+  a table from text needs the line after its header line, which the line reader does not keep.
+  Off, the events of version 5: an HTML table is `[Table omitted]` and an FB2 table its text.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
   (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read
   one after the other, each from a new page (`PageBreak` between them; every document is a part of
@@ -100,7 +113,7 @@ zip archives, finds the cover of a book and reads its title and author, and
   256 elements and texts, and around each picture.
 - HTML and XHTML (`HtmlSource`, also the source of the documents of EPUB), with the HTML rules and
   `LongBlocks::MarkAtSoftBreak`: block and inline elements, lists, `pre`, hidden elements and tables
-  left out (a table becomes the `Marker` `[Table omitted]`, a picture that cannot be shown
+  left out (a table becomes the `Marker` `[Table omitted]` with `CssRules::tables` off, a picture that cannot be shown
   `[Image]`), pictures between blocks, margins and paddings as block `Insets` and `SpaceBelow`,
   `<br>` as `LineBreak`; a whole `.html` file takes its headings as chapters. `should_abort` is
   polled every 256 elements and texts, after each 4 KiB of skipped text, and around each picture.
@@ -131,8 +144,9 @@ zip archives, finds the cover of a book and reads its title and author, and
   `InlineStyle::small_caps`; the `font` shorthand is not read), and `glue` for the part of a word
   after a change of style (`note<sup>12</sup>`, `<b>bold</b>er`), which goes on as one word.
   `CssRules` turns each part off (`BookEvents::set_css_rules`, also read by FB2 and Markdown for
-  `notes` and `links`; `CssRules::NONE` every part off, `VERSION_2`, `VERSION_3` and
-  `VERSION_4` the parts of those versions, `CURRENT` (`VERSION_5`) every part on).
+  `notes`, `links` and `tables`; `CssRules::NONE` every part off, `VERSION_2` to `VERSION_5`
+  the parts of those versions, `VERSION_6` every part on, `CURRENT` (`VERSION_5`) all but
+  tables).
 - Markdown (`MarkdownSource`), with the rule `LongBlocks::KeepLastLine` (a paragraph of more than
   512 words is laid out by its complete lines at the end of each line of the file). Headers
   (centred, bold, and chapters with their words as titles), bold, italic, lists, block quotes and
@@ -306,13 +320,15 @@ through git's environment variables; then `nix develop -c just check` runs offli
   (also inside archives), and generated ones that reach the corners of each format: 45 texts
   (paragraphs around the 512-word window, Arabic, CJK, legacy encodings, long runs, broken UTF-8,
   random mixtures), 66 Markdown texts (headings, lists, quotes, code, rules, pictures, emphasis
-  glued to words, long words and lines, CRLF, footnotes, links to headings, random mixtures), 82
+  glued to words, long words and lines, CRLF, footnotes, links to headings, random mixtures), 84
   FB2 books (every
   element, sections and titles in every arrangement, pictures in and between paragraphs,
-  references, notes, links, CDATA, broken markup, Windows-1251, Arabic, random mixtures; five
-  also from an archive) and 67 HTML documents, each also as a one-document EPUB, with twelve EPUB
+  references, notes, links, tables of every kind and one past the bounds of the paginator, CDATA,
+  broken markup, Windows-1251, Arabic, random mixtures; five also from an archive) and 69 HTML
+  documents (the same tables among them), each also as a one-document EPUB, with thirteen EPUB
   books of many documents (missing documents, table of contents fragments, footnotes, notes in
-  other documents, links within and between documents and out of the book, style sheets,
+  other documents, links within and between documents and out of the book, notes and links in
+  the cells of a table, style sheets,
   pictures of every kind, random books, a style sheet with every selector and property read; four
   documents also from an archive).
 - `tests/events.rs` keeps a digest of the events of each of these books: every event with its
@@ -323,7 +339,7 @@ through git's environment variables; then `nix develop -c just check` runs offli
   not blessed, a change that alters them updates them by hand, with the reason. Each format is
   read with the current rules and with those of the version before (the tables of the changes of
   each version list the books it changed: version 4 those with notes, version 5 those with links,
-  ids or headings), HTML and EPUB also with those of version 2 and 3.
+  ids or headings, version 6 those with tables), HTML and EPUB also with those of version 2 and 3.
 
 The pages of these books, laid out with the reader font, are kept by the page tests of
 paperust-app (`crates/paperust-app/tests`): the page snapshots of the reference books and the

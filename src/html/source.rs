@@ -8,8 +8,10 @@
 //!   that has no words yet takes the style of the next instead ([`Rules::html_blocks`]);
 //! - headings are bold and centred; `b`, `strong` are bold; `i`, `em`, `code`, `tt`, `kbd`,
 //!   `samp` are italic; list items get `•` or `1.` in front ([`Event::Marker`]);
-//! - `head`, tables, hidden elements, page-break markers and hidden anchors are left out; a
-//!   table becomes `[Table omitted]`;
+//! - `head`, hidden elements, page-break markers and hidden anchors are left out; a table is
+//!   its rows of cells ([`CssRules::tables`]: a block or a `br` inside a cell a line of it, a
+//!   picture its placeholder, a table inside a cell its lines and words, a `caption` before the
+//!   rows a centred block), or, with that rule off, `[Table omitted]`;
 //! - pictures of an EPUB document, with an [`ImageSink`], become [`Event::Image`]: the paragraph
 //!   before the picture is laid out to its end and goes on after it. Pictures smaller than 20
 //!   pixels and of unknown types are left out; one that cannot be read shows as `[Image]` or
@@ -78,7 +80,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageSink, InlineStyle, Insets, Link, Located,
+    Align, Baseline, Block, Cell, Direction, Event, EventSource, Image, ImageSink, InlineStyle, Insets, Link, Located,
     MAX_RUN_BYTES, NoteId, Picture, PictureBytes, Progress, Role, SourcePos,
 };
 use paperust_text::normalize_nfc;
@@ -121,6 +123,9 @@ const MAX_SRC_BYTES: usize = 1024;
 /// Most ids of one document that the table of contents points at which the source follows, so
 /// that an [`Event::Anchor`] index fits in its queue.
 const MAX_WANTED_IDS: usize = u16::MAX as usize;
+/// Most columns and rows a cell of a table spans, as its `colspan` and `rowspan` say.
+pub(crate) const MAX_COLSPAN: u16 = 64;
+pub(crate) const MAX_ROWSPAN: u16 = 1000;
 /// Longest `class` and `style` attribute looked at.
 const MAX_CLASS_BYTES: usize = 1024;
 const MAX_STYLE_BYTES: usize = 4096;
@@ -144,6 +149,8 @@ const HEADER_TAGS: [&[u8]; 6] = [b"h1", b"h2", b"h3", b"h4", b"h5", b"h6"];
 const BLOCK_TAGS: [&[u8]; 9] =
     [b"p", b"li", b"div", b"br", b"blockquote", b"question", b"answer", b"quotation", b"pre"];
 const BOLD_TAGS: [&[u8]; 2] = [b"b", b"strong"];
+/// The elements of a table that make its rows and cells ([`CssRules::tables`]).
+const TABLE_TAGS: [&[u8]; 7] = [b"table", b"thead", b"tbody", b"tfoot", b"tr", b"td", b"th"];
 /// Monospace tags are italic: there is no monospace font.
 const ITALIC_TAGS: [&[u8]; 6] = [b"i", b"em", b"code", b"tt", b"kbd", b"samp"];
 
@@ -247,6 +254,9 @@ struct Attributes<'a> {
     class: &'a [u8],
     /// With its references expanded, at most [`MAX_STYLE_BYTES`].
     style: Cow<'a, [u8]>,
+    /// The columns and rows a cell of a table spans; 0 when not given.
+    colspan: u16,
+    rowspan: u16,
 }
 
 /// A value cut to `limit` bytes, at the start of a character that the limit would split.
@@ -256,6 +266,12 @@ fn cut_value(value: &[u8], limit: usize) -> &[u8] {
         cut -= 1;
     }
     &value[..cut]
+}
+
+/// The number of a `colspan` or `rowspan`, its leading digits, at most `limit`; 0 for none.
+pub(crate) fn span_value(value: &[u8], limit: u16) -> u16 {
+    let digits = value.trim_ascii_start().iter().take_while(|byte| byte.is_ascii_digit());
+    digits.fold(0u16, |number, digit| number.saturating_mul(10).saturating_add(u16::from(digit - b'0'))).min(limit)
 }
 
 fn read_attributes<'a>(element: &'a BytesStart) -> Attributes<'a> {
@@ -295,6 +311,8 @@ fn read_attributes<'a>(element: &'a BytesStart) -> Attributes<'a> {
             b"class" => found.class = &value[..value.len().min(MAX_CLASS_BYTES)],
             b"style" if value.contains(&b'&') => found.style = Cow::Owned(attribute_text(value, MAX_STYLE_BYTES)),
             b"style" => found.style = Cow::Borrowed(cut_value(value, MAX_STYLE_BYTES)),
+            b"colspan" => found.colspan = span_value(value, MAX_COLSPAN),
+            b"rowspan" => found.rowspan = span_value(value, MAX_ROWSPAN),
             _ => {}
         }
     }
@@ -471,13 +489,21 @@ enum Ready {
     LinkEnd,
     /// The element with the id `HtmlSource::target_id`.
     Target,
+    TableStart,
+    RowStart,
+    /// The cell `HtmlSource::cell`.
+    CellStart,
+    CellEnd,
+    RowEnd,
+    TableEnd,
 }
 
 /// The most events one step makes: a picture's placeholder after the first word of a heading
 /// ends the word (its chapter, its title, its run, the end of a link it ends), opens the
 /// placeholder's block with its direction, and adds its anchor, its target and its
-/// placeholder: nine; an `<a>` adds the end of a link before and its own start.
-const READY_SIZE: usize = 14;
+/// placeholder: nine; an `<a>` adds the end of a link before and its own start; a cell of a
+/// table ends the cell and the row before it and starts the table, a row and itself.
+const READY_SIZE: usize = 16;
 
 /// Events made by a step and not pulled yet, with their positions, in arrays that need no heap.
 /// A step comes only once the events of the one before are pulled, and makes at most one block
@@ -760,6 +786,22 @@ pub struct HtmlSource {
     link_end_pending: bool,
     /// The id of the `Target` waiting in the queue.
     target_id: Vec<u8>,
+
+    /// The table being read ([`CssRules::tables`]): the depth of its element, of the row open
+    /// (an open row of no element of its own, for a cell outside a row, at [`NO_DEPTH`] with
+    /// `row_open`), of the cell open and of the `thead` open, or [`NO_DEPTH`].
+    table_depth: i32,
+    row_depth: i32,
+    row_open: bool,
+    cell_depth: i32,
+    head_depth: i32,
+    /// The events of the table started: its first row or cell came. Before it, a `caption` is a
+    /// block of its own.
+    table_started: bool,
+    /// The depth of a table inside a cell, whose rows and cells are lines and words of the cell.
+    inner_table_depth: i32,
+    /// The cell of the `CellStart` waiting in the queue.
+    cell: Cell,
 }
 
 /// A link that may refer to a note: one with a fragment, inside the book.
@@ -820,6 +862,14 @@ impl HtmlSource {
             href: Vec::new(),
             link_end_pending: false,
             target_id: Vec::new(),
+            table_depth: NO_DEPTH,
+            row_depth: NO_DEPTH,
+            row_open: false,
+            cell_depth: NO_DEPTH,
+            head_depth: NO_DEPTH,
+            table_started: false,
+            inner_table_depth: NO_DEPTH,
+            cell: Cell::DATA,
             style_sheet: None,
             picture: None,
             empty_end: None,
@@ -1091,6 +1141,14 @@ impl HtmlSource {
     fn start_new_block(&mut self, align: Align, role: Role, line_break: bool, at: u64) {
         self.flush_word();
         self.glue_next = false;
+        if self.table_started {
+            // No block opens in a table: in a cell a block is a new line of the cell.
+            if self.block_words && self.cell_depth != NO_DEPTH {
+                self.push(Ready::LineBreak, at);
+            }
+            (self.block_words, self.break_pending) = (false, false);
+            return;
+        }
         if self.block_words {
             if line_break {
                 self.push(Ready::LineBreak, at);
@@ -1236,7 +1294,7 @@ impl HtmlSource {
             || (name == b"a" && attributes.aria_hidden)
             || (name == b"img" && !attributes.src.is_empty() && !attributes.src_supported);
         if name == b"img" && !skip {
-            if !attributes.src.is_empty() && self.images.is_some() && self.is_epub {
+            if !attributes.src.is_empty() && self.images.is_some() && self.is_epub && !self.table_started {
                 // Converted in a step of its own, which a request to stop can interrupt.
                 let Attributes { src, src_overlong, alt, id, .. } = attributes;
                 let id = id.to_vec();
@@ -1247,7 +1305,7 @@ impl HtmlSource {
             self.depth += 1;
             return;
         }
-        if name == b"table" && !attributes.hidden {
+        if name == b"table" && !attributes.hidden && !rules.tables {
             self.flush_word();
             self.mark_id(attributes.id, at);
             self.start_new_block(Align::Center, Role::Paragraph, false, at);
@@ -1316,7 +1374,8 @@ impl HtmlSource {
             Some(Emphasis::Inherit) => parent,
             None => parent || tag_default,
         };
-        let bold = resolve(BOLD_TAGS.contains(&name) || is_header, parent_bold, css.bold);
+        let header_cell = rules.tables && name == b"th";
+        let bold = resolve(BOLD_TAGS.contains(&name) || is_header || header_cell, parent_bold, css.bold);
         let italic = resolve(ITALIC_TAGS.contains(&name), parent_italic, css.italic);
         Self::set_bit(&mut self.bold_at, depth + 1, bold);
         Self::set_bit(&mut self.italic_at, depth + 1, italic);
@@ -1374,8 +1433,17 @@ impl HtmlSource {
         }
 
         // A block or not: the tag says, unless `display` does; `br` and `pre` are themselves.
-        let tag_block = is_block_tag(name);
+        // The parts of a table are none: the table has rows and cells.
+        let table_part = rules.tables && TABLE_TAGS.contains(&name);
+        let caption = rules.tables
+            && name == b"caption"
+            && self.table_depth != NO_DEPTH
+            && !self.table_started
+            && self.inner_table_depth == NO_DEPTH;
+        let tag_block = is_block_tag(name) || caption;
         let block = match css.display {
+            _ if table_part => false,
+            _ if caption => true,
             _ if name == b"br" || name == b"pre" => true,
             Some(Display::Block) => true,
             Some(Display::Inline) => false,
@@ -1415,7 +1483,7 @@ impl HtmlSource {
             let level = name.get(1).map_or(1, |digit| digit - b'0');
             self.start_new_block(accumulated.alignment, Role::Heading(level), false, at);
             self.apply_box(accumulated, collapse_vertical);
-            if self.header_sections && self.header_depth == NO_DEPTH {
+            if self.header_sections && self.header_depth == NO_DEPTH && !self.table_started {
                 self.header_depth = depth;
                 self.title = Title::Waiting { naming: true };
             }
@@ -1442,7 +1510,9 @@ impl HtmlSource {
                 b"blockquote" | b"quotation" => Role::Quote,
                 _ => Role::Paragraph,
             };
-            self.start_new_block(accumulated.alignment, role, false, at);
+            // A caption is centred unless its style says otherwise.
+            let align = if caption && !own_box.alignment_defined { Align::Center } else { accumulated.alignment };
+            self.start_new_block(align, role, false, at);
             self.apply_box(accumulated, collapse_vertical);
             if name == b"li"
                 && let Some((_, ordered, counter)) = self.lists.last_mut()
@@ -1454,6 +1524,9 @@ impl HtmlSource {
         }
         if name == b"ul" || name == b"ol" {
             self.lists.push((depth, name == b"ol", 0));
+        }
+        if table_part {
+            self.start_table_part(name, &attributes, depth, at);
         }
         // The id takes the page of the element's first content, which can come after a page break.
         self.defer_anchor(attributes.id, at);
@@ -1471,6 +1544,97 @@ impl HtmlSource {
             self.start_href(attributes.href, at);
         }
         self.depth += 1;
+    }
+
+    /// An element of a table ([`TABLE_TAGS`]) at `depth` starts: the table, a row, a cell. A
+    /// table inside a cell is read as lines and words of that cell: its rows start new lines.
+    fn start_table_part(&mut self, name: &[u8], attributes: &Attributes, depth: i32, at: u64) {
+        let inner = self.inner_table_depth != NO_DEPTH;
+        match name {
+            b"table" if self.table_depth == NO_DEPTH => {
+                self.flush_word();
+                (self.table_depth, self.table_started, self.head_depth) = (depth, false, NO_DEPTH);
+            }
+            b"table" if !inner => {
+                self.inner_table_depth = depth;
+                self.start_new_block(self.block_align, self.block_role, true, at);
+            }
+            b"tr" if inner => self.start_new_block(self.block_align, self.block_role, true, at),
+            b"td" | b"th" if inner => self.flush_word(),
+            _ if inner || self.table_depth == NO_DEPTH => {}
+            b"thead" => self.head_depth = depth,
+            b"tr" => {
+                self.flush_word();
+                self.start_table_events(at);
+                self.end_table_row(at);
+                self.push(Ready::RowStart, at);
+                (self.row_depth, self.row_open) = (depth, true);
+            }
+            b"td" | b"th" => {
+                self.flush_word();
+                self.start_table_events(at);
+                self.end_table_cell(at);
+                if !self.row_open {
+                    self.push(Ready::RowStart, at);
+                    (self.row_depth, self.row_open) = (NO_DEPTH, true);
+                }
+                let header = name == b"th" || self.head_depth != NO_DEPTH;
+                self.cell = Cell { header, ..Cell::DATA }.spanning(attributes.colspan, attributes.rowspan);
+                self.push(Ready::CellStart, at);
+                self.cell_depth = depth;
+                (self.block_words, self.glue_next, self.word_glued) = (false, false, false);
+            }
+            _ => {}
+        }
+    }
+
+    /// The first row or cell of the table: its events start, and the block before it ends.
+    fn start_table_events(&mut self, at: u64) {
+        if self.table_started {
+            return;
+        }
+        self.flush_word();
+        if matches!(self.title, Title::Waiting { .. }) {
+            // A heading whose block ended without a word has no chapter.
+            self.title = Title::None;
+        }
+        self.push(Ready::TableStart, at);
+        self.table_started = true;
+        self.block_words = false;
+        self.current_box = BoxStyle::default();
+    }
+
+    /// The cell open ends.
+    fn end_table_cell(&mut self, at: u64) {
+        if self.cell_depth == NO_DEPTH {
+            return;
+        }
+        self.flush_word();
+        self.push(Ready::CellEnd, at);
+        (self.cell_depth, self.block_words, self.glue_next) = (NO_DEPTH, false, false);
+    }
+
+    /// The row open ends, with its cell.
+    fn end_table_row(&mut self, at: u64) {
+        self.end_table_cell(at);
+        if self.row_open {
+            self.push(Ready::RowEnd, at);
+            (self.row_depth, self.row_open) = (NO_DEPTH, false);
+        }
+    }
+
+    /// The table ends, with its row and cell; the text after it starts a block of its own.
+    fn end_table(&mut self, at: u64) {
+        if self.table_depth == NO_DEPTH {
+            return;
+        }
+        self.end_table_row(at);
+        if self.table_started {
+            self.push(Ready::TableEnd, at);
+        }
+        (self.table_depth, self.head_depth, self.inner_table_depth) = (NO_DEPTH, NO_DEPTH, NO_DEPTH);
+        (self.table_started, self.block_words) = (false, false);
+        self.current_box = BoxStyle::default();
     }
 
     /// A link ([`CssRules::links`]): within the book to the element of an id in a document of the
@@ -1638,6 +1802,20 @@ impl HtmlSource {
         if self.note_until_depth == self.depth {
             self.end_note(at);
         }
+        if self.table_depth != NO_DEPTH {
+            if self.inner_table_depth == self.depth {
+                self.inner_table_depth = NO_DEPTH;
+                self.start_new_block(self.block_align, self.block_role, true, at);
+            } else if self.cell_depth == self.depth {
+                self.end_table_cell(at);
+            } else if self.row_depth == self.depth {
+                self.end_table_row(at);
+            } else if self.head_depth == self.depth {
+                self.head_depth = NO_DEPTH;
+            } else if self.table_depth == self.depth {
+                self.end_table(at);
+            }
+        }
         let break_after = Self::bit(self.break_after_at, self.depth);
         // The indent of the element ends with it, also for the empty block below, and so do its
         // size and line height.
@@ -1650,7 +1828,7 @@ impl HtmlSource {
         while self.line_heights.last().is_some_and(|(depth, _)| *depth >= self.depth) {
             self.line_heights.pop();
         }
-        if block && !break_after && !self.block_words && self.block_align != Align::Default {
+        if block && !break_after && !self.block_words && self.block_align != Align::Default && !self.table_started {
             // An empty block takes the reader's alignment again; its insets stay.
             (self.block_align, self.block_role) = (Align::Default, Role::Paragraph);
             let block = Block::new(Role::Paragraph, Align::Default)
@@ -1673,7 +1851,7 @@ impl HtmlSource {
                 self.current_box = self.current_box.add_bottom(&ended);
             }
         }
-        if self.current_box.bottom_inset() != bottom {
+        if self.current_box.bottom_inset() != bottom && !self.table_started {
             self.push(Ready::SpaceBelow(self.current_box.bottom_inset()), at);
         }
         while self.lists.last().is_some_and(|(depth, ..)| *depth >= self.depth) {
@@ -1960,6 +2138,8 @@ impl HtmlSource {
         (self.block_words, self.block_align, self.block_role) = (false, Align::Default, Role::Paragraph);
         (self.link, self.glue_next) = (None, false);
         (self.href_depth, self.link_end_pending) = (NO_DEPTH, false);
+        (self.table_depth, self.row_depth, self.cell_depth, self.head_depth) = (NO_DEPTH, NO_DEPTH, NO_DEPTH, NO_DEPTH);
+        (self.row_open, self.table_started, self.inner_table_depth) = (false, false, NO_DEPTH);
         self.spine = spine;
         if let Some(images) = self.images.as_mut() {
             images.start_part();
@@ -1973,6 +2153,7 @@ impl HtmlSource {
     /// The end of the note being read: its last block, then the end of the book.
     fn end_note(&mut self, at: u64) {
         self.flush_word();
+        self.end_table(at);
         self.push(Ready::BlockEnd, at);
         self.push(Ready::NoteEnd, at);
         (self.note_until_depth, self.note_read) = (NO_DEPTH, true);
@@ -1998,8 +2179,9 @@ impl HtmlSource {
             return;
         }
         self.flush_word();
-        // A link open at the end of its document ends with it.
+        // A link open at the end of its document ends with it, and so does a table.
         self.end_href(at);
+        self.end_table(at);
         if let Title::Announced { naming: true } = self.title {
             self.push(Ready::TitleEnd, at);
         }
@@ -2304,6 +2486,12 @@ impl HtmlSource {
             }
             Ready::LinkEnd => Event::LinkEnd,
             Ready::Target => Event::Target(std::str::from_utf8(&self.target_id).unwrap_or_default()),
+            Ready::TableStart => Event::TableStart,
+            Ready::RowStart => Event::RowStart,
+            Ready::CellStart => Event::CellStart(self.cell),
+            Ready::CellEnd => Event::CellEnd,
+            Ready::RowEnd => Event::RowEnd,
+            Ready::TableEnd => Event::TableEnd,
         };
         // The book's language comes before its first document.
         let spine = if matches!(ready, Ready::Language) { 0 } else { self.spine_of_events() };
@@ -2936,6 +3124,156 @@ mod tests {
     fn bare(events: &[String]) -> Vec<&str> {
         let shown = events.iter().map(|event| event.split_once(':').map_or(event.as_str(), |(_, shown)| shown));
         shown.filter(|shown| !shown.starts_with("lang") && !matches!(*shown, "</>" | "<Paragraph Default>")).collect()
+    }
+
+    /// The events of a table, shown short: `<T>`, `<R>`, `<C>` (`<H>` a header, with its spans),
+    /// and their ends.
+    fn tabled(name: &str, body: &str, rules: CssRules) -> Vec<String> {
+        let events = styled(name, "", body, rules);
+        bare(&events)
+            .into_iter()
+            .map(|shown| match shown {
+                "TableStart" => "<T>".to_string(),
+                "TableEnd" => "</T>".to_string(),
+                "RowStart" => "<R>".to_string(),
+                "RowEnd" => "</R>".to_string(),
+                "CellEnd" => "</C>".to_string(),
+                "LineBreak" => "|".to_string(),
+                cell if cell.starts_with("CellStart") => {
+                    let header = cell.contains("header: true");
+                    let span = |key: &str| {
+                        let at = cell.find(key).unwrap() + key.len();
+                        cell[at..].split(|c: char| !c.is_ascii_digit()).next().unwrap().to_string()
+                    };
+                    let (colspan, rowspan) = (span("colspan: "), span("rowspan: "));
+                    let spans = if (colspan.as_str(), rowspan.as_str()) == ("1", "1") {
+                        String::new()
+                    } else {
+                        format!(" {colspan}x{rowspan}")
+                    };
+                    format!("<{}{spans}>", if header { "H" } else { "C" })
+                }
+                other => other.to_string(),
+            })
+            .filter(|shown| shown != "~")
+            .collect()
+    }
+
+    #[test]
+    fn tables_are_rows_of_cells() {
+        let body = "<p>before</p><table id=\"t\"><caption>The <b>caption</b></caption>\
+                    <thead><tr><th>Name</th><th colspan=\"2\">Size</th></tr></thead>\
+                    <tbody><tr><td rowspan=\"2\">a</td><td><p>one</p><p>two<br/>three</p></td><td>x</td></tr>\
+                    <tr><td>b <img src=\"p.png\" alt=\"pic\"/></td>\
+                    <td><table><tr><td>in</td><td>ner</td></tr><tr><td>rows</td></tr></table>end</td></tr></tbody>\
+                    </table>after";
+        let rules = CssRules::VERSION_6;
+        assert_eq!(
+            tabled("tables-1", body, rules),
+            [
+                "before",
+                "Target(\"t\")",
+                "<Paragraph Center>",
+                "The",
+                "**caption**",
+                "<T>",
+                "<R>",
+                "<H>",
+                "**Name**",
+                "</C>",
+                "<H 2x1>",
+                "**Size**",
+                "</C>",
+                "</R>",
+                "<R>",
+                "<C 1x2>",
+                "a",
+                "</C>",
+                "<C>",
+                "one",
+                "|",
+                "two",
+                "|",
+                "three",
+                "</C>",
+                "<C>",
+                "x",
+                "</C>",
+                "</R>",
+                "<R>",
+                "<C>",
+                "b",
+                "|",
+                "marker [Image: pic]",
+                "</C>",
+                "<C>",
+                "in",
+                "ner",
+                "|",
+                "rows",
+                "|",
+                "end",
+                "</C>",
+                "</R>",
+                "</T>",
+                "after",
+            ]
+        );
+        // Off, the events of version 5.
+        let old = tabled("tables-2", body, CssRules::VERSION_5);
+        assert!(old.contains(&"marker [Table omitted]".to_string()), "{old:?}");
+        assert!(!old.iter().any(|shown| shown.starts_with('<') && shown.len() <= 4 && shown != "</>"));
+    }
+
+    #[test]
+    fn notes_links_and_headings_in_cells() {
+        let body = "<table><tr><td><h2>Head</h2><a href=\"#n1\" epub:type=\"noteref\">1</a></td>\
+                    <td><a href=\"#x\">go</a> on</td></tr><tr>stray<td>c</td></tr></table>\
+                    <aside epub:type=\"footnote\" id=\"n1\">note</aside><p id=\"x\">x</p>";
+        let shown = tabled("tables-3", body, CssRules::VERSION_6);
+        assert_eq!(
+            shown,
+            [
+                "<T>",
+                "<R>",
+                "<C>",
+                "**Head**",
+                "1",
+                "NoteRef { spine: 0, id: \"n1\" }",
+                "</C>",
+                "<C>",
+                "LinkStart(Internal { spine: 0, id: \"x\" })",
+                "go",
+                "LinkEnd",
+                "on",
+                "</C>",
+                "</R>",
+                "<R>",
+                "stray",
+                "<C>",
+                "c",
+                "</C>",
+                "</R>",
+                "</T>",
+                "NoteStart(\"n1\")",
+                "NoteEnd",
+                "Target(\"x\")",
+                "x",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_cut_short_ends_with_its_document() {
+        let shown = tabled("tables-4", "<table><tr><td>a</td><td>b", CssRules::VERSION_6);
+        assert_eq!(shown, ["<T>", "<R>", "<C>", "a", "</C>", "<C>", "b", "</C>", "</R>", "</T>"]);
+        // A table without rows has no events; spans are numbers, at least one.
+        let shown = tabled(
+            "tables-5",
+            "<table><caption>c</caption></table><table><tr><td colspan=\"x\" rowspan=\"99999\">d</td></tr></table>",
+            CssRules::VERSION_6,
+        );
+        assert_eq!(shown, ["<Paragraph Center>", "c", "<T>", "<R>", "<C 1x1000>", "d", "</C>", "</R>", "</T>"]);
     }
 
     #[test]

@@ -225,10 +225,16 @@ fn fb2_digests(rules: CssRules) -> Vec<(String, u64)> {
     digests
 }
 
+/// The events of parser version 6: those of version 5 but for the books of [`FB2_TABLES`].
+#[test]
+fn fb2_events_of_version_6_keep_their_digests() {
+    assert_digests(&fb2_digests(CssRules::VERSION_6), &with_changes(FB2, &[FB2_NOTES, FB2_LINKS, FB2_TABLES]));
+}
+
 /// The events of parser version 5: those of version 4 but for the books of [`FB2_LINKS`].
 #[test]
 fn fb2_events_keep_their_digests() {
-    assert_digests(&fb2_digests(CssRules::CURRENT), &with_changes(FB2, &[FB2_NOTES, FB2_LINKS]));
+    assert_digests(&fb2_digests(CssRules::VERSION_5), &with_changes(FB2, &[FB2_NOTES, FB2_LINKS]));
 }
 
 /// The events of parser version 4: those of version 3 but for the books of [`FB2_NOTES`].
@@ -266,10 +272,19 @@ fn html_digests(rules: CssRules) -> Vec<(String, u64)> {
     digests
 }
 
+/// The events of parser version 6: those of version 5 but for the books of [`HTML_TABLES`].
+#[test]
+fn html_and_epub_events_of_version_6_keep_their_digests() {
+    assert_digests(
+        &html_digests(CssRules::VERSION_6),
+        &with_changes(HTML, &[HTML_SIZES, HTML_NOTES, HTML_LINKS, HTML_TABLES]),
+    );
+}
+
 /// The events of parser version 5: those of version 4 but for the books of [`HTML_LINKS`].
 #[test]
 fn html_and_epub_events_keep_their_digests() {
-    assert_digests(&html_digests(CssRules::CURRENT), &with_changes(HTML, &[HTML_SIZES, HTML_NOTES, HTML_LINKS]));
+    assert_digests(&html_digests(CssRules::VERSION_5), &with_changes(HTML, &[HTML_SIZES, HTML_NOTES, HTML_LINKS]));
 }
 
 /// The events of parser version 4: those of version 3 but for the books of [`HTML_NOTES`].
@@ -540,11 +555,25 @@ const MARKDOWN: &[(&str, u64)] = &[
 
 /// The books whose events parser version 5 changed, and their digests now: those with links
 /// or ids (and headings, in Markdown).
+/// The books whose events tables (parser version 6) change.
+const FB2_TABLES: &[(&str, u64)] = &[
+    ("every element", 0xc237a268fa10e119),
+    ("every element +pictures", 0xc237a268fa10e119),
+    ("tables", 0xebb734e28b9eb367),
+    ("tables +pictures", 0xebb734e28b9eb367),
+    ("huge table", 0x6bfde308a6ac1c6b),
+    ("huge table +pictures", 0x6bfde308a6ac1c6b),
+    ("generated.fb2.zip:every-element.fb2", 0xc237a268fa10e119),
+    ("generated.fb2.zip:every-element.fb2 +pictures", 0xc237a268fa10e119),
+];
+
 const FB2_LINKS: &[(&str, u64)] = &[
     ("notes", 0x2eaa192e18180c18),
     ("notes +pictures", 0x2eaa192e18180c18),
     ("links", 0x5f79c9ddb06d0835),
     ("links +pictures", 0x5f79c9ddb06d0835),
+    ("tables", 0x18f8e7bc258d2b6b),
+    ("tables +pictures", 0x18f8e7bc258d2b6b),
 ];
 
 /// The books whose events parser version 4 changed, and their digests now: those with notes.
@@ -553,6 +582,8 @@ const FB2_NOTES: &[(&str, u64)] = &[
     ("notes +pictures", 0xe8c1525f03513c80),
     ("links", 0x25d2d43365cbbb35),
     ("links +pictures", 0x25d2d43365cbbb35),
+    ("tables", 0xc3e44090897eb8bf),
+    ("tables +pictures", 0xc3e44090897eb8bf),
 ];
 
 /// The digests of parser version 3 ([`CssRules::VERSION_3`]).
@@ -739,6 +770,10 @@ const FB2: &[(&str, u64)] = &[
     ("notes +pictures", 0x010c510568276cc5),
     ("links", 0xa089009a3de933ba),
     ("links +pictures", 0xa089009a3de933ba),
+    ("tables", 0x32279501f997e690),
+    ("tables +pictures", 0x32279501f997e690),
+    ("huge table", 0xc815bdc57a484880),
+    ("huge table +pictures", 0xc815bdc57a484880),
     ("generated.fb2.zip:every-element.fb2", 0xce11eb0aa04d40e7),
     ("generated.fb2.zip:every-element.fb2 +pictures", 0xce11eb0aa04d40e7),
     ("generated.fb2.zip:pictures.fb2", 0x17d53cdfe0ff17ff),
@@ -788,6 +823,121 @@ const HTML_SIZES: &[(&str, u64)] = &[
 
 /// The books whose events parser version 5 changed, and their digests now: those with links
 /// or ids (and headings, in Markdown).
+/// The books whose events tables (parser version 6) change.
+const HTML_TABLES: &[(&str, u64)] = &[
+    ("every element.html", 0x3b42957b1cb81e6e),
+    ("headings.html", 0xf29d54f1a98d614a),
+    ("random 0.html", 0x0b945c11e5da9bf9),
+    ("random 1.html", 0x2587be82250a0baf),
+    ("random 2.html", 0x0595bf3b4af56a0b),
+    ("random 4.html", 0xfa859a9aa8206da4),
+    ("random 5.html", 0x850f0463180ed6fd),
+    ("random 6.html", 0xd3fff54f8ada7edf),
+    ("random 7.html", 0xec63c6efd16aa6f3),
+    ("random 8.html", 0xc6952c191465c3bf),
+    ("random 9.html", 0xa38bd65942d2c9ef),
+    ("random 10.html", 0x14f4fc9a154bea2b),
+    ("random 11.html", 0xd2dbd7974892f3ac),
+    ("random 12.html", 0x4bc5764853d7fd20),
+    ("random 13.html", 0xd39eb55e6e4fe3da),
+    ("random 14.html", 0x37569cf6a902f41e),
+    ("random 15.html", 0x18e4a10cf462b74a),
+    ("random 16.html", 0x8216b8024a002f8f),
+    ("random 17.html", 0xac475dce039d98bf),
+    ("random 18.html", 0x5845501c94d3defb),
+    ("random 19.html", 0xd00aa43cd3b20b01),
+    ("random 20.html", 0x257a91dc6d10d3ad),
+    ("random 21.html", 0x77a9766392352245),
+    ("random 22.html", 0xadc74581e10c7a80),
+    ("random 23.html", 0x5c99d7f86ef06322),
+    ("random 25.html", 0x360da22739a74587),
+    ("random 27.html", 0x059c5391b71ec804),
+    ("random 28.html", 0xa1ffd8c33dadefa4),
+    ("tables.html", 0x29810e0ecf562a8b),
+    ("huge table.html", 0x10d44873a3ef071f),
+    ("every element.epub", 0xd9226e9f1feff7f7),
+    ("every element.epub +pictures", 0xd9226e9f1feff7f7),
+    ("headings.epub", 0xd59604e34078a926),
+    ("headings.epub +pictures", 0xd59604e34078a926),
+    ("random 0.epub", 0xff1c281ef4b20f70),
+    ("random 0.epub +pictures", 0xd9fef12eb4c141cb),
+    ("random 1.epub", 0x47f5604eacf41efd),
+    ("random 1.epub +pictures", 0x1ef4986a5238ce4a),
+    ("random 2.epub", 0x0994b769eb2b06dc),
+    ("random 2.epub +pictures", 0x978e8905e97a46a4),
+    ("random 4.epub", 0x81f63a69bc479d81),
+    ("random 4.epub +pictures", 0x614538fe1d29cf0f),
+    ("random 5.epub", 0x7e46d76028fff359),
+    ("random 5.epub +pictures", 0xdf0c8c38fefa8441),
+    ("random 6.epub", 0x919a8a63598bfbd3),
+    ("random 6.epub +pictures", 0xa3e0d46a36763440),
+    ("random 7.epub", 0x2ac4f59ea6bd2cd3),
+    ("random 7.epub +pictures", 0x29ea57b2485722ee),
+    ("random 8.epub", 0x278abb61ad072ee4),
+    ("random 8.epub +pictures", 0x9e0465bbf61d3c5f),
+    ("random 9.epub", 0x5266b56c753595ce),
+    ("random 9.epub +pictures", 0x26e55dbd6f6b9736),
+    ("random 10.epub", 0x02245d76183aedfe),
+    ("random 10.epub +pictures", 0xfab62bc6a6a61621),
+    ("random 11.epub", 0xc4bcd85ec4d4b5cc),
+    ("random 11.epub +pictures", 0xdbc2d2ac2d420ba3),
+    ("random 12.epub", 0x989ed0b364cb4877),
+    ("random 12.epub +pictures", 0x24b32892771379f7),
+    ("random 13.epub", 0xf74ec0025d383636),
+    ("random 13.epub +pictures", 0x579ac790c5b6159f),
+    ("random 14.epub", 0xcffd40cc3162ad90),
+    ("random 14.epub +pictures", 0x796c91407f807974),
+    ("random 15.epub", 0x363f527b1c905bec),
+    ("random 15.epub +pictures", 0x202bc8ac843ce6f5),
+    ("random 16.epub", 0xa0e12d8066a8c66f),
+    ("random 16.epub +pictures", 0x4a36a279b286a26a),
+    ("random 17.epub", 0x42925dbb7fa040bf),
+    ("random 17.epub +pictures", 0x34a7326d5e49241c),
+    ("random 18.epub", 0x4f2082f2ce359520),
+    ("random 18.epub +pictures", 0x5adc397d0daecfa0),
+    ("random 19.epub", 0xf7afbe290ded3f2d),
+    ("random 19.epub +pictures", 0x772d3aa7f217adf0),
+    ("random 20.epub", 0x1f2013df3790fd4d),
+    ("random 20.epub +pictures", 0x09d22386980ee43a),
+    ("random 21.epub", 0x25d709d76cbe9ce0),
+    ("random 21.epub +pictures", 0xf0df06c50a5357d3),
+    ("random 22.epub", 0xacf007f96e8a10a0),
+    ("random 22.epub +pictures", 0xe4dc2fb086e2df50),
+    ("random 23.epub", 0x1038e1108df9bb49),
+    ("random 23.epub +pictures", 0xd2d232486c62055d),
+    ("random 25.epub", 0xd32b87a71fc13b67),
+    ("random 25.epub +pictures", 0x92840e2747d771bd),
+    ("random 27.epub", 0xe0527046b3a7557e),
+    ("random 27.epub +pictures", 0xe9d99dc0fb6ead9d),
+    ("random 28.epub", 0xedfc6a825616c0c4),
+    ("random 28.epub +pictures", 0x607d69090341a4ce),
+    ("tables.epub", 0x2cba00be0aec5287),
+    ("tables.epub +pictures", 0x2cba00be0aec5287),
+    ("huge table.epub", 0xab67c6b3190eafbf),
+    ("huge table.epub +pictures", 0xab67c6b3190eafbf),
+    ("many.epub", 0x5e4b53fad293efdd),
+    ("many.epub +pictures", 0xb553e2670e6a77cd),
+    ("many without toc.epub", 0xef6e9bf4848cca94),
+    ("many without toc.epub +pictures", 0xdd23471670ec6d72),
+    ("too much css.epub", 0xefb043b6ca2210e7),
+    ("too much css.epub +pictures", 0xcc55211717295949),
+    ("random book 0.epub", 0xbee22443a2985cf5),
+    ("random book 0.epub +pictures", 0x46c4bf5c9307d09e),
+    ("random book 1.epub", 0xc47edce14ee3a47d),
+    ("random book 1.epub +pictures", 0xe275670ce5cf286c),
+    ("random book 2.epub", 0x2b761f659c650c92),
+    ("random book 2.epub +pictures", 0x1dda6c5865d91706),
+    ("random book 3.epub", 0x2d46c2fb57564532),
+    ("random book 3.epub +pictures", 0x513ee62f5cec0aaf),
+    ("random book 4.epub", 0x28c1fedd161344db),
+    ("random book 4.epub +pictures", 0xf729c320f92e382e),
+    ("random book 5.epub", 0x0ab8b9c7dedf95bc),
+    ("random book 5.epub +pictures", 0x2a5803118aa58bec),
+    ("table notes.epub", 0x6dfb2058fc7521f7),
+    ("table notes.epub +pictures", 0x6dfb2058fc7521f7),
+    ("generated.html.zip:every-element.html", 0x3b42957b1cb81e6e),
+];
+
 const HTML_LINKS: &[(&str, u64)] = &[
     ("images.epub", 0x1995fc20ec10b746),
     ("images.epub +pictures", 0x098abc6bfce8c4d2),
@@ -929,6 +1079,8 @@ const HTML_NOTES: &[(&str, u64)] = &[
     ("random book 0.epub +pictures", 0xb344c93c45f12247),
     ("notes.epub", 0x721489ae97583613),
     ("notes.epub +pictures", 0x721489ae97583613),
+    ("table notes.epub", 0x273c45d8e2c053ab),
+    ("table notes.epub +pictures", 0x273c45d8e2c053ab),
 ];
 
 /// The digests of parser version 2 ([`CssRules::VERSION_2`]).
@@ -1033,6 +1185,8 @@ const HTML: &[(&str, u64)] = &[
     ("random 27.html", 0xb2178a4807c5a354),
     ("random 28.html", 0xece6a06ff0ed857f),
     ("random 29.html", 0x270db3c91c61c4e5),
+    ("tables.html", 0x9b6c0bedb4fdfe37),
+    ("huge table.html", 0x176189fd0e870bbb),
     ("empty.epub", 0xb16f362431885e79),
     ("empty.epub +pictures", 0xb16f362431885e79),
     ("text outside paragraphs.epub", 0x0193e40a71115340),
@@ -1167,6 +1321,10 @@ const HTML: &[(&str, u64)] = &[
     ("random 28.epub +pictures", 0xb2a3051d49981275),
     ("random 29.epub", 0xdadde2cca25d6405),
     ("random 29.epub +pictures", 0xdadde2cca25d6405),
+    ("tables.epub", 0x36ca62992f87bbfb),
+    ("tables.epub +pictures", 0x36ca62992f87bbfb),
+    ("huge table.epub", 0xfbbd1c4b9d51fedb),
+    ("huge table.epub +pictures", 0xfbbd1c4b9d51fedb),
     ("many.epub", 0xa4a8ecfd99c82f3f),
     ("many.epub +pictures", 0x72e3d9e253010e3b),
     ("many without toc.epub", 0x84fabac3cd0fd3f2),
@@ -1191,6 +1349,8 @@ const HTML: &[(&str, u64)] = &[
     ("notes.epub +pictures", 0xf1e758ff0042438a),
     ("links.epub", 0xb3c3191f14948d09),
     ("links.epub +pictures", 0xb3c3191f14948d09),
+    ("table notes.epub", 0xb9afeb65f04a6bde),
+    ("table notes.epub +pictures", 0xb9afeb65f04a6bde),
     ("generated.html.zip:every-element.html", 0x0406596a88360afd),
     ("generated.html.zip:pictures.html", 0x6739a0ea53652de8),
     ("generated.html.zip:paragraph-5000.html", 0xa273a7beb374d72a),
