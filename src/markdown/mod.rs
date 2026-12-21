@@ -275,10 +275,10 @@ pub struct MarkdownSource {
     links: bool,
     /// The anchor or URL of the `LinkStart` or the `Target` waiting.
     href: Vec<u8>,
-    /// The anchors of the headings so far, by their hash, with how many headings had each, so
-    /// that a second heading of the same anchor gets `-1` after it (at most
-    /// [`MAX_HEADING_ANCHORS`]; beyond them anchors are not told apart).
-    anchors: std::collections::HashMap<u64, u16>,
+    /// The anchors of the headings so far, by a 32-bit hash in order, with how many headings had
+    /// each, so that a second heading of the same anchor gets `-1` after it (at most
+    /// [`MAX_HEADING_ANCHORS`], 8 bytes each; beyond them anchors are not told apart).
+    anchors: Vec<(u32, u16)>,
     /// A link is being read: its words are those of its text.
     in_link: bool,
     /// The link ended inside the word being read: its `LinkEnd` follows the word's run.
@@ -327,7 +327,7 @@ impl MarkdownSource {
             in_note: false,
             links: CssRules::CURRENT.links,
             href: Vec::new(),
-            anchors: std::collections::HashMap::new(),
+            anchors: Vec::new(),
             in_link: false,
             link_end_pending: false,
         }
@@ -839,7 +839,7 @@ impl MarkdownSource {
 }
 
 /// The headings whose anchors are told apart ([`MarkdownSource::anchors`]).
-const MAX_HEADING_ANCHORS: usize = 4096;
+const MAX_HEADING_ANCHORS: usize = 1024;
 
 impl MarkdownSource {
     /// The anchor of a heading made unique as GitHub makes it: a second heading of the anchor
@@ -848,15 +848,16 @@ impl MarkdownSource {
         if self.href.is_empty() {
             return;
         }
-        let key = paperust_doc::NoteId::new(0, std::str::from_utf8(&self.href).unwrap_or_default()).id;
-        let seen = match self.anchors.get_mut(&key) {
-            Some(seen) => {
+        let key = paperust_doc::NoteId::hash(&self.href) as u32;
+        let seen = match self.anchors.binary_search_by_key(&key, |(hash, _)| *hash) {
+            Ok(at) => {
+                let seen = &mut self.anchors[at].1;
                 *seen = seen.saturating_add(1);
                 *seen
             }
-            None => {
+            Err(at) => {
                 if self.anchors.len() < MAX_HEADING_ANCHORS {
-                    self.anchors.insert(key, 0);
+                    self.anchors.insert(at, (key, 0));
                 }
                 0
             }
