@@ -132,7 +132,7 @@ pub struct CssRules {
 
 impl CssRules {
     /// Every rule on: what the reader uses.
-    pub const CURRENT: Self = Self::VERSION_5;
+    pub const CURRENT: Self = Self::VERSION_6;
 
     /// Every part on: the events of version 6, with tables.
     pub const VERSION_6: Self = Self { tables: true, ..Self::VERSION_5 };

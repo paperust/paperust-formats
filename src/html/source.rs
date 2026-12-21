@@ -2881,8 +2881,15 @@ mod tests {
             "155:~",
             "155:r",
             "156:~",
-            "162:<Paragraph Center>",
-            "162:marker [Table omitted]",
+            // A table is its rows of cells; it ends the block before it.
+            "169:TableStart",
+            "169:RowStart",
+            "173:CellStart(Cell { colspan: 1, rowspan: 1, header: false })",
+            "177:~",
+            "177:t",
+            "178:CellEnd",
+            "183:RowEnd",
+            "188:TableEnd",
             // Without an image sink a picture is its placeholder.
             "196:<Paragraph Center>",
             "196:marker [Image: alt]",
