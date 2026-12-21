@@ -48,7 +48,7 @@ use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Link, Located,
+    Align, Block, Cell, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Link, Located,
     MAX_RUN_BYTES, NoteId, Picture, PictureBytes, Progress, Role, SourcePos,
 };
 use paperust_text::{Codepoints, normalize_nfc};
@@ -131,6 +131,7 @@ enum Ready {
     /// A picture of this size, its handle in `Fb2Source::image`.
     Image(u16, u16),
     EmptyLine,
+    LineBreak,
     ChapterStart,
     TitleStart,
     TitleEnd,
@@ -145,6 +146,12 @@ enum Ready {
     LinkEnd,
     /// The element with the id `Fb2Source::target_id`.
     Target,
+    TableStart,
+    RowStart,
+    CellStart(Cell),
+    CellEnd,
+    RowEnd,
+    TableEnd,
 }
 
 /// The most events one step makes: a picture in a paragraph ends the word (its direction, its
@@ -312,6 +319,16 @@ pub struct Fb2Source {
     link_end_pending: bool,
     /// The id of the `Target` waiting.
     target_id: Vec<u8>,
+
+    /// Tables ([`CssRules::tables`]): the depth of the `<table>` being read, of its row and of
+    /// its cell, or [`NO_DEPTH`]; whether its events started (at its first row or cell).
+    tables: bool,
+    table_depth: i32,
+    row_depth: i32,
+    cell_depth: i32,
+    table_started: bool,
+    /// A paragraph of the cell ended: its next word starts a line.
+    line_pending: bool,
 }
 
 impl Fb2Source {
@@ -370,6 +387,12 @@ impl Fb2Source {
             href: Vec::new(),
             link_end_pending: false,
             target_id: Vec::new(),
+            tables: CssRules::CURRENT.tables,
+            table_depth: NO_DEPTH,
+            row_depth: NO_DEPTH,
+            cell_depth: NO_DEPTH,
+            table_started: false,
+            line_pending: false,
         }
     }
 
@@ -389,6 +412,7 @@ impl Fb2Source {
     pub fn set_css_rules(&mut self, rules: CssRules) {
         self.notes = rules.notes;
         self.links = rules.links;
+        self.tables = rules.tables;
     }
 
     /// Whether a word that the element `name` cuts is glued: one of style, and with notes a
@@ -564,6 +588,7 @@ impl Fb2Source {
     fn end_of_book(&mut self) {
         let at = self.position();
         self.finish_block(at);
+        self.end_table(at);
         // An empty block that is still open ends with the book.
         if self.open.take().is_some() {
             self.push(Ready::BlockEnd, at);
@@ -581,6 +606,10 @@ impl Fb2Source {
     /// Queues an event other than a word. A word being read comes after it, so it is placed at
     /// the event's position if it began before: positions never go back.
     fn push(&mut self, ready: Ready, at: u64) {
+        if self.table_started && matches!(ready, Ready::EmptyLine) {
+            // A table has no empty lines: its rows are set apart by their rules.
+            return;
+        }
         if self.has_word() {
             self.word_start = self.word_start.max(at);
         }
@@ -602,6 +631,9 @@ impl Fb2Source {
         };
         open.words = true;
         debug_assert!(!self.ready.has_word(), "two words in one step");
+        if std::mem::take(&mut self.line_pending) {
+            self.ready.push(Ready::LineBreak, self.word_start);
+        }
         self.word_lent = true;
         normalize_nfc(&mut self.word);
         if !self.rtl && is_arabic_word(&self.word) {
@@ -643,6 +675,11 @@ impl Fb2Source {
 
     /// Opens a block of `block`'s style: an empty block open now takes the style instead.
     fn start_text_block(&mut self, block: Block, at: u64) {
+        if self.table_started {
+            // No block opens in a table: in a cell a paragraph is a new line of the cell.
+            self.make_pages(at);
+            return;
+        }
         match self.open {
             Some(open) if !open.words => {
                 if open.block != block {
@@ -661,10 +698,21 @@ impl Fb2Source {
 
     /// Ends the open block if it has words; an empty block stays open.
     fn make_pages(&mut self, at: u64) {
+        if self.table_started {
+            self.flush_word();
+        }
         if self.open.is_none_or(|open| !open.words) {
             return;
         }
         self.flush_word();
+        if self.table_started {
+            // The next words of a cell go on in a line of their own.
+            if let Some(open) = self.open.as_mut() {
+                open.words = false;
+            }
+            self.line_pending = self.cell_depth != NO_DEPTH;
+            return;
+        }
         self.push(Ready::BlockEnd, at);
         self.open = None;
     }
@@ -794,6 +842,7 @@ impl Fb2Source {
                 self.finish_block(at);
                 self.push(Ready::EmptyLine, at);
             }
+            b"table" | b"tr" | b"td" | b"th" if self.tables => self.start_table_part(name, element, at),
             _ if PARAGRAPH_TAGS.contains(&name) => {
                 if self.open.is_none() {
                     self.start_text_block(Block::new(Role::Paragraph, Align::Left), at);
@@ -814,6 +863,98 @@ impl Fb2Source {
         }
         self.depth += 1;
         picture
+    }
+
+    /// An element of a table ([`CssRules::tables`]) starts: the table, a row, a cell (`th` a
+    /// header, bold). A table inside a cell is read as lines and words of the cell: its rows
+    /// start lines.
+    fn start_table_part(&mut self, name: &[u8], element: &BytesStart, at: u64) {
+        let depth = self.depth;
+        let nested = self.table_depth != NO_DEPTH && self.table_depth < depth && name == b"table";
+        if nested || (self.table_depth != NO_DEPTH && self.cell_depth < depth) {
+            if name == b"tr" {
+                self.make_pages(at);
+            } else {
+                self.flush_word();
+            }
+            return;
+        }
+        if name == b"table" {
+            self.finish_block(at);
+            self.table_depth = depth;
+            return;
+        }
+        if self.table_depth == NO_DEPTH {
+            return;
+        }
+        self.flush_word();
+        if !self.table_started {
+            // The empty block before the table ends: the table is no block.
+            if self.open.take().is_some() {
+                self.push(Ready::BlockEnd, at);
+            }
+            self.push(Ready::TableStart, at);
+            self.table_started = true;
+        }
+        if name == b"tr" {
+            self.end_table_row(at);
+            self.push(Ready::RowStart, at);
+            self.row_depth = depth;
+            return;
+        }
+        self.end_table_cell(at);
+        if self.row_depth == NO_DEPTH {
+            // A cell outside a row opens one of no element.
+            self.push(Ready::RowStart, at);
+            self.row_depth = -1;
+        }
+        let (mut colspan, mut rowspan) = (0, 0);
+        for attribute in element.attributes().with_checks(false).flatten() {
+            match local_name(attribute.key.as_ref().as_bytes()) {
+                b"colspan" => colspan = crate::html::span_value(attribute.value.as_bytes(), crate::html::MAX_COLSPAN),
+                b"rowspan" => rowspan = crate::html::span_value(attribute.value.as_bytes(), crate::html::MAX_ROWSPAN),
+                _ => {}
+            }
+        }
+        let header = name == b"th";
+        self.push(Ready::CellStart(Cell { header, ..Cell::DATA }.spanning(colspan, rowspan)), at);
+        if header {
+            self.bold_until_depth = self.bold_until_depth.min(depth);
+        }
+        self.cell_depth = depth;
+        self.open = Some(Open { block: Block::PARAGRAPH, words: false });
+        self.after_style = false;
+    }
+
+    /// The cell open ends.
+    fn end_table_cell(&mut self, at: u64) {
+        if self.cell_depth == NO_DEPTH {
+            return;
+        }
+        self.flush_word();
+        self.push(Ready::CellEnd, at);
+        (self.cell_depth, self.open, self.after_style, self.line_pending) = (NO_DEPTH, None, false, false);
+    }
+
+    /// The row open ends, with its cell.
+    fn end_table_row(&mut self, at: u64) {
+        self.end_table_cell(at);
+        if self.row_depth != NO_DEPTH {
+            self.push(Ready::RowEnd, at);
+            self.row_depth = NO_DEPTH;
+        }
+    }
+
+    /// The table ends, with its row and cell.
+    fn end_table(&mut self, at: u64) {
+        if self.table_depth == NO_DEPTH {
+            return;
+        }
+        self.end_table_row(at);
+        if self.table_started {
+            self.push(Ready::TableEnd, at);
+        }
+        (self.table_depth, self.table_started) = (NO_DEPTH, false);
     }
 
     /// A section of a body after the first, whose id makes it a note: in the flow, a
@@ -842,6 +983,10 @@ impl Fb2Source {
         let name = local_name(name);
         if matches!(name, b"emphasis" | b"code" | b"strong") {
             self.flush_word_at_style();
+        }
+        if self.table_started && matches!(name, b"th" | b"td" | b"tr" | b"table") {
+            // The last word of a header cell, while it is still bold.
+            self.flush_word();
         }
         self.depth -= 1;
         if self.depth <= self.bold_until_depth {
@@ -885,10 +1030,20 @@ impl Fb2Source {
             (self.note_depth, self.in_body, self.ended, self.reader) = (NO_DEPTH, false, true, None);
             return;
         }
+        if self.table_depth != NO_DEPTH {
+            if self.cell_depth == self.depth {
+                self.end_table_cell(at);
+            } else if self.row_depth == self.depth {
+                self.end_table_row(at);
+            } else if self.table_depth == self.depth {
+                self.end_table(at);
+            }
+        }
         match name {
             b"body" => {
-                // A link open at the end of the book ends with it.
+                // A link open at the end of the book ends with it, and so does a table.
                 self.end_href(at);
+                self.end_table(at);
                 self.in_body = false;
             }
             b"title" | b"subtitle" => {
@@ -964,7 +1119,8 @@ impl Fb2Source {
     /// interrupts goes on in a new block after it. Returns true if the picture waits for the
     /// next step ([`Fb2Source::picture_step`]); without an image sink it is skipped.
     fn on_image(&mut self, element: &BytesStart, at: u64, then_end: bool) -> bool {
-        if self.images.is_none() {
+        // A picture in a table is left out, as without pictures: a table holds no picture.
+        if self.images.is_none() || self.table_started {
             return false;
         }
         let mut href = None;
@@ -1083,6 +1239,13 @@ impl Fb2Source {
             Ready::Marker => Event::Marker { text: &self.buffer, style: InlineStyle::ITALIC },
             Ready::Image(width, height) => Event::Image(Image { handle: self.image, width, height }),
             Ready::EmptyLine => Event::EmptyLine,
+            Ready::LineBreak => Event::LineBreak,
+            Ready::TableStart => Event::TableStart,
+            Ready::RowStart => Event::RowStart,
+            Ready::CellStart(cell) => Event::CellStart(cell),
+            Ready::CellEnd => Event::CellEnd,
+            Ready::RowEnd => Event::RowEnd,
+            Ready::TableEnd => Event::TableEnd,
             Ready::ChapterStart => Event::ChapterStart,
             Ready::TitleStart => Event::TitleStart,
             Ready::TitleEnd => Event::TitleEnd,
@@ -1372,6 +1535,66 @@ mod tests {
         <a l:href=\"\">none</a></p></section><section id=\"s2\"><title><p>Two</p></title><p id=\"p\u{e9}\">Here \
         <a xlink:href=\"#s1\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">back</a></p></section></body>\
         <body name=\"notes\"><section id=\"n1\"><p id=\"in\">note</p></section></body></FictionBook>";
+
+    /// The events of a table: rows of cells, a `th` a bold header with its spans, a paragraph
+    /// of a cell a line of it, a table inside a cell its lines; off, its text as before.
+    #[test]
+    fn tables_are_rows_of_cells() {
+        let book = "<FictionBook><body><section><p>Before</p><table><tr><th colspan=\"2\">Head</th></tr>\
+            <tr><td rowspan=\"2\">a <emphasis>b</emphasis></td><td><p>one</p><p>two</p></td></tr>\
+            <tr><td><table><tr><td>in</td></tr><tr><td>ner</td></tr></table></td></tr></table>\
+            <empty-line/><p>After</p></section></body></FictionBook>";
+        let dir = scratch("tables");
+        let path = write(&dir, book.as_bytes());
+        let read = |rules: CssRules| {
+            let mut source = Fb2Source::new(&path);
+            source.set_css_rules(rules);
+            let shown = drain(&mut source, 3);
+            shown.into_iter().map(|shown| shown.split_once(':').unwrap().1.to_string()).collect::<Vec<_>>()
+        };
+        let cell = |header: bool, colspan: u16, rowspan: u16| {
+            format!("{:?}", Event::CellStart(Cell { header, ..Cell::DATA }.spanning(colspan, rowspan)))
+        };
+        let expected = [
+            "ChapterStart".to_string(),
+            "<Paragraph Default>".into(),
+            "Before".into(),
+            "</>".into(),
+            "TableStart".into(),
+            "RowStart".into(),
+            cell(true, 2, 1),
+            "**Head**".into(),
+            "CellEnd".into(),
+            "RowEnd".into(),
+            "RowStart".into(),
+            cell(false, 1, 2),
+            "a".into(),
+            "*b*".into(),
+            "CellEnd".into(),
+            cell(false, 1, 1),
+            "one".into(),
+            "LineBreak".into(),
+            "two".into(),
+            "CellEnd".into(),
+            "RowEnd".into(),
+            "RowStart".into(),
+            cell(false, 1, 1),
+            "in".into(),
+            "LineBreak".into(),
+            "ner".into(),
+            "CellEnd".into(),
+            "RowEnd".into(),
+            "TableEnd".into(),
+            "EmptyLine".into(),
+            "<Paragraph Default>".into(),
+            "After".into(),
+            "</>".into(),
+        ];
+        assert_eq!(read(CssRules::VERSION_6), expected);
+        let old = read(CssRules::VERSION_5);
+        assert!(!old.iter().any(|shown| shown.contains("Table") || shown.contains("Cell")), "{old:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Links of no `type="note"`: to an id of the book (escaped), out of it; an empty one is none.
     /// Every element of the book's body with an id is a target, none of a notes body.

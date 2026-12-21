@@ -565,6 +565,107 @@ fn fb2_binaries(images: &Path) -> String {
     .collect()
 }
 
+/// Tables of every kind (parser version 6) in the markup of a format: `cell(text, attributes)`
+/// and `header(text, attributes)` give a cell, `row` a row of cells, `table` a table of rows, a
+/// caption in HTML. A simple table, cells spanning columns and rows, a long table under a header
+/// row (repeated on its pages), one too wide for a page (stacked), a table in a cell, cells of
+/// paragraphs and line breaks, a row longer than a page, and a table past the bounds the
+/// paginator keeps.
+pub struct TableMarkup<'a> {
+    pub cell: &'a dyn Fn(&str, &str) -> String,
+    pub header: &'a dyn Fn(&str, &str) -> String,
+    pub row: &'a dyn Fn(&str) -> String,
+    pub table: &'a dyn Fn(&str, &str) -> String,
+    /// Two paragraphs in one cell.
+    pub paragraphs: &'a dyn Fn(&str, &str) -> String,
+}
+
+impl TableMarkup<'_> {
+    pub fn tables(&self, huge: bool) -> String {
+        let words = |count: usize, word: &str| vec![word; count].join(" ");
+        let (cell, header, row, table) = (self.cell, self.header, self.row, self.table);
+        let cells = |texts: &[&str]| texts.iter().map(|text| cell(text, "")).collect::<String>();
+        let headers = |texts: &[&str]| texts.iter().map(|text| header(text, "")).collect::<String>();
+        let mut out = String::new();
+        out += &table(
+            "Simple",
+            &[row(&headers(&["Name", "Value"])), row(&cells(&["alpha", "1"])), row(&cells(&["beta", "22"]))].concat(),
+        );
+        out += &table(
+            "",
+            &[
+                row(&[header("Spans", "colspan=\"3\""), header("x", "")].concat()),
+                row(&[cell("tall", "rowspan=\"3\""), cell("two wide", "colspan=\"2\""), cell("a", "")].concat()),
+                row(&cells(&["b", "c", "d"])),
+                row(&[cell("e", ""), cell("f", "colspan=\"2\"")].concat()),
+                row(&cells(&["g", "h", "i", "j"])),
+            ]
+            .concat(),
+        );
+        let long: String = (0..60)
+            .map(|index| row(&cells(&[&format!("row {index}"), &words(index % 7 + 1, "word"), &index.to_string()])))
+            .collect();
+        out += &table("A long table", &[row(&headers(&["Row", "Words", "Number"])), long].concat());
+        let wide = (0..20).map(|index| format!("Column{index}")).collect::<Vec<_>>();
+        let wide = wide.iter().map(String::as_str).collect::<Vec<_>>();
+        let values = (0..20).map(|index| words(index % 4 + 1, "value")).collect::<Vec<_>>();
+        let values = values.iter().map(String::as_str).collect::<Vec<_>>();
+        out += &table("Too wide", &[row(&headers(&wide)), row(&cells(&values)), row(&cells(&values))].concat());
+        let inner = table("", &[row(&cells(&["in", "ner"])), row(&cells(&["rows", "here"]))].concat());
+        out += &table(
+            "",
+            &[
+                row(&[cell(&format!("outer {inner} end"), ""), cell("next", "")].concat()),
+                row(&[(self.paragraphs)("first paragraph", "second paragraph"), cell(&words(40, "long"), "")].concat()),
+                row(&[cell(&words(900, "tall"), ""), cell("short", "")].concat()),
+            ]
+            .concat(),
+        );
+        if huge {
+            let rows: String = (0..400)
+                .map(|index| {
+                    let texts = (0..8).map(|column| format!("r{index}c{column}")).collect::<Vec<_>>();
+                    row(&cells(&texts.iter().map(String::as_str).collect::<Vec<_>>()))
+                })
+                .collect();
+            out += &table("Huge", &rows);
+            let columns: String = (0..100).map(|column| cell(&format!("c{column}"), "")).collect();
+            out += &table("", &row(&columns).repeat(3));
+        }
+        out
+    }
+}
+
+/// The tables of [`TableMarkup`] in FB2.
+fn fb2_tables(huge: bool) -> String {
+    let markup = TableMarkup {
+        cell: &|text, attributes| format!("<td {attributes}>{text}</td>"),
+        header: &|text, attributes| format!("<th {attributes}>{text}</th>"),
+        row: &|cells| format!("<tr>{cells}</tr>"),
+        table: &|caption, rows| {
+            let caption = if caption.is_empty() { String::new() } else { format!("<subtitle>{caption}</subtitle>") };
+            format!("{caption}<table>{rows}</table>")
+        },
+        paragraphs: &|first, second| format!("<td><p>{first}</p><p>{second}</p></td>"),
+    };
+    markup.tables(huge)
+}
+
+/// The tables of [`TableMarkup`] in HTML.
+fn html_tables(huge: bool) -> String {
+    let markup = TableMarkup {
+        cell: &|text, attributes| format!("<td {attributes}>{text}</td>"),
+        header: &|text, attributes| format!("<th {attributes}>{text}</th>"),
+        row: &|cells| format!("<tr>{cells}</tr>"),
+        table: &|caption, rows| {
+            let caption = if caption.is_empty() { String::new() } else { format!("<caption>{caption}</caption>") };
+            format!("<table>{caption}{rows}</table>")
+        },
+        paragraphs: &|first, second| format!("<td><p>{first}</p><div>{second}<br/>broken</div></td>"),
+    };
+    markup.tables(huge)
+}
+
 /// A book of `body`, with notes and the binaries after it.
 fn fb2_book(body: &str, binaries: &str) -> String {
     format!(
@@ -862,6 +963,26 @@ fn fb2_generated(images: &Path) -> Vec<(String, Vec<u8>)> {
              </FictionBook>"
         )
         .into_bytes(),
+    ));
+    // Tables, and notes, links and targets in their cells.
+    let cells = "<table><tr><th id=\"cell\">Note</th><th>Link</th></tr><tr><td>see<a l:href=\"#n1\" \
+        type=\"note\">1</a></td><td><a l:href=\"#cell\">back</a> and <a l:href=\"https://example.org\">out</a></td>\
+        </tr></table>";
+    books.push((
+        "tables".into(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\">\
+             <description><title-info><lang>en</lang></title-info></description><body><section><title><p>Tables\
+             </p></title><p>{}</p>{}{cells}<p>after</p></section></body><body name=\"notes\"><section id=\"n1\">\
+             <title><p>1</p></title><p>The note.</p></section></body></FictionBook>",
+            words(30, "lorem"),
+            fb2_tables(false)
+        )
+        .into_bytes(),
+    ));
+    books.push((
+        "huge table".into(),
+        book(&format!("<section><p>before</p>{}<p>after</p></section>", fb2_tables(true))),
     ));
     books
 }
@@ -1227,6 +1348,11 @@ fn html_documents() -> Vec<(String, String)> {
         }
         docs.push((format!("random {index}"), html_document(&body)));
     }
+    docs.push((
+        "tables".into(),
+        html_document(&format!("<h1>Tables</h1><p>{}</p>{}<p>after</p>", words(30, "lorem"), html_tables(false))),
+    ));
+    docs.push(("huge table".into(), html_document(&format!("<p>before</p>{}<p>after</p>", html_tables(true)))));
     docs
 }
 
@@ -1235,6 +1361,8 @@ fn html_documents() -> Vec<(String, String)> {
 /// the archive, entries outside the spine), with a style sheet, and without a table of contents.
 fn generated_epubs(docs: &[(String, String)], images: &Path) -> Vec<(String, Vec<u8>)> {
     let find = |name: &str| docs.iter().find(|(doc, _)| doc == name).map(|(_, text)| text.clone()).unwrap();
+    // The random books pick among the documents before the tables, as they did before them.
+    let random_docs = docs.iter().position(|(name, _)| name == "tables").unwrap_or(docs.len());
     let file = |name: &str| name.replace(' ', "-");
     let mut books: Vec<(String, Vec<u8>)> = docs
         .iter()
@@ -1289,7 +1417,7 @@ fn generated_epubs(docs: &[(String, String)], images: &Path) -> Vec<(String, Vec
     let mut random = Lcg(0xb00c);
     for index in 0..6 {
         let docs: Vec<(String, String)> =
-            (0..4).map(|_| docs[random.next(docs.len())].clone()).map(|(name, text)| (file(&name), text)).collect();
+            (0..4).map(|_| docs[random.next(random_docs)].clone()).map(|(name, text)| (file(&name), text)).collect();
         let named: Vec<(&str, String)> =
             docs.iter().enumerate().map(|(at, (_, text))| (["a", "b", "c", "d"][at], text.clone())).collect();
         let toc = [("text/b.xhtml", "B"), ("text/a.xhtml#a", "A id"), ("text/c.xhtml#c", "C"), ("text/d.xhtml#b", "D")];
@@ -1365,6 +1493,28 @@ fn generated_epubs(docs: &[(String, String)], images: &Path) -> Vec<(String, Vec
     ];
     let toc = [("text/contents.xhtml", "Contents"), ("text/one.xhtml", "One"), ("text/two.xhtml#s\u{e9}5", "Five")];
     books.push(("links.epub".into(), epub(&documents, &toc, None, images)));
+    // Tables with notes, links and targets in their cells, a header of `thead`.
+    let mut rows = String::new();
+    for note in 1..=30 {
+        write!(
+            rows,
+            "<tr><td id=\"t{note}\">{note}</td><td>{} text<a epub:type=\"noteref\" href=\"#f{note}\">{note}</a></td>\
+             <td><a href=\"#t{}\">next</a> <a href=\"https://example.org/{note}\">web</a></td></tr>",
+            "lorem ".repeat(note % 9 + 1),
+            note % 30 + 1
+        )
+        .unwrap();
+    }
+    let asides: String = (1..=30)
+        .map(|note| format!("<aside epub:type=\"footnote\" id=\"f{note}\"><p>Footnote {note}.</p></aside>"))
+        .collect();
+    let chapter = format!(
+        "<h1>Table notes</h1><table><thead><tr><td>N</td><td>Text</td><td>Links</td></tr></thead><tbody>{rows}</tbody>\
+         </table>{asides}<p>after</p>"
+    );
+    let documents = [("chapter", html_document(&chapter)), ("tables", html_document(&html_tables(false)))];
+    let toc = [("text/chapter.xhtml", "Notes"), ("text/tables.xhtml", "Tables")];
+    books.push(("table notes.epub".into(), epub(&documents, &toc, None, images)));
     books
 }
 

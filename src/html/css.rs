@@ -121,13 +121,23 @@ pub struct CssRules {
     /// of an HTML `<a>`) and every Markdown heading, by the anchor GitHub gives it. Off, the
     /// events of version 4.
     pub links: bool,
+    /// Tables (parser version 6): the rows and cells of a table between
+    /// [`paperust_doc::Event::TableStart`] and `TableEnd` (HTML and EPUB `table`, `tr`, `td`,
+    /// `th`, a cell of `thead` a header, `colspan` and `rowspan`; FB2 `table`), blocks inside a
+    /// cell lines of it, a table inside a cell its lines and words, a caption before the rows a
+    /// centred block. Off, the events of version 5: an HTML table is `[Table omitted]`, an FB2
+    /// table its text.
+    pub tables: bool,
 }
 
 impl CssRules {
     /// Every rule on: what the reader uses.
     pub const CURRENT: Self = Self::VERSION_5;
 
-    /// Every part on: the events of version 5, with links.
+    /// Every part on: the events of version 6, with tables.
+    pub const VERSION_6: Self = Self { tables: true, ..Self::VERSION_5 };
+
+    /// Every part on but tables: the events of version 5, with links.
     pub const VERSION_5: Self = Self { links: true, ..Self::VERSION_4 };
 
     /// Every part on but links: the events of version 4, with notes.
@@ -150,6 +160,7 @@ impl CssRules {
         glue: false,
         notes: false,
         links: false,
+        tables: false,
     };
 
     /// The parts of parser version 2, without the sizes of version 3.
@@ -165,6 +176,7 @@ impl CssRules {
         glue: false,
         notes: false,
         links: false,
+        tables: false,
     };
 
     /// The switches as bits, for a cache key.
@@ -181,6 +193,7 @@ impl CssRules {
             glue,
             notes,
             links,
+            tables,
         } = *self;
         u32::from(cascade)
             | u32::from(text_indent) << 1
@@ -193,6 +206,7 @@ impl CssRules {
             | u32::from(glue) << 8
             | u32::from(notes) << 9
             | u32::from(links) << 10
+            | u32::from(tables) << 11
     }
 }
 
