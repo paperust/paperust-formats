@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use paperust_doc::{
-    Event, EventSource, Image, ImageHandle, ImageSink, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
+    Event, EventSource, Image, ImageHandle, ImageSink, Link, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
 };
 use paperust_formats::{BookSource, ZipLimits};
 
@@ -65,6 +65,12 @@ pub fn read_source(source: &BookSource, work: &std::path::Path) {
         assert!(located.pos >= last, "{:?} at {:?} after {last:?}", located.event, located.pos);
         if let Event::Run { text, .. } | Event::Marker { text, .. } = located.event {
             assert!(text.len() <= MAX_RUN_BYTES, "a run of {} bytes", text.len());
+        }
+        // Links and targets name their ids and URLs within the bound of a run.
+        if let Event::Target(text)
+        | Event::LinkStart(Link::Internal { id: text, .. } | Link::External(text)) = located.event
+        {
+            assert!(text.len() <= MAX_RUN_BYTES, "a link or target of {} bytes", text.len());
         }
         last = located.pos;
         if events % 97 == 0 {
