@@ -69,12 +69,13 @@ zip archives, finds the cover of a book and reads its title and author, and
   it is a header, `CellEnd`, `RowEnd`), in HTML and EPUB (`table`, `tr`, `td`, `th`; a cell of
   `thead` a header; `th` bold) and FB2 (`table`, `tr`, `td`, `th`; `colspan`, `rowspan`). Spans
   are numbers of at most 64 columns and 1000 rows; a cell outside a row starts one. A cell holds
-  runs and markers only: a paragraph, a heading (bold, no chapter) or a `<br>` inside it starts a
+  runs, markers, links and references to notes only: a paragraph, a heading (bold, no chapter) or a `<br>` inside it starts a
   line of the cell (`LineBreak`), a picture is its `[Image]` placeholder in HTML and left out in
   FB2, a table inside a cell is lines (its rows) and words (its cells) of that cell, and words
   between the cells of a row go to the next cell. An HTML `caption` before the first row is a
-  centred block before the table; a table without rows makes no events. A table open at the end
-  of its document ends there. Markdown pipe tables are not read (their lines stay text): telling
+  centred block before the table; a table without rows makes no events. The end tag of an HTML
+  table ends the cells, rows and paragraphs left open in it; a table open at the end of its
+  document ends there. The rows of `tfoot` stay where the source has them. Markdown pipe tables are not read (their lines stay text): telling
   a table from text needs the line after its header line, which the line reader does not keep.
   Off, the events of version 5: an HTML table is `[Table omitted]` and an FB2 table its text.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
@@ -112,9 +113,9 @@ zip archives, finds the cover of a book and reads its title and author, and
   next batch opens the book again and skips to the last markup read. `should_abort` is polled every
   256 elements and texts, and around each picture.
 - HTML and XHTML (`HtmlSource`, also the source of the documents of EPUB), with the HTML rules and
-  `LongBlocks::MarkAtSoftBreak`: block and inline elements, lists, `pre`, hidden elements and tables
-  left out (a table becomes the `Marker` `[Table omitted]` with `CssRules::tables` off, a picture that cannot be shown
-  `[Image]`), pictures between blocks, margins and paddings as block `Insets` and `SpaceBelow`,
+  `LongBlocks::MarkAtSoftBreak`: block and inline elements, lists, `pre`, hidden elements left
+  out (a picture that cannot be shown `[Image]`), tables as rows of cells (above; the `Marker`
+  `[Table omitted]` with `CssRules::tables` off), pictures between blocks, margins and paddings as block `Insets` and `SpaceBelow`,
   `<br>` as `LineBreak`; a whole `.html` file takes its headings as chapters. `should_abort` is
   polled every 256 elements and texts, after each 4 KiB of skipped text, and around each picture.
   `Html5Normalizer` makes real-world HTML acceptable to the XML parser on the fly; `lookup_entity`
