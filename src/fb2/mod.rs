@@ -1116,15 +1116,11 @@ fn note_link(element: &BytesStart) -> Option<Vec<u8>> {
         let value = attribute.value.as_bytes();
         match local_name(attribute.key.as_ref().as_bytes()) {
             b"type" => note = value == b"note",
-            b"href" => {
-                target = value
-                    .strip_prefix(b"#")
-                    .map(|id| crate::html::percent_decoded(crate::html::attribute_text(id, MAX_NOTE_ID_BYTES + 1)))
-            }
+            b"href" => target = value.strip_prefix(b"#").and_then(|id| crate::html::decoded_id(id, MAX_NOTE_ID_BYTES)),
             _ => {}
         }
     }
-    target.filter(|id| note && !id.is_empty() && id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(id).is_ok())
+    target.filter(|_| note)
 }
 
 /// Where a link that is not to a note leads ([`CssRules::links`]): to the element of an id of the
@@ -1143,10 +1139,8 @@ fn plain_link(element: &BytesStart) -> Option<(bool, Vec<u8>)> {
     }
     let href = href?;
     match href.strip_prefix(b"#") {
-        Some(id) => {
-            let id = crate::html::percent_decoded(crate::html::attribute_text(id, MAX_NOTE_ID_BYTES + 1));
-            (id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some((true, id))
-        }
+        Some([]) => Some((true, Vec::new())),
+        Some(id) => crate::html::decoded_id(id, MAX_NOTE_ID_BYTES).map(|id| (true, id)),
         None if href.is_empty() => None,
         None => Some((false, crate::html::attribute_text(&href, MAX_RUN_BYTES))),
     }
@@ -1159,8 +1153,7 @@ fn element_id(element: &BytesStart) -> Option<Vec<u8>> {
         .with_checks(false)
         .flatten()
         .find(|attribute| attribute.key.as_ref().as_bytes() == b"id")?;
-    let id = crate::html::percent_decoded(crate::html::attribute_text(id.value.as_bytes(), MAX_NOTE_ID_BYTES + 1));
-    (!id.is_empty() && id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some(id)
+    crate::html::decoded_id(id.value.as_bytes(), MAX_NOTE_ID_BYTES)
 }
 
 /// The bytes of a `<binary>` of the book, decoded only when the image sink asks for them.

@@ -10,6 +10,6 @@ mod normalizer;
 mod source;
 
 pub use entities::lookup_entity;
-pub(crate) use entities::{attribute_text, percent_decoded, reference_text};
+pub(crate) use entities::{attribute_text, decoded_id, percent_decoded, reference_text};
 pub use normalizer::Html5Normalizer;
 pub use source::HtmlSource;
