@@ -467,6 +467,22 @@ fn markdown_generated() -> Vec<(String, Vec<u8>)> {
         writeln!(notes, "[^{note}]: The note {note},\n{}\n", words(note % 7 * 5, "dolor")).unwrap();
     }
     texts.push(("footnotes".into(), notes.into_bytes()));
+    // Links: to the anchors of headings (escaped, of a heading with punctuation), to one no
+    // heading has, out of the file, glued to the word before.
+    let mut linked = String::from(
+        "# Contents\n\n- [Chapter one](#chapter-one)\n- [The last, part!](#the-last-part)\n\
+                                   - [Nowhere](#nowhere)\n- [The web](https://example.org/book)\n\n## Chapter one\n\n",
+    );
+    for paragraph in 0..120 {
+        writeln!(
+            linked,
+            "{} see[the end](#the-last-part) or [back](#contents).\n",
+            words(40 + paragraph % 20, "lorem")
+        )
+        .unwrap();
+    }
+    linked.push_str("## The last, part!\n\nThe end, [to the top](#contents) and [one](#chapter%20one).\n");
+    texts.push(("links".into(), linked.into_bytes()));
     texts
 }
 
@@ -809,6 +825,41 @@ fn fb2_generated(images: &Path) -> Vec<(String, Vec<u8>)> {
              <description><title-info><lang>en</lang></title-info></description><body><section><title><p>One</p>\
              </title>{text}</section></body><body name=\"notes\"><title><p>Notes</p></title>{notes}\
              <section><p>no id</p></section></body></FictionBook>"
+        )
+        .into_bytes(),
+    ));
+    // Links: contents to sections and to a paragraph deep in the book, back to the contents, to
+    // an id the book does not have, out of the book, and a section of notes by a plain link.
+    let mut contents = String::from("<section id=\"top\"><title><p>Contents</p></title>");
+    for section in 1..=12 {
+        write!(contents, "<p><a l:href=\"#s{section}\">Section {section}</a></p>").unwrap();
+    }
+    contents.push_str(
+        "<p><a l:href=\"#deep\">Deep</a> <a l:href=\"#nowhere\">Nowhere</a> <a l:href=\"https://example.org\">Web</a> \
+         <a l:href=\"#n1\">Note</a></p></section>",
+    );
+    let mut sections = String::new();
+    for section in 1..=12 {
+        write!(sections, "<section id=\"s{section}\"><title><p>Section {section}</p></title>").unwrap();
+        for paragraph in 0..12 {
+            let id = if section == 11 && paragraph == 5 { " id=\"deep\"" } else { "" };
+            write!(
+                sections,
+                "<p{id}>{} <a l:href=\"#top\">contents</a>, <a l:href=\"#s{}\">next</a>.</p>",
+                words(30 + paragraph * 3, "lorem"),
+                section % 12 + 1
+            )
+            .unwrap();
+        }
+        sections.push_str("</section>");
+    }
+    books.push((
+        "links".into(),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\">\
+             <description><title-info><lang>en</lang></title-info></description><body>{contents}{sections}</body>\
+             <body name=\"notes\"><section id=\"n1\"><title><p>1</p></title><p>The note.</p></section></body>\
+             </FictionBook>"
         )
         .into_bytes(),
     ));
@@ -1279,6 +1330,41 @@ fn generated_epubs(docs: &[(String, String)], images: &Path) -> Vec<(String, Vec
     ];
     let toc = [("text/chapter.xhtml", "Chapter"), ("text/rear.xhtml#r1", "Notes"), ("text/plain.xhtml", "More")];
     books.push(("notes.epub".into(), epub(&documents, &toc, None, images)));
+    // Links: a contents document to the start of a chapter, to an id of another (escaped), to
+    // an id of its own, to a document missing from the archive, to an id nowhere, out of the
+    // book; chapters that link back and on, the second long.
+    let contents = "<h1 id=\"here\">Contents</h1><p><a href=\"one.xhtml\">One</a></p>\
+        <p><a href=\"two.xhtml#s%C3%A95\">Two, section 5</a></p><p><a href=\"#here\">Here</a></p>\
+        <p><a href=\"missing-gone.xhtml\">Gone</a> <a href=\"two.xhtml#nowhere\">Nowhere</a> \
+        <a href=\"https://example.org/book\">The web</a> <a href=\"../other.xhtml\">Other</a></p>";
+    let one: String = (0..20)
+        .map(|paragraph| {
+            format!(
+                "<p>{} <a href=\"two.xhtml#s\u{e9}5\">section five</a> or <a href=\"contents.xhtml\">contents</a>.</p>",
+                "lorem ".repeat(paragraph % 10 + 20)
+            )
+        })
+        .collect();
+    let mut two = String::new();
+    for section in 1..=10 {
+        write!(two, "<h2 id=\"s\u{e9}{section}\">Section {section}</h2>").unwrap();
+        for paragraph in 0..10 {
+            write!(
+                two,
+                "<p>{} <a href=\"contents.xhtml#here\">back</a> <span id=\"p{section}-{paragraph}\">mark</span>.</p>",
+                "ipsum ".repeat(paragraph * 4 + 25)
+            )
+            .unwrap();
+        }
+    }
+    let documents = [
+        ("contents", html_document(contents)),
+        ("one", html_document(&format!("<h1>One</h1>{one}"))),
+        ("missing-gone", String::new()),
+        ("two", html_document(&format!("<h1>Two</h1>{two}"))),
+    ];
+    let toc = [("text/contents.xhtml", "Contents"), ("text/one.xhtml", "One"), ("text/two.xhtml#s\u{e9}5", "Five")];
+    books.push(("links.epub".into(), epub(&documents, &toc, None, images)));
     books
 }
 

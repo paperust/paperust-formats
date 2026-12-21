@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use corpus::Book;
 use paperust_doc::{
-    Event, EventSource, Image, ImageHandle, ImageSink, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
+    Event, EventSource, Image, ImageHandle, ImageSink, Link, MAX_RUN_BYTES, Picture, PictureBytes, SourcePos,
 };
 use paperust_formats::html::HtmlSource;
 use paperust_formats::{BookSource, Chapters, CssRules, Fb2Source, LongBlocks, MarkdownSource, TextSource, ZipLimits};
@@ -76,6 +76,11 @@ fn digest(name: &str, source: &mut dyn EventSource) -> (u64, usize) {
                 assert!(located.pos >= last, "{name}: {:?} at {:?} after {last:?}", located.event, located.pos);
                 if let Event::Run { text, .. } | Event::Marker { text, .. } = located.event {
                     assert!(text.len() <= MAX_RUN_BYTES, "{name}: a run of {} bytes", text.len());
+                }
+                if let Event::Target(text) | Event::LinkStart(Link::Internal { id: text, .. } | Link::External(text)) =
+                    located.event
+                {
+                    assert!(text.len() <= MAX_RUN_BYTES, "{name}: a link or target of {} bytes", text.len());
                 }
                 last = located.pos;
                 writeln!(out, "{:?} {:?}", located.pos, located.event).unwrap();
@@ -155,10 +160,16 @@ fn markdown_digests(rules: CssRules) -> Vec<(String, u64)> {
     digests
 }
 
-/// The events of parser version 4: those of version 3 but for the books of [`MARKDOWN_NOTES`].
+/// The events of parser version 5: those of version 4 but for the books of [`MARKDOWN_LINKS`].
 #[test]
 fn markdown_events_keep_their_digests() {
-    assert_digests(&markdown_digests(CssRules::CURRENT), &with_changes(MARKDOWN, &[MARKDOWN_NOTES]));
+    assert_digests(&markdown_digests(CssRules::CURRENT), &with_changes(MARKDOWN, &[MARKDOWN_NOTES, MARKDOWN_LINKS]));
+}
+
+/// The events of parser version 4: those of version 3 but for the books of [`MARKDOWN_NOTES`].
+#[test]
+fn markdown_events_of_version_4_keep_their_digests() {
+    assert_digests(&markdown_digests(CssRules::VERSION_4), &with_changes(MARKDOWN, &[MARKDOWN_NOTES]));
 }
 
 /// Without notes, the events of version 3.
@@ -214,10 +225,16 @@ fn fb2_digests(rules: CssRules) -> Vec<(String, u64)> {
     digests
 }
 
-/// The events of parser version 4: those of version 3 but for the books of [`FB2_NOTES`].
+/// The events of parser version 5: those of version 4 but for the books of [`FB2_LINKS`].
 #[test]
 fn fb2_events_keep_their_digests() {
-    assert_digests(&fb2_digests(CssRules::CURRENT), &with_changes(FB2, &[FB2_NOTES]));
+    assert_digests(&fb2_digests(CssRules::CURRENT), &with_changes(FB2, &[FB2_NOTES, FB2_LINKS]));
+}
+
+/// The events of parser version 4: those of version 3 but for the books of [`FB2_NOTES`].
+#[test]
+fn fb2_events_of_version_4_keep_their_digests() {
+    assert_digests(&fb2_digests(CssRules::VERSION_4), &with_changes(FB2, &[FB2_NOTES]));
 }
 
 /// Without notes, the events of version 3.
@@ -249,10 +266,16 @@ fn html_digests(rules: CssRules) -> Vec<(String, u64)> {
     digests
 }
 
-/// The events of parser version 4: those of version 3 but for the books of [`HTML_NOTES`].
+/// The events of parser version 5: those of version 4 but for the books of [`HTML_LINKS`].
 #[test]
 fn html_and_epub_events_keep_their_digests() {
-    assert_digests(&html_digests(CssRules::CURRENT), &with_changes(HTML, &[HTML_SIZES, HTML_NOTES]));
+    assert_digests(&html_digests(CssRules::CURRENT), &with_changes(HTML, &[HTML_SIZES, HTML_NOTES, HTML_LINKS]));
+}
+
+/// The events of parser version 4: those of version 3 but for the books of [`HTML_NOTES`].
+#[test]
+fn html_and_epub_events_of_version_4_keep_their_digests() {
+    assert_digests(&html_digests(CssRules::VERSION_4), &with_changes(HTML, &[HTML_SIZES, HTML_NOTES]));
 }
 
 /// The events of parser version 3: those of version 2 but for the books of [`HTML_SIZES`].
@@ -383,6 +406,59 @@ const TEXT: &[(&str, u64)] = &[
     ("random 22", 0xfe810879e65d6652),
     ("random 23", 0x5279db3a9ca8c7de),
 ];
+
+/// The books whose events parser version 5 changed, and their digests now: those with links
+/// or ids (and headings, in Markdown).
+const MARKDOWN_LINKS: &[(&str, u64)] = &[
+    ("features.md", 0xa6a54d32da222cb0),
+    ("features.md.zip:docs/features.md", 0xa6a54d32da222cb0),
+    ("library.zip:Лорем/Ипсум/features.md", 0xa6a54d32da222cb0),
+    ("reference.md", 0x45e15edcfe4d1713),
+    ("hostile/bom.md", 0x336aee7c2050d4ab),
+    ("headings", 0x99c4cc28a9d4359e),
+    ("text after blocks", 0x84acf9a6a09183fd),
+    ("glued styles", 0xa9da1cab74508d1c),
+    ("heading of 700", 0x83ae1e882456f054),
+    ("arabic", 0x48d18c4cd4341d87),
+    ("cjk", 0x026c14563351fbc9),
+    ("crlf", 0x18b5066d241fcf1a),
+    ("broken utf-8", 0xf24087a260678475),
+    ("nfd", 0x8d0143c48f1db25a),
+    ("many headings", 0xf42242cb190e0b12),
+    ("cp1251", 0xd1f202897ef90ef3),
+    ("koi8-r", 0x9e5936b80ccf0e54),
+    ("random 0", 0x51c768e01e38634e),
+    ("random 1", 0xe4d4dbc6f87fe267),
+    ("random 2", 0x8137f4dd4675cf05),
+    ("random 3", 0x510bf25138fa8f3b),
+    ("random 4", 0xa008e7db82baf61f),
+    ("random 5", 0x51a3441d69c1a8dc),
+    ("random 6", 0x66e9244de6d8b7f7),
+    ("random 7", 0xca61c662b0a9151e),
+    ("random 8", 0x38c4f29892c29396),
+    ("random 9", 0x2416db5df51331a3),
+    ("random 10", 0x757633a206f5f684),
+    ("random 11", 0x49ea6db169ff9376),
+    ("random 12", 0x9763022de24ef2a2),
+    ("random 13", 0x8ed8bc85429a527c),
+    ("random 14", 0x11293a6469a2b1d3),
+    ("random 15", 0x4e82a052acd48d3d),
+    ("random 16", 0x7a2d9b24130de3df),
+    ("random 17", 0xff05f51f91d668ba),
+    ("random 18", 0x7b400b86d7493600),
+    ("random 19", 0xde6c2dffe6c542fb),
+    ("random 20", 0x40831e862dda3480),
+    ("random 21", 0x9f52798b4a3952a2),
+    ("random 22", 0x73062605b8374a8e),
+    ("random 23", 0x0a51ef749bf8abaa),
+    ("random 26", 0x66f8ff7d7a2cdcbf),
+    ("random 27", 0xbdfe5ad05fe68f28),
+    ("random 28", 0x595f3d76434efbb4),
+    ("random 29", 0xfafc047aa4439f1d),
+    ("footnotes", 0x425eca7cec947490),
+    ("links", 0xcc4597c25f79cb03),
+];
+
 /// The books whose events parser version 4 changed, and their digests now: those with notes.
 const MARKDOWN_NOTES: &[(&str, u64)] = &[("footnotes", 0x14f7dde9f39ba4d8)];
 
@@ -459,9 +535,25 @@ const MARKDOWN: &[(&str, u64)] = &[
     ("random 28", 0xf680ffded65dd0b4),
     ("random 29", 0xa1dd344d7bd2b0db),
     ("footnotes", 0x4f5fd9106e2645f5),
+    ("links", 0x5629258e9225489e),
 ];
+
+/// The books whose events parser version 5 changed, and their digests now: those with links
+/// or ids (and headings, in Markdown).
+const FB2_LINKS: &[(&str, u64)] = &[
+    ("notes", 0x2eaa192e18180c18),
+    ("notes +pictures", 0x2eaa192e18180c18),
+    ("links", 0x5f79c9ddb06d0835),
+    ("links +pictures", 0x5f79c9ddb06d0835),
+];
+
 /// The books whose events parser version 4 changed, and their digests now: those with notes.
-const FB2_NOTES: &[(&str, u64)] = &[("notes", 0xe8c1525f03513c80), ("notes +pictures", 0xe8c1525f03513c80)];
+const FB2_NOTES: &[(&str, u64)] = &[
+    ("notes", 0xe8c1525f03513c80),
+    ("notes +pictures", 0xe8c1525f03513c80),
+    ("links", 0x25d2d43365cbbb35),
+    ("links +pictures", 0x25d2d43365cbbb35),
+];
 
 /// The digests of parser version 3 ([`CssRules::VERSION_3`]).
 const FB2: &[(&str, u64)] = &[
@@ -645,6 +737,8 @@ const FB2: &[(&str, u64)] = &[
     ("random 39 +pictures", 0x47166b1b1de233c5),
     ("notes", 0x010c510568276cc5),
     ("notes +pictures", 0x010c510568276cc5),
+    ("links", 0xa089009a3de933ba),
+    ("links +pictures", 0xa089009a3de933ba),
     ("generated.fb2.zip:every-element.fb2", 0xce11eb0aa04d40e7),
     ("generated.fb2.zip:every-element.fb2 +pictures", 0xce11eb0aa04d40e7),
     ("generated.fb2.zip:pictures.fb2", 0x17d53cdfe0ff17ff),
@@ -690,6 +784,134 @@ const HTML_SIZES: &[(&str, u64)] = &[
     ("notes.epub", 0xf82af9d1b88665f2),
     ("notes.epub +pictures", 0xf82af9d1b88665f2),
     ("generated.html.zip:every-element.html", 0x0d4c93592e68fad7),
+];
+
+/// The books whose events parser version 5 changed, and their digests now: those with links
+/// or ids (and headings, in Markdown).
+const HTML_LINKS: &[(&str, u64)] = &[
+    ("images.epub", 0x1995fc20ec10b746),
+    ("images.epub +pictures", 0x098abc6bfce8c4d2),
+    ("hostile/spine-self.epub", 0xd3771ce201f62e07),
+    ("hostile/spine-self.epub +pictures", 0xd3771ce201f62e07),
+    ("every element.html", 0x0288c7f58893df89),
+    ("pictures.html", 0x1fb7d3e4e2a8edd8),
+    ("footnotes.html", 0x9958aaadbdc70bd3),
+    ("random 0.html", 0x9c4e28361d48658c),
+    ("random 1.html", 0x3d05198e49bd120e),
+    ("random 2.html", 0x8c9bb477231fa769),
+    ("random 3.html", 0x8e607a1ca6c64797),
+    ("random 4.html", 0xa3536d3e31607e6d),
+    ("random 5.html", 0x0d1be893538f9c66),
+    ("random 6.html", 0x4e9b783fa1716193),
+    ("random 7.html", 0x4916813ce7f99308),
+    ("random 8.html", 0x293f49c2f3c5937f),
+    ("random 9.html", 0xdca1fb2429608839),
+    ("random 10.html", 0x8e8a2255aa0edb5d),
+    ("random 11.html", 0x64601672751ad50e),
+    ("random 12.html", 0xa83f359d952be667),
+    ("random 13.html", 0x528441b27f4cde08),
+    ("random 14.html", 0xa652704a6d72e11c),
+    ("random 15.html", 0x72d4cd9b603f6ed3),
+    ("random 16.html", 0x35de566a3782fc50),
+    ("random 17.html", 0x850362f4b03175ec),
+    ("random 18.html", 0xf57c52f35ecb1dc4),
+    ("random 19.html", 0x8e43ec6d31717357),
+    ("random 20.html", 0x6173506ad97624ae),
+    ("random 21.html", 0x32ee4ef324fb36bf),
+    ("random 22.html", 0x553434142d7f9fb1),
+    ("random 23.html", 0x1e977da3a2ab8193),
+    ("random 25.html", 0x5af68ead6d28569b),
+    ("random 26.html", 0x8bc6bee22ef13ca5),
+    ("random 27.html", 0x04e66d77ecca527c),
+    ("random 28.html", 0x116fbeaf54f95035),
+    ("every element.epub", 0xcd24276b3c39c0b8),
+    ("every element.epub +pictures", 0xcd24276b3c39c0b8),
+    ("pictures.epub", 0xd100ea78caba8496),
+    ("pictures.epub +pictures", 0x75ad16b1dc6f33b6),
+    ("footnotes.epub", 0xa52f43e61c88b5f3),
+    ("footnotes.epub +pictures", 0xa52f43e61c88b5f3),
+    ("random 0.epub", 0x65c28e8b22394caf),
+    ("random 0.epub +pictures", 0x1d5d141baf14f22d),
+    ("random 1.epub", 0x07b9182bc6f3009c),
+    ("random 1.epub +pictures", 0x42743671af462e01),
+    ("random 2.epub", 0xe95ed19cf42a2a98),
+    ("random 2.epub +pictures", 0xebeca1041ee1bae2),
+    ("random 3.epub", 0x5ea3a698d0f6da37),
+    ("random 3.epub +pictures", 0xe2218158a33697fa),
+    ("random 4.epub", 0x1774040fa7bc72ea),
+    ("random 4.epub +pictures", 0xb6ba56a64bfcbefc),
+    ("random 5.epub", 0xa89784041a7acc54),
+    ("random 5.epub +pictures", 0xaa8aee144d0183f8),
+    ("random 6.epub", 0xa44452c7dd573a37),
+    ("random 6.epub +pictures", 0xd8038f58171e4c94),
+    ("random 7.epub", 0x59b1da2d57e3f528),
+    ("random 7.epub +pictures", 0x80c6bf184e6da929),
+    ("random 8.epub", 0x9705a78ae912a824),
+    ("random 8.epub +pictures", 0x8795282e41257267),
+    ("random 9.epub", 0x23774a2fe3ec274e),
+    ("random 9.epub +pictures", 0xb002ea1b96f44272),
+    ("random 10.epub", 0x42cb8ba3a15c0d14),
+    ("random 10.epub +pictures", 0x8414e8227b223cd4),
+    ("random 11.epub", 0x4f7dbff154ce6c6e),
+    ("random 11.epub +pictures", 0x43cac84bbe61ad2d),
+    ("random 12.epub", 0x385b5a7c9da58bd8),
+    ("random 12.epub +pictures", 0x1e4c4c3bf0d1005c),
+    ("random 13.epub", 0x7761942857686bcc),
+    ("random 13.epub +pictures", 0x165f0316481b10b7),
+    ("random 14.epub", 0xaeabe2b245197c36),
+    ("random 14.epub +pictures", 0xc4a4f39afff2c52e),
+    ("random 15.epub", 0x86d5751b15b749e1),
+    ("random 15.epub +pictures", 0x65fd21d3beda8d8a),
+    ("random 16.epub", 0xe5530b050f6a99f0),
+    ("random 16.epub +pictures", 0xc735a9922e30d86b),
+    ("random 17.epub", 0xa9fbb34a5eff1b26),
+    ("random 17.epub +pictures", 0xaf4e69008e508789),
+    ("random 18.epub", 0x10df2e1996bd9bab),
+    ("random 18.epub +pictures", 0x7d967dd3b8bbbf49),
+    ("random 19.epub", 0x6ed1468e02b109e7),
+    ("random 19.epub +pictures", 0xfcf0ac9263ad4b2e),
+    ("random 20.epub", 0x31b09582cb07a80e),
+    ("random 20.epub +pictures", 0x028b1ce62e039e31),
+    ("random 21.epub", 0xb52241676ffd3858),
+    ("random 21.epub +pictures", 0x7939d51dbf67f266),
+    ("random 22.epub", 0x864fecb53e6b4111),
+    ("random 22.epub +pictures", 0x00a6093840f0da43),
+    ("random 23.epub", 0x442535ef980fdf9c),
+    ("random 23.epub +pictures", 0x4e8eb837c72a4100),
+    ("random 25.epub", 0x894f5c8b7ec426fb),
+    ("random 25.epub +pictures", 0x6309e5b9bbd6a113),
+    ("random 26.epub", 0x0bdd52d3067fce8f),
+    ("random 26.epub +pictures", 0x155b8cc877f2c130),
+    ("random 27.epub", 0x3a4e30388dc4d516),
+    ("random 27.epub +pictures", 0x3fa977e113cf7de1),
+    ("random 28.epub", 0x20716465ca60f9d5),
+    ("random 28.epub +pictures", 0x9f7b801f636c5f3f),
+    ("many.epub", 0x356d81d67bae6490),
+    ("many.epub +pictures", 0xf6b90a990b62726a),
+    ("many without toc.epub", 0x64a0f9492146b9ab),
+    ("many without toc.epub +pictures", 0x4e5710bdc2c33143),
+    ("too much css.epub", 0xbde2bbf219d8adb8),
+    ("too much css.epub +pictures", 0x8bda7a51e1f88874),
+    ("random book 0.epub", 0xafb6a5e8abecc4c0),
+    ("random book 0.epub +pictures", 0x5182e153d5bc6596),
+    ("random book 1.epub", 0x22ff190103cf4db3),
+    ("random book 1.epub +pictures", 0xefa7a4976ed2d918),
+    ("random book 2.epub", 0x8daa66eeb06f4156),
+    ("random book 2.epub +pictures", 0xf0feb97ca98b45d2),
+    ("random book 3.epub", 0x881ebc2d6d816303),
+    ("random book 3.epub +pictures", 0x97c569c6e98c01ec),
+    ("random book 4.epub", 0x88b9a708aa0d8b4d),
+    ("random book 4.epub +pictures", 0x7f7e8d145195ccd8),
+    ("random book 5.epub", 0x02319a6e7bf28f4a),
+    ("random book 5.epub +pictures", 0x3f8907c14d67a704),
+    ("css.epub", 0xf0e5ba16ed5d8a5d),
+    ("css.epub +pictures", 0xf0e5ba16ed5d8a5d),
+    ("notes.epub", 0xe6a7dd9168f91510),
+    ("notes.epub +pictures", 0xe6a7dd9168f91510),
+    ("links.epub", 0x3a99c28d9edf348f),
+    ("links.epub +pictures", 0x3a99c28d9edf348f),
+    ("generated.html.zip:every-element.html", 0x0288c7f58893df89),
+    ("generated.html.zip:pictures.html", 0x1fb7d3e4e2a8edd8),
 ];
 
 /// The books whose events parser version 4 changed, and their digests now: those with notes.
@@ -967,6 +1189,8 @@ const HTML: &[(&str, u64)] = &[
     ("css.epub +pictures", 0xa5116c4dd0b05a62),
     ("notes.epub", 0xf1e758ff0042438a),
     ("notes.epub +pictures", 0xf1e758ff0042438a),
+    ("links.epub", 0xb3c3191f14948d09),
+    ("links.epub +pictures", 0xb3c3191f14948d09),
     ("generated.html.zip:every-element.html", 0x0406596a88360afd),
     ("generated.html.zip:pictures.html", 0x6739a0ea53652de8),
     ("generated.html.zip:paragraph-5000.html", 0xa273a7beb374d72a),

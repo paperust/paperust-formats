@@ -41,7 +41,8 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write as _};
 use std::path::PathBuf;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, InlineStyle, Located, NoteId, Progress, Role, SourcePos,
+    Align, Baseline, Block, Direction, Event, EventSource, InlineStyle, Link, Located, NoteId, Progress, Role,
+    SourcePos,
 };
 use paperust_text::{Codepoints, LANGUAGE_SAMPLE_BYTES, normalize_nfc};
 
@@ -140,11 +141,17 @@ enum Ready {
     /// The definition of the note `MarkdownSource::label`.
     NoteStart,
     NoteEnd,
+    /// The link to `MarkdownSource::href`: to a heading of the file, or outside it.
+    LinkStart(bool),
+    LinkEnd,
+    /// The heading whose anchor is `MarkdownSource::href`.
+    Target,
 }
 
 /// The most events one step makes: a rule closes the block before it (the direction and the
-/// last word of that block, its end), opens its own, adds its marker and closes it.
-const READY_SIZE: usize = 8;
+/// last word of that block, the end of a link it ends, its end), opens its own, adds its marker
+/// and closes it.
+const READY_SIZE: usize = 10;
 
 /// Events made by a step and not pulled yet, with their positions, in a ring that needs no heap.
 #[derive(Debug, Clone, Copy)]
@@ -263,6 +270,15 @@ pub struct MarkdownSource {
     /// being read.
     select: Option<u64>,
     in_note: bool,
+
+    /// Links and the anchors of the headings ([`CssRules::links`]).
+    links: bool,
+    /// The anchor or URL of the `LinkStart` or the `Target` waiting.
+    href: Vec<u8>,
+    /// A link is being read: its words are those of its text.
+    in_link: bool,
+    /// The link ended inside the word being read: its `LinkEnd` follows the word's run.
+    link_end_pending: bool,
 }
 
 impl MarkdownSource {
@@ -305,6 +321,10 @@ impl MarkdownSource {
             in_definition: false,
             select: None,
             in_note: false,
+            links: CssRules::CURRENT.links,
+            href: Vec::new(),
+            in_link: false,
+            link_end_pending: false,
         }
     }
 
@@ -312,6 +332,7 @@ impl MarkdownSource {
     /// first pull.
     pub fn set_css_rules(&mut self, rules: CssRules) {
         self.notes = rules.notes;
+        self.links = rules.links;
     }
 
     /// Opens the file; the first time, guesses the encoding and the language and opens the first
@@ -563,6 +584,9 @@ impl MarkdownSource {
             self.ready.push(Ready::Word { style: self.style(), glue: self.word_glued }, self.word_start);
             self.open = Open::Words;
         }
+        if std::mem::take(&mut self.link_end_pending) {
+            self.ready.push(Ready::LinkEnd, self.word_start);
+        }
         self.after_style = end == WordEnd::Style;
     }
 
@@ -668,6 +692,43 @@ impl MarkdownSource {
                 self.bold = true;
                 self.header = true;
                 self.title.clear();
+                if self.links && !self.in_note {
+                    let start = at.saturating_sub(self.line_decoded) as usize;
+                    self.href = heading_anchor(self.line.get(start..).unwrap_or_default());
+                    if !self.href.is_empty() {
+                        self.ready.push(Ready::Target, at);
+                    }
+                }
+            }
+            Token::LinkTextStart(url) if self.links && !self.in_note => {
+                if self.link_end_pending {
+                    // The word the last link ended in is its own: the word goes on in this link,
+                    // glued.
+                    self.end_word(WordEnd::Style);
+                }
+                let url = self.line[url.start as usize..url.end as usize].trim_ascii();
+                let internal = url.first() == Some(&b'#');
+                self.href = if internal {
+                    crate::html::percent_decoded(url[1..].to_vec())
+                } else {
+                    crate::html::attribute_text(url, paperust_doc::MAX_RUN_BYTES)
+                };
+                if internal
+                    && (self.href.len() > paperust_doc::MAX_RUN_BYTES || std::str::from_utf8(&self.href).is_err())
+                {
+                    return;
+                }
+                // A word being read before the link goes on in it: the link starts with it.
+                let at = if self.word.is_empty() { at } else { at.min(self.word_start) };
+                self.ready.push(Ready::LinkStart(internal), at);
+                self.in_link = true;
+            }
+            Token::LinkTextEnd if std::mem::take(&mut self.in_link) => {
+                if self.word.is_empty() {
+                    self.ready.push(Ready::LinkEnd, at);
+                } else {
+                    self.link_end_pending = true;
+                }
             }
             Token::HeaderEnd => {
                 self.end_word(WordEnd::Space);
@@ -735,7 +796,7 @@ impl MarkdownSource {
             }
             Token::StrikeStart
             | Token::StrikeEnd
-            | Token::LinkTextStart
+            | Token::LinkTextStart(_)
             | Token::LinkTextEnd
             | Token::LinkUrl(_)
             | Token::ImageAltEnd
@@ -760,9 +821,38 @@ impl MarkdownSource {
             Ready::NoteRef => Event::NoteRef { spine: 0, id: std::str::from_utf8(&self.label).unwrap_or_default() },
             Ready::NoteStart => Event::NoteStart(std::str::from_utf8(&self.label).unwrap_or_default()),
             Ready::NoteEnd => Event::NoteEnd,
+            Ready::LinkStart(internal) => {
+                let href = std::str::from_utf8(&self.href).unwrap_or_default();
+                Event::LinkStart(if internal { Link::Internal { spine: 0, id: href } } else { Link::External(href) })
+            }
+            Ready::LinkEnd => Event::LinkEnd,
+            Ready::Target => Event::Target(std::str::from_utf8(&self.href).unwrap_or_default()),
         };
         Located { pos: SourcePos::new(0, at), event }
     }
+}
+
+/// The anchor of a heading, as GitHub makes it from the heading's line (from its `#`s on): its
+/// text in lower case, its spaces as hyphens, its letters, digits, hyphens and underscores kept
+/// and everything else left out, at most [`paperust_doc::MAX_RUN_BYTES`] bytes. Empty for a
+/// heading without such characters. A second heading of the same text has the same anchor, which
+/// leads to the first.
+fn heading_anchor(line: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim_start_matches('#').trim().trim_end_matches('#').trim();
+    let mut anchor = String::new();
+    for c in text.chars().flat_map(char::to_lowercase) {
+        let kept = match c {
+            ' ' => '-',
+            c if c.is_alphanumeric() || c == '-' || c == '_' => c,
+            _ => continue,
+        };
+        if anchor.len() + kept.len_utf8() > paperust_doc::MAX_RUN_BYTES {
+            break;
+        }
+        anchor.push(kept);
+    }
+    anchor.into_bytes()
 }
 
 /// Adds a word to a chapter title, separated by a space, if the title stays within
@@ -1090,6 +1180,68 @@ third
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Links: to the anchor of a heading (escaped) and out of the file; a word a link ends in is
+    /// the link's, and a word cut by two links goes on glued into the second. Every heading is a
+    /// target by the anchor GitHub gives it.
+    #[test]
+    fn links_and_heading_anchors() {
+        let text = "## \u{c9}t\u{e9}, 2.0 & *more* ##\n\nSee [the top](#\u{e9}t\u{e9}-20--more), [a](#x)[b](b.md) \
+                    [web](https://x.org/a_(b)).\n\n# !?\n";
+        let expected = [
+            "0:lang en",
+            "0:<Paragraph Default>",
+            "0:</>",
+            "0:<Heading(2) Center>",
+            "0:Target(\"\u{e9}t\u{e9}-20--more\")",
+            "3:**\u{c9}t\u{e9},**",
+            "10:**2.0**",
+            "14:**&**",
+            "17:***more***",
+            "23:**##**",
+            "25:chapter \u{c9}t\u{e9}, 2.0 & more ##",
+            "25:</>",
+            "25:/",
+            "26:<Paragraph Default>",
+            "27:See",
+            "31:LinkStart(Internal { spine: 0, id: \"\u{e9}t\u{e9}-20--more\" })",
+            "32:the",
+            "36:top,",
+            "36:LinkEnd",
+            "59:LinkStart(Internal { spine: 0, id: \"x\" })",
+            "60:a",
+            "60:LinkEnd",
+            "66:LinkStart(External(\"b.md\"))",
+            "67:+b",
+            "67:LinkEnd",
+            "76:LinkStart(External(\"https://x.org/a_(b\"))",
+            // The URL ends at the first parenthesis; the word goes on to the space.
+            "77:web).",
+            "77:LinkEnd",
+            "103:/",
+            "104:</>",
+            "104:<Paragraph Default>",
+            "105:</>",
+            // A heading of no letters or digits has no anchor.
+            "105:<Heading(1) Center>",
+            "107:**!?**",
+            "109:chapter !?",
+            "109:</>",
+            "109:/",
+        ];
+        for pause_every in [1, 3, 1000] {
+            assert_eq!(events("links", text.as_bytes(), pause_every), expected, "paused every {pause_every}");
+        }
+        let dir = scratch("links-off");
+        let path = dir.join("book.md");
+        std::fs::write(&path, text).unwrap();
+        let mut off = MarkdownSource::new(&path);
+        off.set_css_rules(CssRules::VERSION_4);
+        while let Some(located) = off.next_event().unwrap() {
+            assert!(!matches!(located.event, Event::LinkStart(_) | Event::LinkEnd | Event::Target(_)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn blocks_words_and_positions() {
         let text = "# Lorem *ipsum*\n\n- one\ntwo **b**old\n\n> quote\n";
@@ -1098,6 +1250,7 @@ third
             "0:<Paragraph Default>",
             "0:</>",
             "0:<Heading(1) Center>",
+            "0:Target(\"lorem-ipsum\")",
             "2:**Lorem**",
             "9:***ipsum***",
             "15:chapter Lorem ipsum",

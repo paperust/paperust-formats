@@ -48,8 +48,8 @@ use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 
 use paperust_doc::{
-    Align, Block, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Located, NoteId, Picture,
-    PictureBytes, Progress, Role, SourcePos,
+    Align, Block, Direction, Event, EventSource, Image, ImageHandle, ImageSink, InlineStyle, Link, Located,
+    MAX_RUN_BYTES, NoteId, Picture, PictureBytes, Progress, Role, SourcePos,
 };
 use paperust_text::{Codepoints, normalize_nfc};
 use quick_xml::Reader;
@@ -140,12 +140,18 @@ enum Ready {
     /// The body of the note `Fb2Source::note_id`.
     NoteStart,
     NoteEnd,
+    /// The link to `Fb2Source::href`: to an id of the book, or outside it.
+    LinkStart(bool),
+    LinkEnd,
+    /// The element with the id `Fb2Source::target_id`.
+    Target,
 }
 
 /// The most events one step makes: a picture in a paragraph ends the word (its direction, its
-/// run) and the block, opens the placeholder's block, adds the placeholder, ends it, and opens the
-/// block the paragraph goes on in: seven. A `<title>` makes six.
-const READY_SIZE: usize = 8;
+/// run, the end of a link it ends) and the block, opens the placeholder's block, adds the
+/// placeholder, ends it, and opens the block the paragraph goes on in: eight. A `<title>` makes
+/// eight with its target.
+const READY_SIZE: usize = 12;
 
 /// Events made by a step and not pulled yet, with their positions, in a ring that needs no heap.
 #[derive(Debug, Clone, Copy)]
@@ -295,6 +301,17 @@ pub struct Fb2Source {
     select: Option<u64>,
     /// The depth of the section of that note while it is read.
     note_depth: i32,
+
+    /// Links and targets ([`CssRules::links`]).
+    links: bool,
+    /// The depth of the `<a>` of the link being read.
+    href_depth: Option<i32>,
+    /// The id the link leads to, or its URL, of the `LinkStart` waiting.
+    href: Vec<u8>,
+    /// The link ended inside the word being read: its `LinkEnd` follows the word's run.
+    link_end_pending: bool,
+    /// The id of the `Target` waiting.
+    target_id: Vec<u8>,
 }
 
 impl Fb2Source {
@@ -348,6 +365,11 @@ impl Fb2Source {
             note_id: Vec::new(),
             select: None,
             note_depth: NO_DEPTH,
+            links: CssRules::CURRENT.links,
+            href_depth: None,
+            href: Vec::new(),
+            link_end_pending: false,
+            target_id: Vec::new(),
         }
     }
 
@@ -366,6 +388,7 @@ impl Fb2Source {
     /// pull.
     pub fn set_css_rules(&mut self, rules: CssRules) {
         self.notes = rules.notes;
+        self.links = rules.links;
     }
 
     /// Whether a word that the element `name` cuts is glued: one of style, and with notes a
@@ -572,6 +595,9 @@ impl Fb2Source {
         }
         let Some(open) = self.open.as_mut() else {
             self.word.clear();
+            if std::mem::take(&mut self.link_end_pending) {
+                self.ready.push(Ready::LinkEnd, self.word_start);
+            }
             return;
         };
         open.words = true;
@@ -584,7 +610,26 @@ impl Fb2Source {
         }
         let style = self.style();
         self.ready.push(Ready::Word(style, self.word_glued), self.word_start);
+        if std::mem::take(&mut self.link_end_pending) {
+            self.ready.push(Ready::LinkEnd, self.word_start);
+        }
         self.link_words |= self.link.is_some();
+    }
+
+    /// The end of the link being read, if any: after the word being read, which the link does
+    /// not cut, or now.
+    fn end_href(&mut self, at: u64) {
+        if std::mem::take(&mut self.link_end_pending) {
+            self.push(Ready::LinkEnd, at);
+        }
+        if self.href_depth.take().is_none() {
+            return;
+        }
+        if self.has_word() {
+            self.link_end_pending = true;
+        } else {
+            self.push(Ready::LinkEnd, at);
+        }
     }
 
     /// Ends the word at a change of style; a word after it, without white space between, is glued.
@@ -727,11 +772,22 @@ impl Fb2Source {
                 self.bold_until_depth = self.bold_until_depth.min(self.depth);
             }
             b"image" => picture = self.on_image(element, at, empty),
-            b"a" if self.notes && self.link.is_none() && !empty => {
-                if let Some(target) = note_link(element) {
+            b"a" if !empty => {
+                if let Some(target) = note_link(element).filter(|_| self.notes && self.link.is_none()) {
                     // The reference is a word of its own, glued to the word it follows.
                     self.flush_word_at_style();
                     (self.link, self.link_words, self.link_target) = (Some(self.depth), false, target);
+                } else if let Some((internal, href)) = plain_link(element).filter(|_| self.links && !self.in_note()) {
+                    if self.link_end_pending {
+                        // The word the last link ended in is its own: the word goes on in this
+                        // link, glued.
+                        self.flush_word_at_style();
+                    }
+                    // Links do not nest: one open ends.
+                    self.end_href(at);
+                    self.link_end_pending = false;
+                    (self.href_depth, self.href) = (Some(self.depth), href);
+                    self.push(Ready::LinkStart(internal), at);
                 }
             }
             b"empty-line" => {
@@ -748,6 +804,13 @@ impl Fb2Source {
                 self.push(Ready::EmptyLine, at);
             }
             _ => {}
+        }
+        if self.links
+            && !self.in_note()
+            && let Some(id) = element_id(element)
+        {
+            self.target_id = id;
+            self.push(Ready::Target, at);
         }
         self.depth += 1;
         picture
@@ -799,6 +862,10 @@ impl Fb2Source {
             return;
         }
 
+        if name == b"a" && self.href_depth == Some(self.depth) {
+            self.end_href(at);
+            return;
+        }
         if name == b"a" && self.link == Some(self.depth) {
             // The word that ends the reference, then the reference; the word after it is glued.
             self.flush_word_at_style();
@@ -819,7 +886,11 @@ impl Fb2Source {
             return;
         }
         match name {
-            b"body" => self.in_body = false,
+            b"body" => {
+                // A link open at the end of the book ends with it.
+                self.end_href(at);
+                self.in_body = false;
+            }
             b"title" | b"subtitle" => {
                 if name == b"title" {
                     // The last word, while it still counts as part of the title.
@@ -1021,6 +1092,12 @@ impl Fb2Source {
             }
             Ready::NoteStart => Event::NoteStart(std::str::from_utf8(&self.note_id).unwrap_or_default()),
             Ready::NoteEnd => Event::NoteEnd,
+            Ready::LinkStart(internal) => {
+                let href = std::str::from_utf8(&self.href).unwrap_or_default();
+                Event::LinkStart(if internal { Link::Internal { spine: 0, id: href } } else { Link::External(href) })
+            }
+            Ready::LinkEnd => Event::LinkEnd,
+            Ready::Target => Event::Target(std::str::from_utf8(&self.target_id).unwrap_or_default()),
         };
         Located { pos: SourcePos::new(0, at), event }
     }
@@ -1048,6 +1125,31 @@ fn note_link(element: &BytesStart) -> Option<Vec<u8>> {
         }
     }
     target.filter(|id| note && !id.is_empty() && id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(id).is_ok())
+}
+
+/// Where a link that is not to a note leads ([`CssRules::links`]): to the element of an id of the
+/// book (`l:href="#id"`, any prefix of the xlink namespace), true with the id; or outside it,
+/// false with its URL, cut to [`MAX_RUN_BYTES`]. An empty `href` is no link, nor is a fragment
+/// longer than an id.
+fn plain_link(element: &BytesStart) -> Option<(bool, Vec<u8>)> {
+    let mut href = None;
+    for attribute in element.attributes().with_checks(false).flatten() {
+        let value = attribute.value.as_bytes();
+        match local_name(attribute.key.as_ref().as_bytes()) {
+            b"type" if value == b"note" => return None,
+            b"href" => href = Some(value.trim_ascii().to_vec()),
+            _ => {}
+        }
+    }
+    let href = href?;
+    match href.strip_prefix(b"#") {
+        Some(id) => {
+            let id = crate::html::percent_decoded(crate::html::attribute_text(id, MAX_NOTE_ID_BYTES + 1));
+            (id.len() <= MAX_NOTE_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some((true, id))
+        }
+        None if href.is_empty() => None,
+        None => Some((false, crate::html::attribute_text(&href, MAX_RUN_BYTES))),
+    }
 }
 
 /// The id of an element, if it has one within [`MAX_NOTE_ID_BYTES`].
@@ -1272,6 +1374,63 @@ mod tests {
         out
     }
 
+    const LINKED: &str = "<FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\"><body><section id=\"s1\"><p>To \
+        <a l:href=\"#s2\">the next</a>, <a l:href=\"#p%C3%A9\">p</a><a l:href=\"http://x.org\">web</a> \
+        <a l:href=\"\">none</a></p></section><section id=\"s2\"><title><p>Two</p></title><p id=\"p\u{e9}\">Here \
+        <a xlink:href=\"#s1\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">back</a></p></section></body>\
+        <body name=\"notes\"><section id=\"n1\"><p id=\"in\">note</p></section></body></FictionBook>";
+
+    /// Links of no `type="note"`: to an id of the book (escaped), out of it; an empty one is none.
+    /// Every element of the book's body with an id is a target, none of a notes body.
+    #[test]
+    fn links_and_their_targets() {
+        let expected = [
+            "58:ChapterStart",
+            "58:Target(\"s1\")",
+            "75:<Paragraph Default>",
+            "78:To",
+            "81:LinkStart(Internal { spine: 0, id: \"s2\" })",
+            "97:the",
+            "101:next,",
+            "101:LinkEnd",
+            "111:LinkStart(Internal { spine: 0, id: \"p\u{e9}\" })",
+            "132:p",
+            "132:LinkEnd",
+            "137:LinkStart(External(\"http://x.org\"))",
+            "162:+web",
+            "162:LinkEnd",
+            "183:none",
+            "191:</>",
+            "205:ChapterStart",
+            "205:PageBreak",
+            "205:Target(\"s2\")",
+            "222:TitleStart",
+            "222:<Heading(1) Center>",
+            "232:**Two**",
+            "235:</>",
+            "239:TitleEnd",
+            "239:EmptyLine",
+            "247:<Paragraph Default>",
+            "247:Target(\"p\u{e9}\")",
+            "259:Here",
+            "264:LinkStart(Internal { spine: 0, id: \"s1\" })",
+            "327:back",
+            "327:LinkEnd",
+            "335:</>",
+            "375:NoteStart(\"n1\")",
+            "375:NoteEnd",
+        ];
+        for pause_every in [1, 3, 1000] {
+            assert_eq!(events("linked", LINKED.as_bytes(), pause_every), expected, "paused every {pause_every}");
+        }
+        let dir = scratch("linked-off");
+        let mut source = Fb2Source::new(write(&dir, LINKED.as_bytes()));
+        source.set_css_rules(CssRules::VERSION_4);
+        let off = drain(&mut source, 1000);
+        assert!(off.iter().all(|event| !event.contains("Link") && !event.contains("Target")), "{off:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     const NOTED: &str = "<FictionBook xmlns:l=\"http://www.w3.org/1999/xlink\"><body><section><p>word<a \
         l:href=\"#n1\" type=\"note\">[1]</a>, <a l:href=\"#n2\" type=\"note\"><sup>2</sup></a> more \
         <a l:href=\"#c1\">link</a><a l:href=\"#n3\" type=\"note\"/>end<a l:href=\"#n4\" type=\"note\"></a></p>\
@@ -1294,7 +1453,10 @@ mod tests {
             "144:2",
             "151:NoteRef { spine: 0, id: \"n2\" }",
             "156:more",
+            // A link that is not to a note: its words, the end after the word it ends in.
+            "161:LinkStart(Internal { spine: 0, id: \"c1\" })",
             "177:linkend",
+            "177:LinkEnd",
             "249:</>",
             "316:NoteStart(\"n1\")",
             "316:NoteEnd",

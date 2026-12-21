@@ -50,7 +50,9 @@ pub enum Token {
     /// A code fence line.
     CodeBlockStart,
     CodeBlockEnd,
-    LinkTextStart,
+    /// The text of a link starts; the span is its URL, which [`Token::LinkUrl`] gives again after
+    /// the text.
+    LinkTextStart(Span),
     LinkTextEnd,
     LinkUrl(Span),
     ImageAltStart,
@@ -373,7 +375,7 @@ impl Tokenizer {
                     self.emit(Token::ImageAltEnd, text_end);
                     self.emit(Token::ImageUrl(url), text_end + 2);
                 } else {
-                    self.emit(Token::LinkTextStart, pos);
+                    self.emit(Token::LinkTextStart(url), pos);
                     self.emit(Token::Text(text), text_start);
                     self.emit(Token::LinkTextEnd, text_end);
                     self.emit(Token::LinkUrl(url), text_end + 2);
@@ -430,6 +432,7 @@ mod tests {
                 Token::Text(span) => format!("Text({})", text(span)),
                 Token::CodeInline(span) => format!("Code({})", text(span)),
                 Token::LinkUrl(span) => format!("LinkUrl({})", text(span)),
+                Token::LinkTextStart(_) => "LinkTextStart".to_string(),
                 Token::ImageUrl(span) => format!("ImageUrl({})", text(span)),
                 other => format!("{other:?}"),
             });

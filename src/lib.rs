@@ -51,7 +51,11 @@ pub use zip::{Entries, Lookups, ZipArchive, ZipEntry, ZipEntryReader, ZipLimits}
 /// FB2 and Markdown, the bodies of notes left out of the flow as `NoteStart` and `NoteEnd`, and
 /// [`paperust_doc::EventSource::select_note`] to read one. An FB2 link to a note and a Markdown
 /// reference end the word before them, which goes on glued. The positions are those of version 3.
-pub const PARSER_VERSION: u32 = 4;
+///
+/// Version 5: links ([`CssRules::links`]): `LinkStart` and `LinkEnd` around the words of the
+/// links of EPUB, HTML, FB2 and Markdown that are not references to notes, and a `Target` for
+/// every element with an id and every Markdown heading. The positions are those of version 4.
+pub const PARSER_VERSION: u32 = 5;
 
 /// Formats the reader can open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

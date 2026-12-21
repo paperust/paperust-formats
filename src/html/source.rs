@@ -78,8 +78,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paperust_doc::{
-    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageSink, InlineStyle, Insets, Located, NoteId,
-    Picture, PictureBytes, Progress, Role, SourcePos,
+    Align, Baseline, Block, Direction, Event, EventSource, Image, ImageSink, InlineStyle, Insets, Link, Located,
+    MAX_RUN_BYTES, NoteId, Picture, PictureBytes, Progress, Role, SourcePos,
 };
 use paperust_text::normalize_nfc;
 use quick_xml::Reader;
@@ -466,12 +466,18 @@ enum Ready {
     /// The body of the note `HtmlSource::note_id`.
     NoteStart,
     NoteEnd,
+    /// The link to `HtmlSource::href`: in the document `Some(spine)`, or outside the book.
+    LinkStart(Option<u16>),
+    LinkEnd,
+    /// The element with the id `HtmlSource::target_id`.
+    Target,
 }
 
 /// The most events one step makes: a picture's placeholder after the first word of a heading
-/// ends the word (its chapter, its title, its run), opens the placeholder's block with its
-/// direction, and adds its anchor and its placeholder: seven.
-const READY_SIZE: usize = 10;
+/// ends the word (its chapter, its title, its run, the end of a link it ends), opens the
+/// placeholder's block with its direction, and adds its anchor, its target and its
+/// placeholder: nine; an `<a>` adds the end of a link before and its own start.
+const READY_SIZE: usize = 14;
 
 /// Events made by a step and not pulled yet, with their positions, in arrays that need no heap.
 /// A step comes only once the events of the one before are pulled, and makes at most one block
@@ -743,6 +749,17 @@ pub struct HtmlSource {
     /// The depth at whose end the note being read ends, and whether it was read.
     note_until_depth: i32,
     note_read: bool,
+
+    /// The depth of the `a` element of the link being read ([`CssRules::links`]), or
+    /// [`NO_DEPTH`].
+    href_depth: i32,
+    /// The id the link leads to in its document, or the URL of a link outside the book, of the
+    /// `LinkStart` waiting in the queue.
+    href: Vec<u8>,
+    /// The link ended inside the word being collected: its `LinkEnd` follows the word's run.
+    link_end_pending: bool,
+    /// The id of the `Target` waiting in the queue.
+    target_id: Vec<u8>,
 }
 
 /// A link that may refer to a note: one with a fragment, inside the book.
@@ -799,6 +816,10 @@ impl HtmlSource {
             select: None,
             note_until_depth: NO_DEPTH,
             note_read: false,
+            href_depth: NO_DEPTH,
+            href: Vec::new(),
+            link_end_pending: false,
+            target_id: Vec::new(),
             style_sheet: None,
             picture: None,
             empty_end: None,
@@ -1024,6 +1045,9 @@ impl HtmlSource {
         let style = self.word_style();
         let glue = std::mem::take(&mut self.word_glued);
         self.ready.push(Ready::Run(style, glue), at);
+        if std::mem::take(&mut self.link_end_pending) {
+            self.ready.push(Ready::LinkEnd, at);
+        }
         self.block_words = true;
         if let Some(link) = self.link.as_mut().filter(|link| at >= link.start) {
             link.words = true;
@@ -1136,6 +1160,19 @@ impl HtmlSource {
         self.set_box(open.without_vertical());
     }
 
+    /// Notes an element id: a target of links ([`CssRules::links`]), and an anchor if the table
+    /// of contents points at it.
+    fn mark_id(&mut self, id: &[u8], at: u64) {
+        self.defer_anchor(id, at);
+        if self.css_rules.links
+            && self.select.is_none()
+            && let Some(id) = note_id(id)
+        {
+            self.target_id = id;
+            self.push(Ready::Target, at);
+        }
+    }
+
     /// Notes an element id that the table of contents points at.
     fn defer_anchor(&mut self, id: &[u8], at: u64) {
         if id.is_empty() {
@@ -1212,7 +1249,7 @@ impl HtmlSource {
         }
         if name == b"table" && !attributes.hidden {
             self.flush_word();
-            self.defer_anchor(attributes.id, at);
+            self.mark_id(attributes.id, at);
             self.start_new_block(Align::Center, Role::Paragraph, false, at);
             self.add_whole_word(b"[Table omitted]", InlineStyle::ITALIC, at);
             self.skip_until_depth = depth;
@@ -1222,7 +1259,7 @@ impl HtmlSource {
         if skip {
             if name == b"img" {
                 // An image that is left out gives its id to the next visible word.
-                self.defer_anchor(attributes.id, at);
+                self.mark_id(attributes.id, at);
             } else {
                 self.skip_until_depth = depth;
             }
@@ -1418,12 +1455,88 @@ impl HtmlSource {
         if name == b"ul" || name == b"ol" {
             self.lists.push((depth, name == b"ol", 0));
         }
+        // The id takes the page of the element's first content, which can come after a page break.
+        self.defer_anchor(attributes.id, at);
+        if rules.links
+            && self.select.is_none()
+            && let Some(id) = note_id(own_id)
+        {
+            self.target_id = id;
+            self.push(Ready::Target, at);
+        }
         if name == b"a" && rules.notes && self.link.is_none() && !attributes.href.is_empty() {
             self.start_link(&attributes, at);
         }
-        // The id takes the page of the element's first content, which can come after a page break.
-        self.defer_anchor(attributes.id, at);
+        if name == b"a" && rules.links && self.select.is_none() && !attributes.noteref && !attributes.href.is_empty() {
+            self.start_href(attributes.href, at);
+        }
         self.depth += 1;
+    }
+
+    /// A link ([`CssRules::links`]): within the book to the element of an id in a document of the
+    /// spine or to the start of the document, else outside it (a URL, a file the book does not
+    /// hold). A link open ends first: links do not nest.
+    fn start_href(&mut self, href: &[u8], at: u64) {
+        let href = href.trim_ascii();
+        let target = if has_scheme(href) {
+            None
+        } else {
+            let (path, fragment) = match href.iter().position(|byte| *byte == b'#') {
+                Some(hash) => (&href[..hash], Some(&href[hash + 1..])),
+                None => (href, None),
+            };
+            let id = match fragment {
+                None | Some([]) => Some(Vec::new()),
+                Some(fragment) => note_id(fragment),
+            };
+            let spine = match path {
+                [] => Some(self.spine),
+                path => {
+                    let path = percent_decoded(attribute_text(path, MAX_HREF_BYTES));
+                    let book = self.epub.as_deref();
+                    std::str::from_utf8(&path).ok().and_then(|path| book?.spine_of(self.spine, path))
+                }
+            };
+            // An id too long for an id is no link.
+            let Some(id) = id else { return };
+            spine.map(|spine| (spine, id))
+        };
+        if self.link_end_pending {
+            // The word the last link ended in is its own: the word goes on in this link, glued.
+            self.flush_word();
+            self.glue_next = true;
+        }
+        self.end_href(at);
+        self.link_end_pending = false;
+        let spine = match target {
+            Some((spine, id)) => {
+                self.href = id;
+                Some(spine)
+            }
+            None => {
+                self.href = attribute_text(href, MAX_RUN_BYTES);
+                None
+            }
+        };
+        self.href_depth = self.depth;
+        self.push(Ready::LinkStart(spine), at);
+    }
+
+    /// The end of the link being read, if any: after the word being collected, which the link
+    /// does not cut, or now.
+    fn end_href(&mut self, at: u64) {
+        if std::mem::take(&mut self.link_end_pending) {
+            self.push(Ready::LinkEnd, at);
+        }
+        if self.href_depth == NO_DEPTH {
+            return;
+        }
+        self.href_depth = NO_DEPTH;
+        if self.word.is_empty() {
+            self.push(Ready::LinkEnd, at);
+        } else {
+            self.link_end_pending = true;
+        }
     }
 
     /// A link that may refer to a note: one to an id of the book. A `noteref` ends the word
@@ -1478,7 +1591,7 @@ impl HtmlSource {
     /// A picture that cannot be shown: a placeholder in a block of its own.
     fn placeholder(&mut self, alt: &[u8], id: &[u8], at: u64) {
         self.start_new_block(Align::Center, Role::Paragraph, false, at);
-        self.defer_anchor(id, at);
+        self.mark_id(id, at);
         let mut placeholder = b"[Image".to_vec();
         if !alt.is_empty() {
             placeholder.extend_from_slice(b": ");
@@ -1516,6 +1629,9 @@ impl HtmlSource {
         }
         if self.link.is_some_and(|link| link.depth >= self.depth) {
             self.end_link(at);
+        }
+        if self.href_depth >= self.depth && self.href_depth != NO_DEPTH {
+            self.end_href(at);
         }
         if self.note_until_depth == self.depth {
             self.end_note(at);
@@ -1841,6 +1957,7 @@ impl HtmlSource {
         self.word.clear();
         (self.block_words, self.block_align, self.block_role) = (false, Align::Default, Role::Paragraph);
         (self.link, self.glue_next) = (None, false);
+        (self.href_depth, self.link_end_pending) = (NO_DEPTH, false);
         self.spine = spine;
         if let Some(images) = self.images.as_mut() {
             images.start_part();
@@ -1879,6 +1996,8 @@ impl HtmlSource {
             return;
         }
         self.flush_word();
+        // A link open at the end of its document ends with it.
+        self.end_href(at);
         if let Title::Announced { naming: true } = self.title {
             self.push(Ready::TitleEnd, at);
         }
@@ -2138,7 +2257,7 @@ impl HtmlSource {
             Picture::Shown(image) => {
                 // The text before the picture is laid out first; the id names the picture.
                 self.flush_word();
-                self.defer_anchor(&picture.id, at);
+                self.mark_id(&picture.id, at);
                 self.push_image(image, at);
                 if self.block_words {
                     self.block_words = false;
@@ -2146,7 +2265,7 @@ impl HtmlSource {
                 }
             }
             // A picture left out gives its id to the next visible word.
-            Picture::TooSmall => self.defer_anchor(&picture.id, at),
+            Picture::TooSmall => self.mark_id(&picture.id, at),
             Picture::Missing | Picture::Unavailable => self.placeholder(&picture.alt, &picture.id, at),
         }
         Ok(())
@@ -2174,6 +2293,15 @@ impl HtmlSource {
             }
             Ready::NoteStart => Event::NoteStart(std::str::from_utf8(&self.note_id).unwrap_or_default()),
             Ready::NoteEnd => Event::NoteEnd,
+            Ready::LinkStart(spine) => {
+                let href = std::str::from_utf8(&self.href).unwrap_or_default();
+                Event::LinkStart(match spine {
+                    Some(spine) => Link::Internal { spine, id: href },
+                    None => Link::External(href),
+                })
+            }
+            Ready::LinkEnd => Event::LinkEnd,
+            Ready::Target => Event::Target(std::str::from_utf8(&self.target_id).unwrap_or_default()),
         };
         // The book's language comes before its first document.
         let spine = if matches!(ready, Ready::Language) { 0 } else { self.spine_of_events() };
@@ -2190,6 +2318,14 @@ impl HtmlSource {
             _ => self.spine.saturating_sub(1),
         }
     }
+}
+
+/// Whether a link names a scheme (`https:`, `mailto:`): a place outside the book.
+fn has_scheme(href: &[u8]) -> bool {
+    let Some(colon) = href.iter().position(|byte| matches!(byte, b':' | b'/' | b'?' | b'#')) else { return false };
+    href[colon] == b':'
+        && href[0].is_ascii_alphabetic()
+        && href[..colon].iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 /// The id of a note, if `id` can be one: text of at most [`MAX_ID_BYTES`], not empty.
@@ -2825,6 +2961,7 @@ mod tests {
                 // A grandchild of the list is not a child, but inherits the italic of its item.
                 "***p***",
                 "<Paragraph Right>",
+                "Target(\"x\")",
                 "**id**",
                 "<Paragraph Left>",
                 "**class**",
@@ -3175,6 +3312,79 @@ mod tests {
         <li><p><a id=\"e2\" href=\"t.xhtml#r2\">2.</a> End two.</p><p>Not two.</p></li></ol>\
         <aside epub:type=\"rearnote\" id=\"e3\"><p>Rear.</p><p>Three.</p></aside><p>After.</p>";
 
+    const LINKED_A: &str = "<h1 id=\"top\">Start</h1><p>See <a href=\"#end\">the end</a>, \
+        <a href=\"b.xhtml#c%C3%A9\">chap<i>ter</i></a>s and <a href=\"b.xhtml\">b</a><a href=\"#top\">top</a>. \
+        <a href=\"https://example.org/?a=1&amp;b=2\">web</a> <a href=\"mailto:x@y.z\">mail</a> \
+        <a href=\"missing.xhtml#z\">gone</a> <a href=\"#\">here</a></p><p><a name=\"end\"/>The end.</p>";
+    const LINKED_B: &str = "<p id=\"c\u{e9}\">Chapter <span id=\"x\">b</span>.</p>";
+
+    /// Links: within a document, to an id of another document (escaped) and to its start, out of
+    /// the book (a URL, a file it does not hold); a word a link ends in is the link's, and a word
+    /// cut by two links goes on glued into the second. Every id is a target, `<a name>` too.
+    #[test]
+    fn links_and_their_targets() {
+        let dir = scratch("links");
+        let path = epub(&dir, &[("a", LINKED_A), ("b", LINKED_B)], &["a.xhtml"]);
+        for pause_every in [1, 3, 1000] {
+            let mut source = HtmlSource::epub(&path);
+            let events = notable(drain(&mut source, pause_every));
+            assert_eq!(
+                events,
+                [
+                    "0:Target(\"top\")",
+                    "13:**Start**",
+                    "26:See",
+                    "30:LinkStart(Internal { spine: 0, id: \"end\" })",
+                    "45:the",
+                    "49:end,",
+                    "49:LinkEnd",
+                    "58:LinkStart(Internal { spine: 1, id: \"c\u{e9}\" })",
+                    "84:chap",
+                    // A word that a style ends before the link ends is not cut by it.
+                    "91:+*ter*",
+                    "91:LinkEnd",
+                    "102:+s",
+                    "104:and",
+                    "108:LinkStart(Internal { spine: 1, id: \"\" })",
+                    "126:b",
+                    "126:LinkEnd",
+                    "131:LinkStart(Internal { spine: 0, id: \"top\" })",
+                    // A word cut by two links is the second's, glued.
+                    "146:+top.",
+                    "146:LinkEnd",
+                    "155:LinkStart(External(\"https://example.org/?a=1&b=2\"))",
+                    "198:web",
+                    "198:LinkEnd",
+                    "206:LinkStart(External(\"mailto:x@y.z\"))",
+                    "229:mail",
+                    "229:LinkEnd",
+                    "238:LinkStart(External(\"missing.xhtml#z\"))",
+                    "264:gone",
+                    "264:LinkEnd",
+                    "273:LinkStart(Internal { spine: 0, id: \"\" })",
+                    "285:here",
+                    "285:LinkEnd",
+                    // An `<a name>` is a target, and no link without its `href`.
+                    "300:Target(\"end\")",
+                    "315:The",
+                    "319:end.",
+                    "327:PageBreak",
+                    "1.0:Target(\"c\u{e9}\")",
+                    "1.12:Chapter",
+                    "1.20:Target(\"x\")",
+                    "1.33:b.",
+                ],
+                "paused every {pause_every}"
+            );
+        }
+        // Version 4 has neither links nor targets.
+        let mut old = HtmlSource::epub(&path);
+        old.set_css_rules(CssRules::VERSION_4);
+        let old = drain(&mut old, 1000);
+        assert!(old.iter().all(|event| !event.contains("Link") && !event.contains("Target")), "{old:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// References to notes: a `noteref` to another document, a raised number or mark linking
     /// within the book; not a link that is not raised, not a word, or out of the book. The
     /// bodies of notes are left out and marked; other text holds.
@@ -3193,19 +3403,34 @@ mod tests {
                 "47:+[1]",
                 "50:NoteRef { spine: 1, id: \"e1\" }",
                 "54:+,",
+                // A link that is a reference to a note: the reference ends it.
+                "56:LinkStart(Internal { spine: 0, id: \"f2\" })",
                 "56:two",
                 "78:+2@83/sup",
                 "79:NoteRef { spine: 0, id: \"f2\" }",
+                "79:LinkEnd",
+                "90:LinkStart(Internal { spine: 0, id: \"f3\" })",
                 "90:three",
                 "114:+*@83/sup",
                 "121:NoteRef { spine: 0, id: \"f3\" }",
+                "121:LinkEnd",
                 "125:+.",
-                // Not raised, not a mark, not all marks, out of the book, no word.
+                // Not raised, not a mark, not all marks, out of the book, no word: links.
+                "127:LinkStart(Internal { spine: 0, id: \"f2\" })",
                 "141:4",
+                "141:LinkEnd",
+                "152:LinkStart(Internal { spine: 0, id: \"f2\" })",
                 "166:see@83/sup",
+                "166:LinkEnd",
+                "180:LinkStart(Internal { spine: 0, id: \"f2\" })",
                 "199:5@83/sup",
                 "206:+x",
+                "206:LinkEnd",
+                "212:LinkStart(External(\"http://x.org/#f2\"))",
                 "244:6@83/sup",
+                "244:LinkEnd",
+                "255:LinkStart(Internal { spine: 0, id: \"f2\" })",
+                "280:LinkEnd",
                 // A body without an id is left out unmarked.
                 "288:NoteStart(\"f2\")",
                 "288:NoteEnd",
@@ -3289,12 +3514,15 @@ mod tests {
                 "0:lang de",
                 "0:<Paragraph Default>",
                 "0:<Paragraph Default>",
+                // Every id is a target of links.
+                "0:Target(\"x\")",
                 "10:~",
                 "10:one",
                 "13:~",
-                // Only the ids the table of contents points at.
+                // Only the ids the table of contents points at are anchors.
                 "17:<Paragraph Default>",
                 "17:Anchor(\"y\")",
+                "17:Target(\"y\")",
                 "27:~",
                 "27:two",
                 "30:~",
@@ -3304,6 +3532,7 @@ mod tests {
                 "2.0:<Paragraph Default>",
                 "2.0:<Heading(1) Center>",
                 "2.0:Anchor(\"y\")",
+                "2.0:Target(\"y\")",
                 "2.11:~",
                 "2.11:**three**",
                 "2.16:~",
@@ -3509,6 +3738,7 @@ mod tests {
                 "10:~",
                 // The picture's id names it.
                 "10:Anchor(\"p\")",
+                "10:Target(\"p\")",
                 "10:image 6 10x20",
                 "37:~",
                 "37:after",

@@ -114,13 +114,23 @@ pub struct CssRules {
     /// `endnote` or `rearnote`, an FB2 section with an id in a body after the first, a
     /// Markdown `[^label]:` definition). Off, the events of version 3.
     pub notes: bool,
+    /// Links (parser version 5): the words of a link that is not a reference to a note between
+    /// [`paperust_doc::Event::LinkStart`] and `LinkEnd` (an HTML or EPUB `<a href>`, an FB2 `<a
+    /// l:href>` without `type="note"`, a Markdown `[text](url)`), and a
+    /// [`paperust_doc::Event::Target`] for every element of the flow with an id (with the `name`
+    /// of an HTML `<a>`) and every Markdown heading, by the anchor GitHub gives it. Off, the
+    /// events of version 4.
+    pub links: bool,
 }
 
 impl CssRules {
     /// Every rule on: what the reader uses.
-    pub const CURRENT: Self = Self::VERSION_4;
+    pub const CURRENT: Self = Self::VERSION_5;
 
-    /// Every part on: the events of version 4, with notes.
+    /// Every part on: the events of version 5, with links.
+    pub const VERSION_5: Self = Self { links: true, ..Self::VERSION_4 };
+
+    /// Every part on but links: the events of version 4, with notes.
     pub const VERSION_4: Self = Self { notes: true, ..Self::VERSION_3 };
 
     /// Every part on: the events of version 3.
@@ -139,6 +149,7 @@ impl CssRules {
         small_caps: false,
         glue: false,
         notes: false,
+        links: false,
     };
 
     /// The parts of parser version 2, without the sizes of version 3.
@@ -153,6 +164,7 @@ impl CssRules {
         small_caps: false,
         glue: false,
         notes: false,
+        links: false,
     };
 
     /// The switches as bits, for a cache key.
@@ -168,6 +180,7 @@ impl CssRules {
             small_caps,
             glue,
             notes,
+            links,
         } = *self;
         u32::from(cascade)
             | u32::from(text_indent) << 1
@@ -179,6 +192,7 @@ impl CssRules {
             | u32::from(small_caps) << 7
             | u32::from(glue) << 8
             | u32::from(notes) << 9
+            | u32::from(links) << 10
     }
 }
 
