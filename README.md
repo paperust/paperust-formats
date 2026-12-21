@@ -56,12 +56,14 @@ zip archives, finds the cover of a book and reads its title and author, and
   id of a document of the spine, `#id` of its own, or the start of a document; anything else, a
   URL with a scheme or a file the book does not hold, is external, its text cut to 256 bytes), an
   FB2 `<a l:href>` without `type="note"` (`#id`, or external), a Markdown `[text](url)` (`#anchor`,
-  or external). A link never cuts a word: it ends after the word it ends in, and a word cut by
+  or external; an empty URL is no link). A query (`b.xhtml?v=2#x`) names no other file. Ids are
+  decoded alike in every format (entities, then `%XX` escapes). A link never cuts a word: it ends after the word it ends in, and a word cut by
   two links goes on glued into the second. A raised-mark link that turns out a reference to a
   note gets its `NoteRef` before its `LinkEnd`. Every element of the flow with an id (and the
   `name` of an HTML `<a>`) is a `Target`, whether or not anything links to it, and so is every
-  Markdown heading, by the anchor GitHub gives it (lower case, spaces as hyphens, punctuation left
-  out; a second heading of the same text is not told apart). A note read alone has neither.
+  Markdown heading, by the anchor GitHub gives it from the heading's text as it shows (no
+  emphasis markers, a link's text without its URL; lower case, spaces as hyphens, punctuation
+  left out; a second heading of the same anchor gets `-1`, a third `-2`). A note read alone has neither.
 - EPUB 2 and 3 (`HtmlSource::epub`; `EpubBook` once the package is read): container, OPF package
   (`read_package`), spine, NCX and nav tables of contents (`read_toc`). Spine documents are read
   one after the other, each from a new page (`PageBreak` between them; every document is a part of

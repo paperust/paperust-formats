@@ -1489,6 +1489,8 @@ impl HtmlSource {
                 None | Some([]) => Some(Vec::new()),
                 Some(fragment) => note_id(fragment),
             };
+            // A query (`a.xhtml?x=1`) names no other file.
+            let path = path.iter().position(|byte| *byte == b'?').map_or(path, |query| &path[..query]);
             let spine = match path {
                 [] => Some(self.spine),
                 path => {
@@ -2330,8 +2332,7 @@ fn has_scheme(href: &[u8]) -> bool {
 
 /// The id of a note, if `id` can be one: text of at most [`MAX_ID_BYTES`], not empty.
 fn note_id(id: &[u8]) -> Option<Vec<u8>> {
-    let id = percent_decoded(attribute_text(id, MAX_ID_BYTES + 1));
-    (!id.is_empty() && id.len() <= MAX_ID_BYTES && std::str::from_utf8(&id).is_ok()).then_some(id)
+    crate::html::decoded_id(id, MAX_ID_BYTES)
 }
 
 /// True for the elements of the text that an id of a note can be on: the number in front of
@@ -3382,6 +3383,20 @@ mod tests {
         old.set_css_rules(CssRules::VERSION_4);
         let old = drain(&mut old, 1000);
         assert!(old.iter().all(|event| !event.contains("Link") && !event.contains("Target")), "{old:?}");
+        // A query names no other file: the link leads into the document before it.
+        let path = epub(
+            &dir,
+            &[("a", "<p><a href=\"b.xhtml?v=2#x\">q</a> <a href=\"?v=1\">r</a></p>"), ("b", LINKED_B)],
+            &["a.xhtml"],
+        );
+        let links: Vec<String> = notable(drain(&mut HtmlSource::epub(&path), 1000))
+            .into_iter()
+            .filter(|event| event.contains("LinkStart"))
+            .collect();
+        assert_eq!(
+            links,
+            ["3:LinkStart(Internal { spine: 1, id: \"x\" })", "33:LinkStart(Internal { spine: 0, id: \"\" })"]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

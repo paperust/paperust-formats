@@ -34,6 +34,14 @@ pub(crate) fn reference_text(name: &[u8]) -> Option<String> {
     lookup_entity(std::str::from_utf8(name).ok()?).map(str::to_string)
 }
 
+/// An id, of an element or in a link's fragment, as ids are compared: its references expanded
+/// and its `%XX` escapes decoded; none if that is empty, longer than `limit` bytes or not UTF-8.
+/// Shared by the parsers of every format, so that a link finds the id it names in each.
+pub(crate) fn decoded_id(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let id = percent_decoded(attribute_text(raw, limit.saturating_add(1)));
+    (!id.is_empty() && id.len() <= limit && std::str::from_utf8(&id).is_ok()).then_some(id)
+}
+
 /// An attribute value with its references expanded, cut to `limit` bytes.
 /// `text` with its `%XX` escapes decoded, as a link's path and fragment and an id are compared:
 /// an escape that is not two hex digits stays as it is.

@@ -275,6 +275,10 @@ pub struct MarkdownSource {
     links: bool,
     /// The anchor or URL of the `LinkStart` or the `Target` waiting.
     href: Vec<u8>,
+    /// The anchors of the headings so far, by their hash, with how many headings had each, so
+    /// that a second heading of the same anchor gets `-1` after it (at most
+    /// [`MAX_HEADING_ANCHORS`]; beyond them anchors are not told apart).
+    anchors: std::collections::HashMap<u64, u16>,
     /// A link is being read: its words are those of its text.
     in_link: bool,
     /// The link ended inside the word being read: its `LinkEnd` follows the word's run.
@@ -323,6 +327,7 @@ impl MarkdownSource {
             in_note: false,
             links: CssRules::CURRENT.links,
             href: Vec::new(),
+            anchors: std::collections::HashMap::new(),
             in_link: false,
             link_end_pending: false,
         }
@@ -695,6 +700,7 @@ impl MarkdownSource {
                 if self.links && !self.in_note {
                     let start = at.saturating_sub(self.line_decoded) as usize;
                     self.href = heading_anchor(self.line.get(start..).unwrap_or_default());
+                    self.tell_apart();
                     if !self.href.is_empty() {
                         self.ready.push(Ready::Target, at);
                     }
@@ -708,16 +714,16 @@ impl MarkdownSource {
                 }
                 let url = self.line[url.start as usize..url.end as usize].trim_ascii();
                 let internal = url.first() == Some(&b'#');
-                self.href = if internal {
-                    crate::html::percent_decoded(url[1..].to_vec())
-                } else {
-                    crate::html::attribute_text(url, paperust_doc::MAX_RUN_BYTES)
+                self.href = match url {
+                    // An empty URL leads nowhere: no link.
+                    [] => return,
+                    [b'#'] => Vec::new(),
+                    [b'#', id @ ..] => match crate::html::decoded_id(id, paperust_doc::MAX_RUN_BYTES) {
+                        Some(id) => id,
+                        None => return,
+                    },
+                    url => crate::html::attribute_text(url, paperust_doc::MAX_RUN_BYTES),
                 };
-                if internal
-                    && (self.href.len() > paperust_doc::MAX_RUN_BYTES || std::str::from_utf8(&self.href).is_err())
-                {
-                    return;
-                }
                 // A word being read before the link goes on in it: the link starts with it.
                 let at = if self.word.is_empty() { at } else { at.min(self.word_start) };
                 self.ready.push(Ready::LinkStart(internal), at);
@@ -832,16 +838,161 @@ impl MarkdownSource {
     }
 }
 
-/// The anchor of a heading, as GitHub makes it from the heading's line (from its `#`s on): its
-/// text in lower case, its spaces as hyphens, its letters, digits, hyphens and underscores kept
-/// and everything else left out, at most [`paperust_doc::MAX_RUN_BYTES`] bytes. Empty for a
-/// heading without such characters. A second heading of the same text has the same anchor, which
-/// leads to the first.
+/// The headings whose anchors are told apart ([`MarkdownSource::anchors`]).
+const MAX_HEADING_ANCHORS: usize = 4096;
+
+impl MarkdownSource {
+    /// The anchor of a heading made unique as GitHub makes it: a second heading of the anchor
+    /// `a` gets `a-1`, a third `a-2`.
+    fn tell_apart(&mut self) {
+        if self.href.is_empty() {
+            return;
+        }
+        let key = paperust_doc::NoteId::new(0, std::str::from_utf8(&self.href).unwrap_or_default()).id;
+        let seen = match self.anchors.get_mut(&key) {
+            Some(seen) => {
+                *seen = seen.saturating_add(1);
+                *seen
+            }
+            None => {
+                if self.anchors.len() < MAX_HEADING_ANCHORS {
+                    self.anchors.insert(key, 0);
+                }
+                0
+            }
+        };
+        if seen > 0 {
+            let suffix = format!("-{seen}");
+            if self.href.len() + suffix.len() <= paperust_doc::MAX_RUN_BYTES {
+                self.href.extend_from_slice(suffix.as_bytes());
+            }
+        }
+    }
+}
+
+/// The text of a heading as it shows, from its line (from its `#`s on): without the `#`s
+/// around it, the markers of emphasis (`*`, and `_` not inside a word), a link's URL (its text
+/// kept), pictures, references to notes and HTML tags; escapes, entities and code kept as text.
+fn heading_text(line: &[u8]) -> String {
+    let line = String::from_utf8_lossy(line);
+    let mut text = line.trim_start_matches('#').trim();
+    // Closing `#`s count only after a space.
+    let closed = text.trim_end_matches('#');
+    if closed.len() < text.len() && (closed.is_empty() || closed.ends_with([' ', '\t'])) {
+        text = closed.trim_end();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    // The end of a bracketed run from `from` (at an opening bracket) to its closing one.
+    let closing = |from: usize, open: char, close: char| {
+        let mut depth = 0;
+        (from..chars.len()).find(|&index| {
+            match chars[index] {
+                c if c == open => depth += 1,
+                c if c == close => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })
+    };
+    while at < chars.len() {
+        let c = chars[at];
+        match c {
+            '\\' if chars.get(at + 1).is_some_and(char::is_ascii_punctuation) => {
+                out.push(chars[at + 1]);
+                at += 2;
+                continue;
+            }
+            '`' => {
+                let run = chars[at..].iter().take_while(|c| **c == '`').count();
+                let end = (at + run..chars.len()).find(|&index| {
+                    chars[index..].iter().take_while(|c| **c == '`').count() == run
+                        && chars.get(index.wrapping_sub(1)) != Some(&'`')
+                });
+                if let Some(end) = end {
+                    out.extend(&chars[at + run..end]);
+                    at = end + run;
+                } else {
+                    out.extend(&chars[at..at + run]);
+                    at += run;
+                }
+                continue;
+            }
+            '!' if chars.get(at + 1) == Some(&'[') => {
+                // A picture: nothing of it shows as text.
+                if let Some(end) = closing(at + 1, '[', ']') {
+                    at = end + 1;
+                    if chars.get(at) == Some(&'(')
+                        && let Some(end) = closing(at, '(', ')')
+                    {
+                        at = end + 1;
+                    }
+                    continue;
+                }
+            }
+            '[' if chars.get(at + 1) == Some(&'^') => {
+                if let Some(end) = closing(at, '[', ']') {
+                    at = end + 1;
+                    continue;
+                }
+            }
+            ']' => {
+                // The end of a link's text: its URL or label does not show.
+                at += 1;
+                let open = match chars.get(at) {
+                    Some('(') => Some(('(', ')')),
+                    Some('[') => Some(('[', ']')),
+                    _ => None,
+                };
+                if let Some((open, close)) = open
+                    && let Some(end) = closing(at, open, close)
+                {
+                    at = end + 1;
+                }
+                continue;
+            }
+            '<' => {
+                if let Some(end) = (at..chars.len()).find(|&index| chars[index] == '>') {
+                    let inner: String = chars[at + 1..end].iter().collect();
+                    // An autolink shows its address; a tag shows nothing.
+                    if !inner.contains(char::is_whitespace) && (inner.contains(':') || inner.contains('@')) {
+                        out.push_str(&inner);
+                    }
+                    at = end + 1;
+                    continue;
+                }
+            }
+            '[' | '*' => {
+                at += 1;
+                continue;
+            }
+            '_' => {
+                let inside = at > 0
+                    && chars[at - 1].is_alphanumeric()
+                    && chars.get(at + 1).is_some_and(|next| next.is_alphanumeric());
+                if !inside {
+                    at += 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(c);
+        at += 1;
+    }
+    String::from_utf8(crate::html::attribute_text(out.as_bytes(), usize::MAX)).unwrap_or(out)
+}
+
+/// The anchor of a heading, as GitHub makes it from the text of the heading as it shows
+/// ([`heading_text`]): in lower case, its spaces as hyphens, its letters, digits, hyphens and
+/// underscores kept and everything else left out, at most [`paperust_doc::MAX_RUN_BYTES`]
+/// bytes. Empty for a heading without such characters. A second heading of the same anchor is
+/// told apart by [`MarkdownSource::tell_apart`].
 fn heading_anchor(line: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(line);
-    let text = text.trim_start_matches('#').trim().trim_end_matches('#').trim();
+    let text = heading_text(line);
     let mut anchor = String::new();
-    for c in text.chars().flat_map(char::to_lowercase) {
+    for c in text.trim().chars().flat_map(char::to_lowercase) {
         let kept = match c {
             ' ' => '-',
             c if c.is_alphanumeric() || c == '-' || c == '_' => c,
@@ -1240,6 +1391,43 @@ third
             assert!(!matches!(located.event, Event::LinkStart(_) | Event::LinkEnd | Event::Target(_)));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The anchor of a heading is made from its text as it shows, as GitHub makes it: no markers
+    /// of emphasis, a link's text without its URL, no pictures or note references, code and
+    /// escapes kept; a heading of the same anchor again gets `-1`, `-2`.
+    #[test]
+    fn heading_anchors_are_those_github_gives() {
+        for (line, anchor) in [
+            ("# Some _emphasis_ and **bold** #", "some-emphasis-and-bold"),
+            ("## snake_case name", "snake_case-name"),
+            ("# A [link](http://x.org/y_(z)) and [ref][r] here", "a-link-and-ref-here"),
+            ("# Code `a_b()` ![pic](p.png) note[^1]", "code-a_b--note"),
+            ("# Esc \\_x\\_ &amp; &eacute;t\u{e9}", "esc-_x_--\u{e9}t\u{e9}"),
+            ("# <span>Tag</span> <http://x.org>", "tag-httpxorg"),
+            ("# C# #", "c"),
+            ("# C#", "c"),
+        ] {
+            assert_eq!(String::from_utf8(heading_anchor(line.as_bytes())).unwrap(), anchor, "{line:?}");
+        }
+        let text = "# A\n\n# A *x*\n\n# A\n\n# A x\n\nTo [the third](#a-1) and [nothing]().\n";
+        let events = events("anchors", text.as_bytes(), 1000);
+        let shown: Vec<&str> = events
+            .iter()
+            .map(String::as_str)
+            .filter(|event| event.contains("Target") || event.contains("Link"))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "0:Target(\"a\")",
+                "5:Target(\"a-x\")",
+                "14:Target(\"a-1\")",
+                "19:Target(\"a-x-1\")",
+                "29:LinkStart(Internal { spine: 0, id: \"a-1\" })",
+                "34:LinkEnd",
+            ]
+        );
     }
 
     #[test]
