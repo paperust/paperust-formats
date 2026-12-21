@@ -2363,7 +2363,20 @@ impl HtmlSource {
             match event {
                 Xml::Eof => eof = true,
                 Xml::Start(element) => self.on_start(&element, at),
-                Xml::End(element) => self.on_end(is_block_tag(element.name().as_ref().as_bytes()), at),
+                Xml::End(element) => {
+                    let name = element.name();
+                    let name = name.as_ref().as_bytes();
+                    if name.eq_ignore_ascii_case(b"table") {
+                        // The end of a table ends what is still open in it (cells, rows,
+                        // paragraphs left unclosed), then the table.
+                        let table =
+                            if self.inner_table_depth != NO_DEPTH { self.inner_table_depth } else { self.table_depth };
+                        while table != NO_DEPTH && self.depth > table + 1 {
+                            self.on_end(true, at);
+                        }
+                    }
+                    self.on_end(is_block_tag(name), at);
+                }
                 Xml::Empty(element) => {
                     self.on_start(&element, at);
                     // The end comes in the next step, after a picture if there is one.
@@ -3268,6 +3281,16 @@ mod tests {
                 "x",
             ]
         );
+    }
+
+    #[test]
+    fn the_end_of_a_table_ends_what_is_open_in_it() {
+        let shown = tabled("tables-6", "<table><tr><td><p>a<td>b</table><p>after</p>", CssRules::VERSION_6);
+        assert_eq!(shown, ["<T>", "<R>", "<C>", "a", "</C>", "<C>", "b", "</C>", "</R>", "</T>", "after"]);
+        // An inner table ended so goes back to the cell of the outer one.
+        let body = "<table><tr><td>x<table><tr><td>in</table>y</td><td>z</td></tr></table>";
+        let shown = tabled("tables-7", body, CssRules::VERSION_6);
+        assert_eq!(shown, ["<T>", "<R>", "<C>", "x", "|", "in", "|", "y", "</C>", "<C>", "z", "</C>", "</R>", "</T>"]);
     }
 
     #[test]
