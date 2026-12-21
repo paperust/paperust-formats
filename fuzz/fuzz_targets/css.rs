@@ -10,7 +10,7 @@ use paperust_formats::html::css::{self, Ancestor, CssRules, CssStyle, Element, M
 // A style sheet read by the current rules and with every rule off, within its caps, and the
 // styles of elements inside open elements, with the input as their `style` attribute too.
 fuzz_target!(|data: &[u8]| {
-    let off = CssRules { cascade: false, text_indent: false, page_breaks: false, white_space: false, display: false };
+    let off = CssRules::NONE;
     for rules in [CssRules::CURRENT, off] {
         let mut sheet = StyleSheet::new(rules);
         sheet.add(data);
