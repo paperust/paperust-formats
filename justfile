@@ -35,8 +35,9 @@ fuzz seconds="300" *targets=fuzz_targets:
     mkdir -p logs
     for target in {{targets}}; do
       mkdir -p corpus/$target
-      # The test books (with hostile/, read recursively) and images seed every target; new inputs go to corpus/<target>.
-      RUSTC_BOOTSTRAP=1 cargo fuzz run -s none $target corpus/$target ../testdata/books ../testdata/images -- \
+      # The test books (with hostile/, read recursively), the books of seeds/ (tables) and the
+      # images seed every target; new inputs go to corpus/<target>.
+      RUSTC_BOOTSTRAP=1 cargo fuzz run -s none $target corpus/$target ../testdata/books seeds ../testdata/images -- \
         -max_total_time={{seconds}} -rss_limit_mb=256 -timeout=10 > logs/$target.log 2>&1 &
     done
     status=0

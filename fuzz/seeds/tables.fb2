@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink"><description><title-info><book-title>Tables</book-title><lang>en</lang></title-info></description><body><section><title><p>Tables</p></title><p>Before.</p>
+<table><tr><th>Name</th><th colspan="2">Values</th></tr><tr><td rowspan="2">a<a l:href="#n1" type="note">1</a></td><td>b</td><td><p>c</p><p>d</p></td></tr><tr><td colspan="2">e <a l:href="#s">link</a> <a l:href="https://example.com">out</a></td></tr><tr><td><table><tr><td>in</td><td>ner</td></tr></table></td><td><image l:href="#i"/></td><td><empty-line/>f</td></tr></table>
+<p id="s">After.</p></section></body><body name="notes"><section id="n1"><p>Note.</p></section></body></FictionBook>

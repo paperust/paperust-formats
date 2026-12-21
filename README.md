@@ -365,7 +365,8 @@ nix develop -c just fuzz 60 zip css # the named targets for 60 s
 
 The recipe runs `cargo fuzz` on the stable `rustc` of the dev shell (`RUSTC_BOOTSTRAP=1`),
 without a sanitizer, with `-rss_limit_mb=256` and `-timeout=10`. The test books (with
-`hostile/`) and the test images seed every target; new
+`hostile/`), the books of tables of `fuzz/seeds` (spans, a caption, nesting, unclosed cells,
+notes and links in cells) and the test images seed every target; new
 inputs go to `fuzz/corpus/<target>`, findings to `fuzz/artifacts/<target>`, logs to `fuzz/logs`.
 
 ## Paperust dependencies
