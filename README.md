@@ -281,9 +281,7 @@ nix develop -c just fuzz 60    # fuzz every target for 60 s
 ```
 
 The crate depends on two other Paperust libraries, paperust-doc and paperust-text, as git
-dependencies on `github.com/paperust/*`. On its own, Cargo fetches them from their main branches
-(the repositories are private: git needs access to them, as over SSH with
-`url."git@github.com:".insteadOf`, and `CARGO_NET_GIT_FETCH_WITH_CLI=true` lets Cargo use it).
+dependencies on `github.com/paperust/*`. On its own, Cargo fetches them from their main branches.
 To work on them together, check out every library repository next to this one (Cargo loads every
 patch, so all of them must be present) and run `nix develop -c just siblings` once in the
 [paperust](https://github.com/paperust/paperust) checkout. It installs the shared Cargo
@@ -298,9 +296,8 @@ and includes `tests/corpus/mod.rs` in its page and cover tests.
 
 CI (`.github/workflows/check.yaml`) checks out this repository alone and fetches the
 dependencies in a step of their own (`cargo fetch`, which records the current commits of
-paperust-doc and paperust-text in the job's lock), the only one that gets `SIBLINGS_TOKEN`,
-through git's environment variables; then `nix develop -c just check` runs offline
-(`CARGO_NET_OFFLINE=true`) with no token.
+paperust-doc and paperust-text in the job's lock); then `nix develop -c just check` runs offline
+(`CARGO_NET_OFFLINE=true`).
 
 ## Test data
 
