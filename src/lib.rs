@@ -234,8 +234,9 @@ pub enum Chapters<'a> {
     Toc(Option<&'a EpubBook>),
 }
 
-/// The events of a book, with what a reader needs besides them to lay them out.
-pub trait BookEvents: EventSource {
+/// The events of a book, with what a reader needs besides them to lay them out. `Send`: a reader
+/// may lay a book out on a thread of its own.
+pub trait BookEvents: EventSource + Send {
     /// The size of 1em (the line height of the font) and the width of the page, in pixels, for
     /// the lengths of CSS; to be given before the first pull. Formats without CSS ignore it.
     fn set_em(&mut self, em: u16, page_width: u16) {

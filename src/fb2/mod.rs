@@ -1935,7 +1935,7 @@ mod tests {
 
     /// Bytes for the sink: everything the picture had, or the error it gave.
     struct Sink {
-        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl ImageSink for Sink {
@@ -1954,7 +1954,11 @@ mod tests {
                 should_abort,
             );
             let key = String::from_utf8_lossy(key).into_owned();
-            self.log.borrow_mut().push(format!("{key} {:?} {}", result.as_ref().map_err(io::Error::kind), data.len()));
+            self.log.lock().unwrap().push(format!(
+                "{key} {:?} {}",
+                result.as_ref().map_err(io::Error::kind),
+                data.len()
+            ));
             match (key.as_str(), result) {
                 ("#tiny", Ok(())) => Picture::TooSmall,
                 (_, Ok(())) => Picture::Shown(Image { handle: ImageHandle(data.len() as u64), width: 10, height: 20 }),
@@ -1963,7 +1967,7 @@ mod tests {
         }
 
         fn start_part(&mut self) {
-            self.log.borrow_mut().push("part".into());
+            self.log.lock().unwrap().push("part".into());
         }
     }
 
@@ -1994,8 +1998,9 @@ mod tests {
             <binary id="pic">QUJDREVG</binary></FictionBook>"##;
         let dir = scratch("flaky");
         let path = write(&dir, book.as_bytes());
-        let sink =
-            |failures| Box::new(Flaky { failures, inner: Sink { log: std::rc::Rc::default() } }) as Box<dyn ImageSink>;
+        let sink = |failures| {
+            Box::new(Flaky { failures, inner: Sink { log: std::sync::Arc::default() } }) as Box<dyn ImageSink>
+        };
         let expected = drain(&mut Fb2Source::new(&path).with_images(sink(0)), usize::MAX);
         assert!(expected.iter().any(|event| event.contains("image")), "{expected:?}");
         let mut source = Fb2Source::new(&path).with_images(sink(2));
@@ -2024,9 +2029,9 @@ mod tests {
             <binary id=\"pic\">QUJDREVG</binary><binary id=\"tiny\">QUJD</binary><binary id=\"bad\">#</binary>\
             </FictionBook>";
         let dir = scratch("pictures");
-        let log = std::rc::Rc::default();
-        let mut source =
-            Fb2Source::new(write(&dir, book.as_bytes())).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let log = std::sync::Arc::default();
+        let mut source = Fb2Source::new(write(&dir, book.as_bytes()))
+            .with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) }));
         let events = drain(&mut source, 1);
         assert_eq!(
             events,
@@ -2058,7 +2063,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            *log.borrow(),
+            *log.lock().unwrap(),
             ["part", "#pic Ok(()) 6", "#tiny Ok(()) 3", "#gone Err(InvalidData) 0", "#bad Err(InvalidData) 0"]
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2070,13 +2075,15 @@ mod tests {
             <binary id=\"pic\">QUJDREVG</binary></FictionBook>";
         let dir = scratch("stopped");
         let path = write(&dir, book.as_bytes());
-        let log = std::rc::Rc::default();
-        let expected =
-            drain(&mut Fb2Source::new(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) })), usize::MAX);
+        let log = std::sync::Arc::default();
+        let expected = drain(
+            &mut Fb2Source::new(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) })),
+            usize::MAX,
+        );
         // Stopped before the conversion and during it, then let go.
         for stop_at in [1, 2] {
-            log.borrow_mut().clear();
-            let mut source = Fb2Source::new(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+            log.lock().unwrap().clear();
+            let mut source = Fb2Source::new(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) }));
             let mut got = pull_until(&mut source, ":a");
             let mut polls = 0;
             // Asked to stop once only: the source must remember it, also when the sink took the
@@ -2095,7 +2102,7 @@ mod tests {
             got.extend(drain(&mut source, usize::MAX));
             assert_eq!(got, expected);
             // Converted again after a stop that came after the conversion began.
-            assert_eq!(log.borrow().len(), stop_at, "{:?}", log.borrow());
+            assert_eq!(log.lock().unwrap().len(), stop_at, "{:?}", log.lock().unwrap());
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
