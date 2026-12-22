@@ -10,10 +10,8 @@ permissions:
 
 # The crate depends only on paperust-doc and paperust-text among the Paperust repositories, and
 # its tests read only its own test data, so it builds without the sibling checkouts and their
-# shared `[patch]`: Cargo fetches the two from the main branch of their git repositories. The
-# repositories are private: SIBLINGS_TOKEN is a fine-grained token with read access to their
-# contents. Only the fetch step sees it, through environment variables of git (not its config
-# files); the build, the tests and their build scripts then run offline without it.
+# shared `[patch]`: Cargo fetches the two from the main branch of their git repositories.
+# The build, the tests and their build scripts then run offline.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -27,11 +25,6 @@ jobs:
       # a source), so the fetch resolves them to the current commit of their main branches and
       # records it in the lock of this job; the offline check then builds exactly that.
       - name: Fetch the dependencies
-        env:
-          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-          GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.SIBLINGS_TOKEN }}@github.com/paperust/.insteadOf
-          GIT_CONFIG_VALUE_0: https://github.com/paperust/
         run: nix develop -c cargo fetch
       - name: Format, lint, test
         env:
