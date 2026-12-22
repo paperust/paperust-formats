@@ -64,7 +64,7 @@ fn xml_declared_encoding(head: &[u8]) -> Option<Encoding> {
 /// comes from the XML declaration when it names a supported 8-bit encoding, or from the byte
 /// statistics of the first block. If the first block is pure ASCII, the declaration is trusted.
 pub struct Utf8Source {
-    input: Box<dyn Read>,
+    input: Box<dyn Read + Send>,
     encoding: Encoding,
     size: u64,
     consumed: u64,
@@ -81,7 +81,7 @@ impl Utf8Source {
     }
 
     /// Wraps a stream of `size` bytes, for example a file inside an archive.
-    pub fn new(mut input: Box<dyn Read>, size: u64) -> io::Result<Self> {
+    pub fn new(mut input: Box<dyn Read + Send>, size: u64) -> io::Result<Self> {
         let mut head = vec![0; PEEK_SIZE];
         let mut filled = 0;
         while filled < head.len() {

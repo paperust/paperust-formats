@@ -35,7 +35,7 @@ pub(crate) struct BinaryIndex {
 }
 
 /// The book as raw bytes: the file, or the entry of the archive.
-fn open_raw(path: &Path, entry: Option<&str>, zip: ZipLimits) -> io::Result<Box<dyn Read>> {
+fn open_raw(path: &Path, entry: Option<&str>, zip: ZipLimits) -> io::Result<Box<dyn Read + Send>> {
     let Some(name) = entry else { return Ok(Box::new(File::open(path)?)) };
     let archive = ZipArchive::open_with(path, zip)?;
     Ok(Box::new(archive.read(&archive.entry(name)?)?))
@@ -154,12 +154,12 @@ impl BinaryIndex {
 #[derive(Default)]
 pub(crate) struct BinaryReader {
     /// The open entry and the bytes of it read so far.
-    entry: Option<(Box<dyn Read>, u64)>,
+    entry: Option<(Box<dyn Read + Send>, u64)>,
 }
 
 /// Reads from the entry, counting the bytes.
 struct Counted<'a> {
-    input: &'a mut Box<dyn Read>,
+    input: &'a mut Box<dyn Read + Send>,
     position: &'a mut u64,
 }
 

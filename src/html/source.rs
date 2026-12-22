@@ -3076,7 +3076,7 @@ mod tests {
 
     /// Bytes for the sink: everything the picture had, or the error it gave.
     struct Sink {
-        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl ImageSink for Sink {
@@ -3095,7 +3095,11 @@ mod tests {
                 should_abort,
             );
             let key = String::from_utf8_lossy(key).into_owned();
-            self.log.borrow_mut().push(format!("{key} {:?} {}", result.as_ref().map_err(io::Error::kind), data.len()));
+            self.log.lock().unwrap().push(format!(
+                "{key} {:?} {}",
+                result.as_ref().map_err(io::Error::kind),
+                data.len()
+            ));
             match (key.as_str(), result) {
                 ("OPS/tiny.png", Ok(())) => Picture::TooSmall,
                 (_, Ok(())) => Picture::Shown(Image { handle: ImageHandle(data.len() as u64), width: 10, height: 20 }),
@@ -3104,7 +3108,7 @@ mod tests {
         }
 
         fn start_part(&mut self) {
-            self.log.borrow_mut().push("part".into());
+            self.log.lock().unwrap().push("part".into());
         }
     }
 
@@ -3922,8 +3926,8 @@ mod tests {
             &[("a", "<p id=\"x\">one</p><p id=\"y\">two</p>"), ("gone", ""), ("b", "<h1 id=\"y\">three</h1>")],
             &["a.xhtml", "a.xhtml#y", "b.xhtml#y", "gone.xhtml#z"],
         );
-        let log = std::rc::Rc::default();
-        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let log = std::sync::Arc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) }));
         let events = drain(&mut source, 2);
         assert_eq!(
             events,
@@ -3956,7 +3960,7 @@ mod tests {
                 "2.21:</>",
             ]
         );
-        assert_eq!(*log.borrow(), ["part", "part"]);
+        assert_eq!(*log.lock().unwrap(), ["part", "part"]);
         let book_size = 34 + 21;
         assert_eq!(source.progress(), Progress { done: book_size, total: book_size });
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4003,11 +4007,11 @@ mod tests {
         let path = epub(&dir, &[("a", picture), ("b", picture), ("c", "<p>three</p>")], &["a.xhtml", "c.xhtml"]);
         let opened = || crate::zip::OPENED.with(std::cell::Cell::get);
         let before = opened();
-        let log = std::rc::Rc::default();
-        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let log = std::sync::Arc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) }));
         // Paused after every event, as the reader pauses after every batch.
         let events = drain(&mut source, 1);
-        assert!(!log.borrow().is_empty(), "the pictures were read");
+        assert!(!log.lock().unwrap().is_empty(), "the pictures were read");
         assert!(events.iter().any(|event| event.ends_with(":three")));
         assert_eq!(opened() - before, 1, "the package, three documents and two pictures from one index");
         // A changed file is indexed again before it is used.
@@ -4079,8 +4083,9 @@ mod tests {
     fn a_picture_that_fails_for_now_is_an_error_and_asked_for_again() {
         let dir = scratch("flaky");
         let path = epub(&dir, &[("a", r#"<p>a <img src="pic.png" alt="pic"/>b</p>"#)], &[]);
-        let sink =
-            |failures| Box::new(Flaky { failures, inner: Sink { log: std::rc::Rc::default() } }) as Box<dyn ImageSink>;
+        let sink = |failures| {
+            Box::new(Flaky { failures, inner: Sink { log: std::sync::Arc::default() } }) as Box<dyn ImageSink>
+        };
         let expected = drain(&mut HtmlSource::epub(&path).with_images(sink(0)), usize::MAX);
         assert!(expected.iter().any(|event| event.ends_with("image 6 10x20")));
         let mut source = HtmlSource::epub(&path).with_images(sink(2));
@@ -4107,13 +4112,13 @@ mod tests {
         let doc = format!(r#"<p dir="rtl">a <img src="{long}" alt="long"/>b</p><p dir="auto">c</p>"#);
         let dir = scratch("long-src");
         let path = epub(&dir, &[("a", &doc)], &[]);
-        let log = std::rc::Rc::default();
-        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let log = std::sync::Arc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) }));
         let events = drain(&mut source, usize::MAX);
         assert!(events.iter().any(|event| event.ends_with("marker [Image: long]")), "{events:?}");
         assert!(events.iter().any(|event| event.ends_with(":Rtl")), "{events:?}");
         // The sink is asked with the path cut to 1 KiB and told the picture is broken.
-        let logged = log.borrow();
+        let logged = log.lock().unwrap();
         let asked = logged.iter().find(|line| line.contains("Err")).unwrap();
         assert!(asked.ends_with("Err(InvalidData) 0") && asked.len() < MAX_SRC_BYTES + 40, "{asked}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4141,8 +4146,8 @@ mod tests {
             <img src=\"lost.png\" alt=\"lost one\"/><img src=\"x.svg\"/><img src=\"data:image/png;base64,AAAA\"/>";
         let dir = scratch("pictures");
         let path = epub(&dir, &[("a", doc)], &["a.xhtml#p"]);
-        let log = std::rc::Rc::default();
-        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+        let log = std::sync::Arc::default();
+        let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) }));
         let events = drain(&mut source, 1);
         assert_eq!(
             events,
@@ -4167,7 +4172,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            *log.borrow(),
+            *log.lock().unwrap(),
             ["part", "OPS/pic.png Ok(()) 6", "OPS/tiny.png Ok(()) 3", "OPS/lost.png Err(InvalidData) 0"]
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -4177,15 +4182,15 @@ mod tests {
     fn a_stop_around_a_picture_keeps_it_for_the_next_pull() {
         let dir = scratch("stopped");
         let path = epub(&dir, &[("a", "<p>a <img src=\"pic.png\"/>b</p>")], &[]);
-        let log = std::rc::Rc::default();
+        let log = std::sync::Arc::default();
         let expected = drain(
-            &mut HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) })),
+            &mut HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) })),
             usize::MAX,
         );
         // Stopped before the conversion and during it, then let go.
         for stop_at in [1, 2] {
-            log.borrow_mut().clear();
-            let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::rc::Rc::clone(&log) }));
+            log.lock().unwrap().clear();
+            let mut source = HtmlSource::epub(&path).with_images(Box::new(Sink { log: std::sync::Arc::clone(&log) }));
             let mut got = pull_until(&mut source, "5:~");
             let mut polls = 0;
             // Asked to stop once only: the source must remember it, also when the sink took the
@@ -4200,7 +4205,7 @@ mod tests {
             got.extend(drain(&mut source, usize::MAX));
             assert_eq!(got, expected);
             // The part, and the conversion, again after a stop that came after it began.
-            assert_eq!(log.borrow().len(), stop_at + 1, "{:?}", log.borrow());
+            assert_eq!(log.lock().unwrap().len(), stop_at + 1, "{:?}", log.lock().unwrap());
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
