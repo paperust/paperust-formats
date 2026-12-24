@@ -288,7 +288,7 @@ patch, so all of them must be present) and run `nix develop -c just siblings` on
 configuration as `.cargo/config.toml` in the parent directory, which patches the git
 dependencies to the sibling checkouts and sets the test-data directories that tests read from
 other repositories. See [Development setup](https://github.com/paperust/paperust#development-setup)
-and [Library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories).
+and [Library repositories](https://paperust.com/developers/building/#library-repositories).
 
 The tests of this crate read only its own `testdata`; they read no `PAPERUST_*_DIR` variable and
 need no fonts. paperust-app reads the books of this repository through `PAPERUST_FORMATS_DIR`,
@@ -379,14 +379,14 @@ Used by [paperust-app](https://github.com/paperust/paperust/tree/main/crates/pap
 
 ## Documentation
 
-- [Architecture: repositories](https://paperust-site.paperust.workers.dev/developers/architecture/#repositories)
-- [Architecture: the reading pipeline](https://paperust-site.paperust.workers.dev/developers/architecture/#the-reading-pipeline)
-- [Features: reading](https://paperust-site.paperust.workers.dev/features/#reading)
-- [Compared with other firmwares: book formats and layout](https://paperust-site.paperust.workers.dev/differences/#book-formats-and-layout)
-- [Verification: snapshots](https://paperust-site.paperust.workers.dev/developers/verification/#snapshots),
-  [hostile books](https://paperust-site.paperust.workers.dev/developers/verification/#hostile-books)
-  and [fuzzing](https://paperust-site.paperust.workers.dev/developers/verification/#fuzzing)
-- [Building: library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories)
+- [Architecture: repositories](https://paperust.com/developers/architecture/#repositories)
+- [Architecture: the reading pipeline](https://paperust.com/developers/architecture/#the-reading-pipeline)
+- [Features: reading](https://paperust.com/features/#reading)
+- [Compared with other firmwares: book formats and layout](https://paperust.com/differences/#book-formats-and-layout)
+- [Verification: snapshots](https://paperust.com/developers/verification/#snapshots),
+  [hostile books](https://paperust.com/developers/verification/#hostile-books)
+  and [fuzzing](https://paperust.com/developers/verification/#fuzzing)
+- [Building: library repositories](https://paperust.com/developers/building/#library-repositories)
 
 ## License
 
