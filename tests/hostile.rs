@@ -109,13 +109,14 @@ fn hostile_books_end_in_an_error_or_a_book() {
     for refused in ["bomb.txt.zip", "bomb-lying-size.txt.zip", "empty.epub", "garbage.epub", "no-package.epub"] {
         assert!(matches!(outcome(refused), Outcome::Refused), "{refused}: {:?}", outcome(refused));
     }
+    // Its only document is past the limit: the book opens without text.
+    assert!(matches!(outcome("bomb.epub"), Outcome::Words(0)), "{:?}", outcome("bomb.epub"));
     assert!(matches!(outcome("many-entries.zip"), Outcome::Refused), "the directory lies about its size");
     // Text that survives the damage, or that limits cut short, is still read. Elements deeper
     // than 100 levels are skipped in FB2, as in C++, so nested.fb2.zip may be empty.
     for readable in [
         "bom.txt",
         "bom.md",
-        "bomb.epub",
         "huge-css.epub",
         "many-rules.epub",
         "nested.epub",

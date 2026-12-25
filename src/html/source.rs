@@ -100,6 +100,10 @@ use crate::source::{
 };
 use crate::zip::{ZipArchive, ZipLimits};
 
+/// The largest document of an EPUB that is read. Blanks and markup make no event, so a small
+/// archive could keep the caller waiting for the first one: a reader unpacks and parses less than
+/// 1 MB a second. Documents of real books are far smaller.
+const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 /// A run of this many bytes without whitespace is cut into separate words.
 const MAX_WORD_BYTES: usize = 200;
 /// Elements nested deeper than this are read as plain text.
@@ -2087,6 +2091,8 @@ impl HtmlSource {
         let Some(name) = entry else { return Ok(None) };
         let archive = current_archive(&mut self.archive, &self.path, self.zip)?;
         let opened = match archive.find(name) {
+            // As a damaged one: the document is lost.
+            Ok(Some(found)) if found.uncompressed_size > MAX_DOCUMENT_BYTES => return Ok(None),
             Ok(Some(found)) => {
                 archive.read(&found).and_then(|input| Utf8Source::new(Box::new(input), found.uncompressed_size))
             }
