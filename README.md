@@ -209,6 +209,7 @@ a shortened book, never in a panic or unbounded memory.
 | Where | Limit |
 |---|---|
 | Archive entry unpacked by `open` | 64 MiB (`MAX_UNPACKED_BYTES`) |
+| Document of an EPUB | 16 MiB (`MAX_DOCUMENT_BYTES`); a larger one is lost, as a damaged one |
 | Zip directory | 10 000 entries and 4 MiB by default (`ZipLimits`, the caller's); an index of 8 bytes an entry, the directory read through 2 KiB |
 | XML parsers | 10 000 open elements (`MAX_OPEN_ELEMENTS`) or 64 KiB of their names (`MAX_OPEN_NAME_BYTES`); 128 KiB per event in FB2 and HTML (`MAX_EVENT_BYTES`) |
 | Nesting | 100 levels in FB2 and HTML (`MAX_DEPTH`) and in NCX (`MAX_NCX_DEPTH`) |
